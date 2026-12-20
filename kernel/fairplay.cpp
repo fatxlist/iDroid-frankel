@@ -638,6 +638,13 @@ bool find_dyld_inject(const char* guest_path, std::string* out_libs) {
     add_if_present("/usr/libexec/libhakios-store.dylib");
   }
 
+  if (strcmp(base, "accountsd") == 0 || strcmp(base, "amsaccountsd") == 0 ||
+      strcmp(base, "itunesstored") == 0 || strcmp(base, "appstored") == 0 ||
+      strcmp(base, "AppStore") == 0 || strcmp(base, "Preferences") == 0 ||
+      strcmp(base, "akd") == 0) {
+    add_if_present("/usr/libexec/AnisetteClient.dylib");
+  }
+
   add_if_present(std::string("/var/local/idroid/inject/") + base + ".dylib");
 
   if (libs.empty()) return false;

@@ -43,6 +43,7 @@ final class AppleServicesEnabler {
 
     static void ensureEnabled(File root) {
         ensureSapdHome(root);
+        ensureDefaultAnisetteUrl(root);
         File xpcDir = new File(root, "System/Library/xpc");
         File cacheFile = new File(xpcDir, "launchd.plist");
         File origFile = new File(xpcDir, "launchd.plist.orig");
@@ -141,6 +142,18 @@ final class AppleServicesEnabler {
             File dir = new File(root, "private/var/tmp/sapd-home");
             dir.mkdirs();
             GuestFiles.chmod(dir, 0777);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void ensureDefaultAnisetteUrl(File root) {
+        try {
+            File dbDir = new File(root, "private/var/db");
+            if (!dbDir.exists()) dbDir.mkdirs();
+            File urlFile = new File(dbDir, "anisette.url");
+            if (urlFile.exists() && urlFile.length() > 0) return;
+            writeAtomic(urlFile, "https://ani.sidestore.io/\n".getBytes(StandardCharsets.UTF_8));
+            GuestFiles.chmod(urlFile, 0644);
         } catch (Throwable ignored) {
         }
     }

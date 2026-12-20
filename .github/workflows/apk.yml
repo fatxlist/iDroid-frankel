@@ -33,6 +33,15 @@ jobs:
           path: build/camera/ISP.mediacapture
           if-no-files-found: error
 
+      - name: Build AnisetteClient.dylib
+        run: scripts/build-store.sh
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: store-guest
+          path: build/store/AnisetteClient.dylib
+          if-no-files-found: error
+
   build:
     needs: [camera-guest]
     runs-on: ubuntu-24.04
@@ -167,6 +176,12 @@ jobs:
         with:
           name: isp-mediacapture
           path: build/camera
+
+      - name: Freshly built AnisetteClient.dylib (App Store Anisette/SP client)
+        uses: actions/download-artifact@v5
+        with:
+          name: store-guest
+          path: build/store
 
       - name: GPU library
         if: steps.gpu-dist.outputs.cache-hit != 'true'
