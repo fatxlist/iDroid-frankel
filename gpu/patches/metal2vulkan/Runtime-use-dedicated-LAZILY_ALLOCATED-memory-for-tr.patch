@@ -1,0 +1,308 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fatxlist <140213329+fatxlist@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 22:35:33 +0400
+Subject: [PATCH] Runtime: use dedicated LAZILY_ALLOCATED memory for transient
+ attachments
+
+Suballocating multiple TRANSIENT_ATTACHMENT images into warm 32 MiB LAZILY_ALLOCATED chunks leaks physical GPU memory unboundedly on PowerVR when any pass spills (STORE_OP_STORE): vkDestroyImage never releases spilled pages, only vkFreeMemory does. Use per-image dedicated LAZILY_ALLOCATED allocations (0.1 us/op, immediate reclaim on drop). Also decrement total_pools when discarding idle recorders past IDLE_MAX.
+
+Signed-off-by: fatxlist <140213329+fatxlist@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/device.rs  |   5 +-
+ crates/metal2vulkan-runtime/src/places.rs  | 144 ---------------------
+ crates/metal2vulkan-runtime/src/reaper.rs  |   1 -
+ crates/metal2vulkan-runtime/src/record.rs  |   2 +
+ crates/metal2vulkan-runtime/src/texture.rs |  30 +----
+ 5 files changed, 8 insertions(+), 174 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index a16b68e85ed0845c29f76f331900a6e6928ebce2..e40325bffb29ff233f3c9e92ae65f57fcd3b0547 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -20,7 +20,7 @@ use crate::kernel_map::KernelMap;
+ use crate::memory::{self, BlockId, BlockMappings, Memory, MemoryClass, Pool};
+ use crate::pass::ResolveModes;
+ use crate::pipeline::{PUSH_STAGES, VOTE_BYTES};
+-use crate::places::{LazyPlaces, Places};
++use crate::places::Places;
+ use crate::positions::SamplePosition;
+ use crate::reaper::{self, Job, Reaper};
+ use crate::record::Recorders;
+@@ -558,7 +558,6 @@ pub(crate) struct Core {
+     pub(crate) claims: Mutex<HashMap<BlockId, Weak<Claim>>>,
+     /// The blocks textures are placed in.
+     pub(crate) places: Places,
+-    pub(crate) lazy_places: LazyPlaces,
+     pub(crate) shadow_pool: crate::shadow::ShadowPool,
+     pub(crate) unbound_tex_write_epoch: std::sync::atomic::AtomicU64,
+     /// The zero source, once the block-maker thread made it ([`crate::fill::zeros`]).
+@@ -1417,7 +1416,6 @@ impl Device {
+             exports,
+             claims: Mutex::new(HashMap::new()),
+             places: Places::new(),
+-            lazy_places: LazyPlaces::new(),
+             shadow_pool: crate::shadow::ShadowPool::new(),
+             unbound_tex_write_epoch: std::sync::atomic::AtomicU64::new(0),
+             filler: OnceLock::new(),
+@@ -2699,7 +2697,6 @@ impl Drop for Core {
+                 crate::reaper::free_backing(self, pooled.backing);
+             }
+         }
+-        self.lazy_places.destroy_all(&self.device);
+         memory::free_all(self);
+         #[cfg(unix)]
+         self.imports.destroy(&self.device);
+diff --git a/crates/metal2vulkan-runtime/src/places.rs b/crates/metal2vulkan-runtime/src/places.rs
+index 79e083a475bc122b3c2ab94c522028a6d1aa2e8d..70832ff7ca522ace2463954573e5f26c0d51ab8d 100644
+--- a/crates/metal2vulkan-runtime/src/places.rs
++++ b/crates/metal2vulkan-runtime/src/places.rs
+@@ -24,155 +24,11 @@ use crate::device::{lock, Core};
+ use crate::error::{Error, Limit};
+ use crate::memory::{BlockId, Memory, MemoryClass, Pool, SPARSE};
+ use ash::vk;
+-use std::sync::atomic::{AtomicU64, Ordering};
+ use std::sync::Mutex;
+ 
+ /// The length of the blocks a set takes for places no longer than it.
+ const BLOCK_LEN: u64 = MemoryClass::Private.block_len();
+ 
+-/// Chunk length for pooled `LAZILY_ALLOCATED` memoryless attachment allocations (32 MiB of
+-/// virtual address space, 0 physical DRAM pages until spilled).
+-const LAZY_BLOCK_LEN: u64 = 32 << 20;
+-
+-/// Keep up to 2 empty warm lazy chunks (0 physical DRAM) so per-frame transient attachments never
+-/// call `vkAllocateMemory` / `vkFreeMemory` on the render path.
+-const LAZY_WARM_EMPTY: usize = 2;
+-
+-/// A suballocated range inside a `LAZILY_ALLOCATED` device memory chunk.
+-#[derive(Clone, Copy, Debug)]
+-pub(crate) struct LazyPlace {
+-    pub(crate) block: u64,
+-    pub(crate) offset: u64,
+-    pub(crate) len: u64,
+-}
+-
+-struct LazyBlock {
+-    id: u64,
+-    mem_type: u32,
+-    memory: vk::DeviceMemory,
+-    len: u64,
+-    free: Ranges,
+-    live: usize,
+-}
+-
+-/// Pooled suballocator for `VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT` images backed by
+-/// `VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT` memory on tile-based mobile GPUs (Mali, Adreno).
+-pub(crate) struct LazyPlaces {
+-    blocks: Mutex<Vec<LazyBlock>>,
+-    next_id: AtomicU64,
+-}
+-
+-impl LazyPlaces {
+-    pub(crate) fn new() -> Self {
+-        Self {
+-            blocks: Mutex::new(Vec::new()),
+-            next_id: AtomicU64::new(1),
+-        }
+-    }
+-
+-    /// Places `len` bytes aligned to `align` in a `LAZILY_ALLOCATED` memory type matching
+-    /// `type_bits`. Returns `(place, device_memory)`.
+-    pub(crate) fn place(
+-        &self,
+-        core: &Core,
+-        len: u64,
+-        align: u64,
+-        type_bits: u32,
+-    ) -> Result<(LazyPlace, vk::DeviceMemory), Error> {
+-        let len = len.max(1);
+-        let align = align.max(1);
+-        let mut blocks = lock(&self.blocks);
+-        if len <= LAZY_BLOCK_LEN {
+-            for block in blocks.iter_mut() {
+-                if block.len == LAZY_BLOCK_LEN && (type_bits & (1 << block.mem_type)) != 0 {
+-                    if let Some(offset) = block.free.take(len, align) {
+-                        block.live += 1;
+-                        return Ok((
+-                            LazyPlace {
+-                                block: block.id,
+-                                offset,
+-                                len,
+-                            },
+-                            block.memory,
+-                        ));
+-                    }
+-                }
+-            }
+-        }
+-        drop(blocks);
+-        let mem_type = type_bits.trailing_zeros();
+-        let alloc_len = if len <= LAZY_BLOCK_LEN {
+-            LAZY_BLOCK_LEN
+-        } else {
+-            len
+-        };
+-        let info = vk::MemoryAllocateInfo::default()
+-            .allocation_size(alloc_len)
+-            .memory_type_index(mem_type);
+-        // SAFETY: `mem_type` is a valid device-local lazily-allocated memory type from `type_bits`.
+-        let memory = unsafe { core.device.allocate_memory(&info, None) }
+-            .map_err(Error::vulkan("vkAllocateMemory"))?;
+-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+-        let mut free = Ranges::new(alloc_len);
+-        let offset = free
+-            .take(len, align)
+-            .expect("fresh lazy block fits its own request");
+-        let place = LazyPlace {
+-            block: id,
+-            offset,
+-            len,
+-        };
+-        let mut blocks = lock(&self.blocks);
+-        blocks.push(LazyBlock {
+-            id,
+-            mem_type,
+-            memory,
+-            len: alloc_len,
+-            free,
+-            live: 1,
+-        });
+-        Ok((place, memory))
+-    }
+-
+-    /// Returns `place` to its chunk; frees oversized chunks immediately and excess empty chunks
+-    /// beyond [`LAZY_WARM_EMPTY`].
+-    pub(crate) fn release(&self, core: &Core, place: LazyPlace) {
+-        let mut to_free: Option<vk::DeviceMemory> = None;
+-        {
+-            let mut blocks = lock(&self.blocks);
+-            let Some(idx) = blocks.iter().position(|b| b.id == place.block) else {
+-                return;
+-            };
+-            blocks[idx].free.give(place.offset, place.len);
+-            blocks[idx].live -= 1;
+-            if blocks[idx].live == 0 {
+-                let oversized = blocks[idx].len > LAZY_BLOCK_LEN;
+-                let empty_warm = blocks
+-                    .iter()
+-                    .filter(|b| b.live == 0 && b.len == LAZY_BLOCK_LEN)
+-                    .count();
+-                if oversized || empty_warm > LAZY_WARM_EMPTY {
+-                    let removed = blocks.remove(idx);
+-                    to_free = Some(removed.memory);
+-                }
+-            }
+-        }
+-        if let Some(memory) = to_free {
+-            // SAFETY: no live image uses this chunk; caller is reaper or failed-make cleanup.
+-            unsafe { core.device.free_memory(memory, None) };
+-        }
+-    }
+-
+-    /// Frees every remaining lazy chunk during [`Core::drop`].
+-    pub(crate) fn destroy_all(&self, device: &ash::Device) {
+-        let mut blocks = lock(&self.blocks);
+-        for block in blocks.drain(..) {
+-            // SAFETY: device is idle and all images have been drained by the reaper.
+-            unsafe { device.free_memory(block.memory, None) };
+-        }
+-    }
+-}
+-
+ /// One set of blocks.
+ pub(crate) struct Places {
+     blocks: Mutex<Vec<PlaceBlock>>,
+diff --git a/crates/metal2vulkan-runtime/src/reaper.rs b/crates/metal2vulkan-runtime/src/reaper.rs
+index efdfd6cc1b927f5bd4b3e52fa4d7d8fe01a2c734..b5da9b463ff5262316f7e26d461803efa788c46f 100644
+--- a/crates/metal2vulkan-runtime/src/reaper.rs
++++ b/crates/metal2vulkan-runtime/src/reaper.rs
+@@ -241,7 +241,6 @@ pub(crate) unsafe fn free_backing(core: &Core, backing: Backing) {
+             unsafe { core.pool.give_back_loose(Loose::OverImport { memory }) };
+         }
+         Backing::Placed(place) => core.places.release(core, place),
+-        Backing::LazyPlaced(place) => core.lazy_places.release(core, place),
+         Backing::InBlock | Backing::Drawable => {}
+     }
+ }
+diff --git a/crates/metal2vulkan-runtime/src/record.rs b/crates/metal2vulkan-runtime/src/record.rs
+index 0c284cb2f153401560fdf16af8c1b2cd8900d159..7ac9e7c431faea2aef7bed6824c761ba2f077826 100644
+--- a/crates/metal2vulkan-runtime/src/record.rs
++++ b/crates/metal2vulkan-runtime/src/record.rs
+@@ -451,6 +451,8 @@ impl Recorders {
+             let idle = lock(&self.idle);
+             if idle.warm.len() + idle.cold.len() >= IDLE_MAX {
+                 drop(idle);
++                self.total_pools
++                    .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                 core.reaper
+                     .give(Job::Free(Free::CommandPool(recorder.pool)));
+                 return;
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 58e534808947414d1531e844a190b67e7a9b9261..41275917417e5fa154a0a784fa74d33e14dafb11 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -55,7 +55,7 @@ use crate::hazard::HeapId;
+ use crate::host_bytes::HostBytes;
+ use crate::memory::{self, Block, BlockId, MemoryClass, Own};
+ use crate::over::Span;
+-use crate::places::{LazyPlace, Place};
++use crate::places::Place;
+ use crate::reaper::{Free, Job};
+ use crate::shadow::{self, Area};
+ use crate::staging::{self, Band};
+@@ -1530,8 +1530,6 @@ impl Drop for Image {
+ pub(crate) enum Backing {
+     /// A place in a texture block.
+     Placed(Place),
+-    /// A place in a `LAZILY_ALLOCATED` memory chunk for a `Memoryless` transient attachment.
+-    LazyPlaced(LazyPlace),
+     /// An allocation of its own, its bytes, and its bytes where it spilled out of device-local
+     /// memory (else 0), counted in the textures' own bytes gauge.
+     Own(vk::DeviceMemory, u64, u64),
+@@ -6280,24 +6278,9 @@ impl Made {
+         } else {
+             0
+         };
+-        let lazy_pooled = if lazy_bits != 0
+-            && dedicated.requires_dedicated_allocation == vk::FALSE
+-        {
+-            match core
+-                .lazy_places
+-                .place(core, requirements.size, requirements.alignment, lazy_bits)
+-            {
+-                Ok(found) => Some(found),
+-                Err(_) => None,
+-            }
+-        } else {
+-            None
+-        };
+-        // A place in a texture block where the image takes the blocks' memory type and the device
+-        // does not require an allocation of its own for it (preferring one is no reason): one of
+-        // its own length where it is longer than a block.
+-        let placed = lazy_pooled.is_none()
+-            && lazy_bits == 0
++        // Give LAZILY_ALLOCATED images dedicated memory: suballocated lazy chunks never uncommit
++        // spilled pages on vkDestroyImage and leak unboundedly on PowerVR until vkFreeMemory.
++        let placed = lazy_bits == 0
+             && dedicated.requires_dedicated_allocation == vk::FALSE
+             && bits & (1 << core.memory_type(MemoryClass::Private)) != 0;
+         // Where the device-local memory has no texture block left, memory of its own.
+@@ -6309,9 +6292,7 @@ impl Made {
+             },
+             false => None,
+         };
+-        let (backing, memory, offset) = if let Some((lplace, lmem)) = lazy_pooled {
+-            (Backing::LazyPlaced(lplace), lmem, lplace.offset)
+-        } else if let Bind::InPlace {
++        let (backing, memory, offset) = if let Bind::InPlace {
+             explicit: Explicit::DmaBuf(fd),
+             block_len,
+             memory_type,
+@@ -6490,7 +6471,6 @@ impl Made {
+                     core.counters.fall_by(Gauge::HostBytes, spilled);
+                 }
+                 Some(Backing::Placed(place)) => core.places.release(core, place),
+-                Some(Backing::LazyPlaced(place)) => core.lazy_places.release(core, place),
+                 Some(Backing::OverImport(memory)) => {
+                     device.free_memory(memory, None);
+                     core.counters.fall(Gauge::Blocks);
