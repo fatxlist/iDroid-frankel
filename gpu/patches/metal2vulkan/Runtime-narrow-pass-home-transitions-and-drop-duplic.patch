@@ -1,0 +1,579 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fatxlist <140213329+fatxlist@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 03:06:50 +0400
+Subject: [PATCH] Runtime: narrow pass-home transitions and drop duplicate full
+ barriers
+
+Signed-off-by: fatxlist <140213329+fatxlist@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/command.rs    |  43 ++++++--
+ crates/metal2vulkan-runtime/src/pass.rs       | 103 ++++++++++++++++++
+ crates/metal2vulkan-runtime/src/record.rs     |  13 +--
+ .../src/render_encoder.rs                     |  82 ++++++++------
+ crates/metal2vulkan-runtime/src/tests/pass.rs | 101 +++++++++++++++++
+ crates/metal2vulkan/src/cache/mod.rs          |   2 +-
+ 6 files changed, 291 insertions(+), 53 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
+index b81e2c55c9e16068e8c94a5bda602c730af700cb..0ad9e9b461bb8f9da06769ab500e5b0d8cac4e27 100644
+--- a/crates/metal2vulkan-runtime/src/command.rs
++++ b/crates/metal2vulkan-runtime/src/command.rs
+@@ -340,6 +340,8 @@ pub(crate) struct Building {
+     /// What the segment's commands wrote since the last barrier that reached every command
+     /// (`crate::unseen`).
+     pub(crate) unseen: Unseen,
++    /// Set after a full `Reach::Commands` pass-home barrier; cleared on any subsequent command.
++    clean_after_full_barrier: bool,
+     /// A dispatch wrote since the last barrier that reached indirect argument reads: a barrier
+     /// between dispatches leaves them out unless the dispatch after it is indirect, so an
+     /// indirect dispatch after such a write needs one that reaches them.
+@@ -707,6 +709,7 @@ impl CommandBuffer {
+                         owed: None,
+                         owed_all: false,
+                         unseen: Unseen::default(),
++                        clean_after_full_barrier: false,
+                         args_unordered: false,
+                         bound: None,
+                         views: crate::bound::Held::default(),
+@@ -1674,6 +1677,7 @@ impl Building {
+                 self.owed = None;
+                 self.owed_all = false;
+                 self.unseen.seen();
++                self.clean_after_full_barrier = false;
+                 self.args_unordered = false;
+                 if let Some(recorder) = &mut self.gpu.recorder {
+                     recorder.hazards.clear();
+@@ -1800,6 +1804,7 @@ impl Building {
+     /// signal go in a new segment.
+     pub(crate) fn command(&mut self, reach: Reach) -> Result<vk::CommandBuffer, Error> {
+         let command = self.current()?;
++        self.clean_after_full_barrier = false;
+         if let Some(owed) = self.owed {
+             self.barrier(command, reach, owed.metric());
+             self.hazards().clear();
+@@ -1811,7 +1816,9 @@ impl Building {
+     /// ([`owed`](Self::owed)): a dispatch's, which counts its barrier by all of its causes.
+     /// Commands after a signal go in a new segment.
+     pub(crate) fn current_command(&mut self) -> Result<vk::CommandBuffer, Error> {
+-        self.current()
++        let command = self.current()?;
++        self.clean_after_full_barrier = false;
++        Ok(command)
+     }
+ 
+     /// The barrier owed before the next command, by the first of its causes; `None` where none
+@@ -1828,23 +1835,28 @@ impl Building {
+         self.owed = None;
+         self.owed_all = false;
+         self.unseen.seen();
++        self.clean_after_full_barrier = false;
+         self.args_unordered = false;
+         self.hazards().clear();
+         Ok(command)
+     }
+ 
+-    /// The current segment's command buffer for a render pass, and what the barrier the caller
+-    /// records first reaches, which pays what is owed: every later command, as
+-    /// [`ordered_command`](Self::ordered_command)'s, or, where `narrow` and textures alone were
+-    /// written since the last that did, the pass's fragments ([`Unseen::pass`]), whose vertex
+-    /// stages the caller orders where they read one.
++    /// The current segment's command buffer for a render pass, what its first barrier reaches,
++    /// and whether a full `Reach::Commands` pass-home barrier already ran with nothing since.
+     ///
+     /// Err: [`Error::Vulkan`] where the command buffer cannot record.
+     pub(crate) fn pass_command(
+         &mut self,
+         narrow: bool,
+-    ) -> Result<(vk::CommandBuffer, Reach), Error> {
++    ) -> Result<(vk::CommandBuffer, Reach, bool), Error> {
+         let command = self.current()?;
++        if self.clean_after_full_barrier {
++            self.clean_after_full_barrier = false;
++            debug_assert!(self.owed.is_none());
++            debug_assert!(!self.owed_all);
++            debug_assert!(self.unseen.vertices_wait());
++            return Ok((command, Reach::Commands, true));
++        }
+         match self.unseen.pass(self.owed) {
+             reach @ Reach::Fragments if narrow => {
+                 // Every earlier command is before the pass's fragments, and what pays what a pass
+@@ -1854,12 +1866,22 @@ impl Building {
+                 self.owed_all = false;
+                 self.hazards().clear();
+                 self.unseen.narrowed();
+-                Ok((command, reach))
++                Ok((command, reach, false))
+             }
+-            _ => Ok((self.ordered_command()?, Reach::Commands)),
++            _ => Ok((self.ordered_command()?, Reach::Commands, false)),
+         }
+     }
+ 
++    /// A pass-home barrier reached `Reach::Commands`; the next pass may omit a global memory barrier.
++    pub(crate) fn pass_ended_clean(&mut self) {
++        self.owed = None;
++        self.owed_all = false;
++        self.unseen.seen();
++        self.args_unordered = false;
++        self.hazards().clear();
++        self.clean_after_full_barrier = true;
++    }
++
+     /// Makes the current segment the next command's, a new one where the last signals, and
+     /// begins its command buffer where it has none, what is owed left owed: called before a
+     /// command marks what it does in its segment ([`managed_reach`], [`wrote_managed`],
+@@ -1905,6 +1927,7 @@ impl Building {
+         self.tally.count(cause);
+         self.owed = None;
+         self.owed_all = false;
++        self.clean_after_full_barrier = false;
+         if reach.reaches_indirect() {
+             self.args_unordered = false;
+         }
+@@ -2025,6 +2048,7 @@ impl Building {
+     /// argument read.
+     pub(crate) fn wrote(&mut self) {
+         self.args_unordered = true;
++        self.clean_after_full_barrier = false;
+     }
+ 
+     /// Whether a dispatch wrote since the last barrier that reached indirect argument reads.
+@@ -2047,6 +2071,7 @@ impl Building {
+     /// everything before it: the command that pays it reads them first, to count it by what that
+     /// command depends on.
+     pub(crate) fn owe(&mut self, cause: Owed) {
++        self.clean_after_full_barrier = false;
+         self.owed = Some(self.owed.map_or(cause, |owed| owed.min(cause)));
+     }
+ 
+diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
+index b595aae15dd2230ab66cf53cf3b66893793c3efc..8c46745ab7d12b3b8ca7b2a50422561a56d2d363 100644
+--- a/crates/metal2vulkan-runtime/src/pass.rs
++++ b/crates/metal2vulkan-runtime/src/pass.rs
+@@ -988,6 +988,109 @@ impl Target {
+     }
+ }
+ 
++/// Role of an attachment in aspect-scoped pass-home layout barriers.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) enum AttachmentRole {
++    Target,
++    ResolvingTarget,
++    ResolveDst,
++}
++
++impl Pass {
++    /// Barrier role of `t` from [`targets`](Self::targets), including combined stencil resolve.
++    pub(crate) fn target_role(&self, t: &Target) -> AttachmentRole {
++        let ds_resolves = self.resolving
++            && (self.depth.as_ref().is_some_and(|d| d.resolve.is_some())
++                || self.stencil.as_ref().is_some_and(|s| s.resolve.is_some()));
++        let resolves = (self.resolving && t.resolve.is_some())
++            || (ds_resolves && t.attachment.aspects != vk::ImageAspectFlags::COLOR);
++        match resolves {
++            true => AttachmentRole::ResolvingTarget,
++            false => AttachmentRole::Target,
++        }
++    }
++}
++
++/// `(stage, away_dst_access, back_src_access)` for attachment and resolve layout barriers.
++fn attachment_scope(
++    aspects: vk::ImageAspectFlags,
++    role: AttachmentRole,
++) -> (vk::PipelineStageFlags2, vk::AccessFlags2, vk::AccessFlags2) {
++    type S = vk::PipelineStageFlags2;
++    type A = vk::AccessFlags2;
++    if aspects == vk::ImageAspectFlags::COLOR {
++        let rw = A::COLOR_ATTACHMENT_READ | A::COLOR_ATTACHMENT_WRITE;
++        return (S::COLOR_ATTACHMENT_OUTPUT, rw, A::COLOR_ATTACHMENT_WRITE);
++    }
++    let ds = S::EARLY_FRAGMENT_TESTS | S::LATE_FRAGMENT_TESTS;
++    let dw = A::DEPTH_STENCIL_ATTACHMENT_WRITE;
++    match role {
++        AttachmentRole::Target => (ds, A::DEPTH_STENCIL_ATTACHMENT_READ | dw, dw),
++        AttachmentRole::ResolvingTarget => (
++            ds | S::COLOR_ATTACHMENT_OUTPUT,
++            A::DEPTH_STENCIL_ATTACHMENT_READ | dw | A::COLOR_ATTACHMENT_READ,
++            dw,
++        ),
++        // Resolve uses color read/write; `render_pass::resolved` also runs D/S load/store ops.
++        AttachmentRole::ResolveDst => {
++            let (s, w) = (
++                ds | S::COLOR_ATTACHMENT_OUTPUT,
++                A::COLOR_ATTACHMENT_WRITE | dw,
++            );
++            (s, A::COLOR_ATTACHMENT_READ | w, w)
++        }
++    }
++}
++
++/// Aspect-scoped `away` transition at pass `begin()`: `UNDEFINED` omits cache flush (`NONE`).
++/// Color attachments entering `GENERAL` or `ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT` also make prior
++/// writes and the layout transition visible to `FRAGMENT_SHADER` input-attachment (and feedback
++/// loop shader) reads.
++pub(crate) fn away_barrier(
++    a: &Attachment,
++    old: vk::ImageLayout,
++    new: vk::ImageLayout,
++    role: AttachmentRole,
++) -> vk::ImageMemoryBarrier2<'static> {
++    let sa = match old == vk::ImageLayout::UNDEFINED {
++        true => vk::AccessFlags2::NONE,
++        false => vk::AccessFlags2::MEMORY_WRITE,
++    };
++    let (mut ds, mut da, _) = attachment_scope(a.aspects, role);
++    if a.aspects == vk::ImageAspectFlags::COLOR {
++        match new {
++            vk::ImageLayout::GENERAL => {
++                ds |= vk::PipelineStageFlags2::FRAGMENT_SHADER;
++                da |= vk::AccessFlags2::INPUT_ATTACHMENT_READ;
++            }
++            vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT => {
++                ds |= vk::PipelineStageFlags2::FRAGMENT_SHADER;
++                da |= vk::AccessFlags2::INPUT_ATTACHMENT_READ | vk::AccessFlags2::SHADER_READ;
++            }
++            _ => {}
++        }
++    }
++    layout_barrier(a.image, range(a), old, new)
++        .src_access_mask(sa)
++        .dst_stage_mask(ds)
++        .dst_access_mask(da)
++}
++
++/// Aspect-scoped `back` transition at pass `end()` into the fragment/attachment scope.
++pub(crate) fn narrow_back_barrier(
++    a: &Attachment,
++    old: vk::ImageLayout,
++    new: vk::ImageLayout,
++    role: AttachmentRole,
++) -> vk::ImageMemoryBarrier2<'static> {
++    let (s, _, w) = attachment_scope(a.aspects, role);
++    layout_barrier(a.image, range(a), old, new)
++        .src_stage_mask(s)
++        .src_access_mask(w)
++        .dst_stage_mask(crate::record::FRAGMENT_STAGES)
++        .dst_access_mask(crate::record::FRAGMENT_BACK_ACCESS)
++}
++
+ /// The barrier that moves `range` of `image` from `old` to `new`, after every earlier command and
+ /// before every later one.
+ pub(crate) fn layout_barrier(
+diff --git a/crates/metal2vulkan-runtime/src/record.rs b/crates/metal2vulkan-runtime/src/record.rs
+index 7ac9e7c431faea2aef7bed6824c761ba2f077826..44b44274d47a9329497d6c8d6fa321147e899306 100644
+--- a/crates/metal2vulkan-runtime/src/record.rs
++++ b/crates/metal2vulkan-runtime/src/record.rs
+@@ -281,17 +281,8 @@ pub(crate) fn memory_barrier(reach: Reach) -> vk::MemoryBarrier2<'static> {
+         Reach::Fragments => (
+             vk::PipelineStageFlags2::ALL_COMMANDS,
+             vk::AccessFlags2::MEMORY_WRITE,
+-            vk::PipelineStageFlags2::FRAGMENT_SHADER
+-                | vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
+-                | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS
+-                | vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+-            vk::AccessFlags2::SHADER_READ
+-                | vk::AccessFlags2::SHADER_WRITE
+-                | vk::AccessFlags2::INPUT_ATTACHMENT_READ
+-                | vk::AccessFlags2::COLOR_ATTACHMENT_READ
+-                | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE
+-                | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ
+-                | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
++            FRAGMENT_STAGES,
++            FRAGMENT_BACK_ACCESS | vk::AccessFlags2::SHADER_WRITE,
+         ),
+         Reach::Commands => (
+             vk::PipelineStageFlags2::ALL_COMMANDS,
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 4b23679eaeb485c36a7a09163d45f4ed036b01e7..59bd5fbe84ed756ddba5df11863ad8e8022641d0 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -152,8 +152,8 @@ use crate::memory::BlockId;
+ use crate::mesh_draw::{self, Launch, MeshCall, MeshGrid};
+ use crate::over::{self, Reached};
+ use crate::pass::{
+-    layout_barrier, ops, resolving, LoadAction, Pass, RenderPassDescriptor, StandIn, StoreAction,
+-    Target, VisibilityResultType, YCbCrTarget,
++    away_barrier, layout_barrier, narrow_back_barrier, ops, resolving, AttachmentRole, LoadAction,
++    Pass, RenderPassDescriptor, StandIn, StoreAction, Target, VisibilityResultType, YCbCrTarget,
+ };
+ use crate::pipeline::{address_word, FieldValue, PUSH_STAGES};
+ use crate::record::{memory_barrier, Reach};
+@@ -1466,15 +1466,18 @@ fn begin(
+             } else {
+                 t.attachment.home
+             };
+-            t.barrier(old, t.layout)
++            away_barrier(&t.attachment, old, t.layout, pass.target_role(t))
+         })
+         .collect();
+     if pass.resolving {
+-        away.extend(
+-            (pass.resolves())
+-                .filter(|r| r.moves())
+-                .map(|r| r.barrier(r.from(), r.layout)),
+-        );
++        away.extend((pass.resolves()).filter(|r| r.moves()).map(|r| {
++            away_barrier(
++                &r.attachment,
++                r.from(),
++                r.layout,
++                AttachmentRole::ResolveDst,
++            )
++        }));
+     }
+     // Each marked plane's stand-in (`crate::pass::StandIn`) moves from undefined: to the transfer
+     // destination layout where the pass loads the plane into it, else to the attachment layout
+@@ -1487,12 +1490,9 @@ fn begin(
+         };
+         s.barrier(vk::ImageLayout::UNDEFINED, to)
+     }));
+-    // Its first barrier may reach its fragments alone (`crate::unseen`), but where it moves an
+-    // image or a load of its own draws before them, or where it counts visibility results: a draw
+-    // whose vertex stages read what such a barrier left out ends the rendering, which no query
+-    // crosses.
+-    let narrow = away.is_empty() && !planes_in && visibility.is_none();
+-    let (command, reach) = building.pass_command(narrow)?;
++    // Narrow to fragments unless stand-in copies, two-plane loads, or visibility queries run.
++    let narrow = !planes_in && visibility.is_none() && pass.stand_ins().next().is_none();
++    let (command, reach, clean) = building.pass_command(narrow)?;
+     // Set 2, which the load reads, bound before anything is marked or moved: nothing after fails.
+     if planes_in {
+         // SAFETY: `command` is the current segment's, recording outside any rendering.
+@@ -1537,10 +1537,9 @@ fn begin(
+             .dst_access_mask(earlier[0].dst_access_mask)
+     }));
+     let device = &core.device;
+-    // A pass that opens its command buffer and moves no attachment needs no first barrier: each
+-    // earlier command buffer on the queue ended with one that orders it before every later
+-    // command.
+-    if !(opens && away.is_empty()) {
++    // Omit the global memory barrier when opening a command buffer or after a full pass-home one.
++    let memory = if opens || clean { &[][..] } else { &earlier };
++    if !(memory.is_empty() && away.is_empty()) {
+         // SAFETY: the command buffer records outside any render pass and keeps each attachment's
+         // texture until it retires; each attachment is in its home layout between commands,
+         // which the barrier moves to the layout the pass names, or leaves it in as it moves the
+@@ -1549,7 +1548,7 @@ fn begin(
+             device.cmd_pipeline_barrier2(
+                 command,
+                 &vk::DependencyInfo::default()
+-                    .memory_barriers(&earlier)
++                    .memory_barriers(memory)
+                     .image_memory_barriers(&away),
+             );
+         }
+@@ -6934,17 +6933,30 @@ impl RenderCommandEncoder {
+             building.count(Metric::RenderingsNotBegun);
+         }
+         let core = &*self.core;
+-        let later = [memory_barrier(Reach::Commands)];
++        self.unseen(&mut building);
++        let copies = self.pass.resolving && self.pass.resolves().any(|r| r.copy.is_some());
++        let begun = self.begun;
++        let stored = |t: &Target| begun && t.ycbcr.as_deref().is_some_and(|y| y.store);
++        let narrow_back = !copies
++            && !self.wrote
++            && !self.pass.stand_ins().any(|s| s.copy_out)
++            && !self.pass.colors.iter().flatten().any(&stored)
++            && self.moved.is_empty()
++            && building.unseen.textures_alone();
+         let looped = vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT;
+         let moved = &self.moved;
+         // A two-plane attachment needs its pass-home barrier even when its image of floats stays
+         // in GENERAL. The store draws and the converted-plane dispatch both read that image.
+-        let begun = self.begun;
+-        let stored = |t: &Target| begun && t.ycbcr.as_deref().is_some_and(|y| y.store);
+         let mut back: Vec<vk::ImageMemoryBarrier2> = (self.pass.targets())
+             .filter(|t| t.moves() || stored(t))
+             .filter(|t| !moved.iter().any(|m| m.hazard == t.texture.hazard_id()))
+-            .map(|t| t.barrier(t.layout, t.attachment.home))
++            .map(|t| {
++                let (a, role) = (&t.attachment, self.pass.target_role(t));
++                match narrow_back {
++                    true => narrow_back_barrier(a, t.layout, a.home, role),
++                    false => t.barrier(t.layout, a.home),
++                }
++            })
+             .chain(
+                 moved
+                     .iter()
+@@ -6952,11 +6964,14 @@ impl RenderCommandEncoder {
+             )
+             .collect();
+         if self.pass.resolving {
+-            back.extend(
+-                (self.pass.resolves())
+-                    .filter(|r| r.moves())
+-                    .map(|r| r.barrier(r.layout, r.attachment.home)),
+-            );
++            let dst = AttachmentRole::ResolveDst;
++            back.extend((self.pass.resolves()).filter(|r| r.moves()).map(|r| {
++                let a = &r.attachment;
++                match narrow_back {
++                    true => narrow_back_barrier(a, r.layout, a.home, dst),
++                    false => r.barrier(r.layout, a.home),
++                }
++            }));
+         }
+         // Each stand-in the pass stores from moves to the transfer source layout, for its copy
+         // into the plane: a barrier of the general layout alone under unified image layouts.
+@@ -6986,26 +7001,29 @@ impl RenderCommandEncoder {
+                 building.count(Metric::Resolves);
+             }
+         }
+-        self.unseen(&mut building);
+-        let copies = self.pass.resolving && self.pass.resolves().any(|r| r.copy.is_some());
+         if back.is_empty() && !copies {
+             // Nothing moves home: the barrier that orders the pass before later commands is the
+             // segment's next command's, or its end's.
+             building.owe_pass();
+         } else {
+-            building.unseen.seen();
++            let later = [memory_barrier(Reach::Commands)];
++            let memory = if narrow_back { &[][..] } else { &later[..] };
+             // SAFETY: the command buffer records outside any rendering; each attachment the
+             // barrier moves is in the layout the pass rendered it in.
+             unsafe {
+                 device.cmd_pipeline_barrier2(
+                     self.command,
+                     &vk::DependencyInfo::default()
+-                        .memory_barriers(&later)
++                        .memory_barriers(memory)
+                         .image_memory_barriers(&back),
+                 );
+             }
+             building.count(Metric::PassHomeBarriers);
+             building.count_by(Metric::HomeMoves, home_moves(&back));
++            match narrow_back {
++                true => building.owe_pass(),
++                false => building.pass_ended_clean(),
++            }
+         }
+         // A resolve into a resolve image copies its render area into the buffer's bytes, at the
+         // texture's pitch, after the barrier that moved the image home; the barrier that orders
+diff --git a/crates/metal2vulkan-runtime/src/tests/pass.rs b/crates/metal2vulkan-runtime/src/tests/pass.rs
+index 3ca6962d850e23b74d34b302baafe2caaedbac15..be89c5d0c9be8dec1c0e210aaba12d7f512fbd25 100644
+--- a/crates/metal2vulkan-runtime/src/tests/pass.rs
++++ b/crates/metal2vulkan-runtime/src/tests/pass.rs
+@@ -183,6 +183,107 @@ fn a_clear_color_is_a_float_or_a_saturated_integer() {
+     assert!(none(PixelFormat::RGBA16Float, FormatEmulation::Bfloat));
+ }
+ 
++/// Aspect-scoped `away` and narrowed `back` layout barriers match attachment and resolve roles.
++#[test]
++fn away_and_narrow_back_barriers_match_attachment_aspect_scopes() {
++    use crate::pass::{
++        away_barrier, layout_barrier, narrow_back_barrier, range, AttachmentRole as R,
++    };
++    use crate::record::{FRAGMENT_BACK_ACCESS, FRAGMENT_STAGES};
++    use crate::texture::Attachment;
++    use vk::{
++        AccessFlags2 as A, ImageAspectFlags as F, ImageLayout as L, PipelineStageFlags2 as S,
++    };
++
++    let (all, none) = (S::ALL_COMMANDS.as_raw(), A::NONE.as_raw());
++    let mw = A::MEMORY_WRITE.as_raw();
++    let (att, ro) = (L::ATTACHMENT_OPTIMAL, L::SHADER_READ_ONLY_OPTIMAL);
++    let (fs, fa) = (FRAGMENT_STAGES.as_raw(), FRAGMENT_BACK_ACCESS.as_raw());
++    let cs = S::COLOR_ATTACHMENT_OUTPUT.as_raw();
++    let cr = A::COLOR_ATTACHMENT_READ.as_raw();
++    let cw = A::COLOR_ATTACHMENT_WRITE.as_raw();
++    let ds = (S::EARLY_FRAGMENT_TESTS | S::LATE_FRAGMENT_TESTS).as_raw();
++    let drw = (A::DEPTH_STENCIL_ATTACHMENT_READ | A::DEPTH_STENCIL_ATTACHMENT_WRITE).as_raw();
++    let dw = A::DEPTH_STENCIL_ATTACHMENT_WRITE.as_raw();
++    let dsf = F::DEPTH | F::STENCIL;
++    let sc = |b: vk::ImageMemoryBarrier2<'_>| {
++        let (s0, s1) = (b.src_stage_mask.as_raw(), b.dst_stage_mask.as_raw());
++        [
++            s0,
++            b.src_access_mask.as_raw(),
++            s1,
++            b.dst_access_mask.as_raw(),
++        ]
++    };
++    let mut a = Attachment {
++        view: vk::ImageView::null(),
++        held: None,
++        image: vk::Image::null(),
++        level: 0,
++        layer: 0,
++        layers: 1,
++        aspects: F::COLOR,
++        home: ro,
++        extent: [16, 16],
++        format: vk::Format::R8G8B8A8_UNORM,
++        word: None,
++        samples: vk::SampleCountFlags::TYPE_1,
++        linear: false,
++        volume: false,
++        view_usage: vk::ImageUsageFlags::empty(),
++    };
++    for (aspects, role, stg, away_a, back_a) in [
++        (F::COLOR, R::Target, cs, cr | cw, cw),
++        (F::COLOR, R::ResolvingTarget, cs, cr | cw, cw),
++        (F::COLOR, R::ResolveDst, cs, cr | cw, cw),
++        (F::DEPTH, R::Target, ds, drw, dw),
++        (F::STENCIL, R::Target, ds, drw, dw),
++        (dsf, R::Target, ds, drw, dw),
++        (F::DEPTH, R::ResolvingTarget, ds | cs, drw | cr, dw),
++        (dsf, R::ResolvingTarget, ds | cs, drw | cr, dw),
++        (F::DEPTH, R::ResolveDst, ds | cs, cr | cw | dw, cw | dw),
++        (F::STENCIL, R::ResolveDst, ds | cs, cr | cw | dw, cw | dw),
++        (dsf, R::ResolveDst, ds | cs, cr | cw | dw, cw | dw),
++    ] {
++        a.aspects = aspects;
++        let u = away_barrier(&a, L::UNDEFINED, att, role);
++        assert_eq!(sc(u), [all, none, stg, away_a]);
++        assert_eq!(sc(away_barrier(&a, ro, att, role)), [all, mw, stg, away_a]);
++        let b = narrow_back_barrier(&a, att, ro, role);
++        let f = layout_barrier(a.image, range(&a), att, ro);
++        assert_eq!(sc(b), [stg, back_a, fs, fa]);
++        assert!((b.dst_stage_mask & (S::VERTEX_SHADER | S::ALL_COMMANDS)).is_empty());
++        assert_eq!([sc(f)[0], sc(f)[2]], [all, all]);
++    }
++    let fss = S::FRAGMENT_SHADER.as_raw();
++    let iar = A::INPUT_ATTACHMENT_READ.as_raw();
++    let sr = A::SHADER_READ.as_raw();
++    a.aspects = F::COLOR;
++    for role in [R::Target, R::ResolvingTarget, R::ResolveDst] {
++        for (old, sa) in [(L::UNDEFINED, none), (ro, mw)] {
++            // Color attachments into COLOR_ATTACHMENT_OPTIMAL stay narrow without FRAGMENT_SHADER.
++            let cao = away_barrier(&a, old, L::COLOR_ATTACHMENT_OPTIMAL, role);
++            assert_eq!(sc(cao), [all, sa, cs, cr | cw]);
++            assert!((cao.dst_stage_mask & S::FRAGMENT_SHADER).is_empty());
++            // GENERAL (own_inputs subpassLoad) needs FRAGMENT_SHADER + INPUT_ATTACHMENT_READ.
++            let gen = away_barrier(&a, old, L::GENERAL, role);
++            assert_eq!(sc(gen), [all, sa, cs | fss, cr | cw | iar]);
++            assert!((gen.dst_access_mask & A::SHADER_READ).is_empty());
++            // ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT also covers sampled SHADER_READ in fragments.
++            let fb = away_barrier(&a, old, L::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT, role);
++            assert_eq!(sc(fb), [all, sa, cs | fss, cr | cw | iar | sr]);
++        }
++    }
++    // Depth/stencil targets do not widen to FRAGMENT_SHADER even for GENERAL or feedback layouts.
++    for aspects in [F::DEPTH, F::STENCIL, dsf] {
++        a.aspects = aspects;
++        for new in [L::GENERAL, L::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT] {
++            let b = away_barrier(&a, ro, new, R::Target);
++            assert_eq!(sc(b), [all, mw, ds, drw]);
++        }
++    }
++}
++
+ #[cfg(any(m2v_gpu, m2v_cpu_icd))]
+ mod on_device {
+     use crate::tests::blit::on_device::settled;
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index 8be2ff4518f1ad1a912a29946a1d45fb647bc05f..ddb9c227e0107b38d55709991dc18c2da0fc37b6 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -93,7 +93,7 @@ pub const ARTIFACT_FORMAT_VERSION: u32 = 634;
+ /// changes no behaviour, and then updates that hash alone with the commit saying why, or changes
+ /// behaviour and also bumps this version. The commit that bumps it says what changed; this comment
+ /// keeps no history.
+-pub const RUNTIME_VERSION: u32 = 2642;
++pub const RUNTIME_VERSION: u32 = 2643;
+ 
+ /// Writes a digest as lowercase hex.
+ pub(crate) fn write_hex(f: &mut fmt::Formatter<'_>, name: &str, hash: &Hash256) -> fmt::Result {
