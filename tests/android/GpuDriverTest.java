@@ -185,7 +185,15 @@ public class GpuDriverTest {
             options.clear();
             Experiment.gpu(home, options);
             if (!options.contains("IDROID_PRESENT_AT_COMMIT=1")) throw new AssertionError(options);
-            Experiment.EARLY.set(home, false);
+            for (int exitCode : new int[]{0, 1, 137, 143})
+                if (Experiment.recoverEarly(home, true, exitCode)) throw new AssertionError(exitCode);
+            if (Experiment.recoverEarly(home, false, 139) || !Experiment.EARLY.enabled(home))
+                throw new AssertionError("manual or inactive experiment changed");
+            for (int exitCode : new int[]{139, 134, 135}) {
+                Experiment.EARLY.set(home, true);
+                if (!Experiment.recoverEarly(home, true, exitCode) || Experiment.EARLY.enabled(home))
+                    throw new AssertionError("early presentation after crash " + exitCode);
+            }
             File stamp = new File(home, "display-sync-v3");
             Files.delete(stamp.toPath());
             File old = new File(home, "display-sync-v2");

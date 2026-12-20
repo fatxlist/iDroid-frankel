@@ -57,6 +57,13 @@ enum Experiment {
         } catch (IOException ignored) { }
     }
 
+    // Only retire an active UI experiment on a native crash. Normal shutdown,
+    // low-memory kills and manual gpu-host.args runs carry no such evidence.
+    static boolean recoverEarly(File home, boolean active, int status) {
+        if (!active || (status != 128 + 11 && status != 128 + 6 && status != 128 + 7)) return false;
+        return EARLY.enabled(home) && EARLY.set(home, false);
+    }
+
     static void gpu(File home, List<String> flags) {
         if (DIRECT.enabled(home)) Collections.addAll(flags, "--env", "IDROID_DISPLAY_DIRECT=1");
         if (EARLY.enabled(home) && !NOBATCH.enabled(home)) Collections.addAll(flags, "--env", "IDROID_PRESENT_AT_COMMIT=1");

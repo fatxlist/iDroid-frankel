@@ -286,13 +286,15 @@ final class Kernel {
         return boot == generation && boot == lostDisplayBoot && process != null;
     }
 
-    static void watchGpu(Process host, int boot) {
+    static void watchGpu(Process host, int boot, File home, boolean early) {
         Thread watcher = new Thread(() -> {
             try {
                 int status = host.waitFor();
                 synchronized (Kernel.class) {
                     if (generation != boot || process == null || !process.isAlive() || status == 0) return;
                     Log.e(TAG, "GPU display host exited with status " + status);
+                    if (Experiment.recoverEarly(home, early, status))
+                        Log.w(TAG, "Disabled early presentation after GPU host crash");
                     lostDisplayBoot = boot;
                 }
             } catch (InterruptedException e) {

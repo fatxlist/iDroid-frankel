@@ -233,6 +233,7 @@ bool g_ordered_copy = false;  // Paired with reims-vgpu before the device starts
 bool g_trace = false;  // --trace: a line for each command buffer the GPU completed, with what it holds
 bool g_trace_draws = false;  // --trace-draws: --trace, with each render pass's fragment functions
 bool g_batch = true;  // --no-batch: the bundle's messages one a call, as before SubmitBatch
+int g_hint_max_hz = 0;
 bool g_frame_hint = true;  // --no-frame-hint: no performance hint session (frame_hint.hpp)
 
 std::string format_log(const char* fmt, ...) {
@@ -3660,8 +3661,8 @@ class Host {
       clock_gettime(CLOCK_MONOTONIC, &ts);
       const uint64_t now = static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
       if (now > since_ns)
-        frame_hint_.report(static_cast<int64_t>(now - since_ns), static_cast<int64_t>(period_ns),
-                           drawn);
+        frame_hint_.report(static_cast<int64_t>(now - since_ns),
+                           frame_hint_period(static_cast<int64_t>(period_ns), g_hint_max_hz), drawn);
     }
     return kIOReturnSuccess;
   }
@@ -4001,6 +4002,10 @@ int main(int argc, char** argv) {
   }
   const char* ordered = getenv("IDROID_PRESENT_AT_COMMIT");
   g_ordered_copy = ordered && !strcmp(ordered, "1");
+  const char* limit = getenv("IDROID_HINT_MAX_HZ");
+  if (limit && (!strcmp(limit, "60") || !strcmp(limit, "30"))) g_hint_max_hz = atoi(limit);
+  say("display boot: %ux%u early=%d hint_max_hz=%d", mode_width, mode_height,
+      int(g_ordered_copy), g_hint_max_hz);
   if (argc - arg != 1) {
     fprintf(stderr,
             "usage: gpu-host [-v] [--trace|--trace-draws] [--display RELAY [--mode WxH]] [--surface-ram MiB] [--no-batch]\n"

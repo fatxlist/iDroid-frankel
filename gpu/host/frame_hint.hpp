@@ -84,6 +84,13 @@
 #include <string>
 #include <vector>
 
+// A 120 Hz panel can still be presenting a 30 or 60 Hz guest. Bound
+// only the ADPF workload rate, leaving physical display timing intact.
+inline int64_t frame_hint_period(int64_t panel_ns, int limit_hz) {
+  if (panel_ns <= 0 || (limit_hz != 30 && limit_hz != 60)) return panel_ns;
+  return std::max<int64_t>(panel_ns, 1000000000LL / limit_hz);
+}
+
 class FrameHint {
   using GetManager = void* (*)();
   using CreateSession = void* (*)(void* manager, const int32_t* tids, size_t size, int64_t target_ns);

@@ -6,7 +6,7 @@
     <string name="exp_direct">Direct display</string>
     <string name="exp_direct_detail">Send frames directly to the app without the relay process.</string>
     <string name="exp_early">Early presentation</string>
-    <string name="exp_early_detail">Queue a display copy when the GPU accepts the frame. May flicker. Disables individual GPU messages.</string>
+    <string name="exp_early_detail">Queue a display copy when the GPU accepts the frame. May flicker. Disables individual GPU messages. Turns off after a GPU host crash.</string>
     <string name="exp_blur">Variable blur</string>
     <string name="exp_blur_detail">Use render passes for downsampling and blur. Check the Dock and Control Center.</string>
     <string name="exp_unpaced">Immediate frames</string>

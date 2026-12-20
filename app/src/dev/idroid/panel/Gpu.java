@@ -97,6 +97,9 @@ final class Gpu {
                 List<String> cmd = a.command(host);
                 List<String> flags = Kernel.lines(new File(home, "gpu-host.args"));
                 Experiment.gpu(home, cmd);
+                boolean early = flags.isEmpty() && cmd.contains("IDROID_PRESENT_AT_COMMIT=1");
+                int limit = RefreshMode.current(c).hz;
+                if (limit > 0) Collections.addAll(cmd, "--env", "IDROID_HINT_MAX_HZ=" + limit);
                 cmd.addAll(flags);
                 if (display != null) {
                     Collections.addAll(cmd, "--mode", display.mode());
@@ -112,7 +115,7 @@ final class Gpu {
                 // It listens once it has its device: a moment where there is one.
                 if (listens(p, log, from, SOCKET)) {
                     if (a.probe == Probe.YES)
-                        Kernel.watchGpu(p, Kernel.generation());
+                        Kernel.watchGpu(p, Kernel.generation(), home, early);
                     Log.i(TAG, "the GPU's host is up (" + a.name() + ", " + a.probe + ")");
                     try {
                         File root = new File(home, "root");

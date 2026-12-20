@@ -6,7 +6,7 @@
     <string name="exp_direct">Прямой вывод</string>
     <string name="exp_direct_detail">Передавать кадры приложению без промежуточного процесса.</string>
     <string name="exp_early">Ранний вывод кадров</string>
-    <string name="exp_early_detail">Ставить копирование в очередь при приёме кадра GPU. Возможно мерцание. Отключает раздельные команды GPU.</string>
+    <string name="exp_early_detail">Ставить копирование в очередь при приёме кадра GPU. Возможно мерцание. Отключает раздельные команды GPU. После аварийного завершения процесса GPU опция отключится.</string>
     <string name="exp_blur">Переменное размытие</string>
     <string name="exp_blur_detail">Использовать проходы рендеринга для размытия. Проверьте Dock и Пункт управления.</string>
     <string name="exp_unpaced">Без ожидания развёртки</string>

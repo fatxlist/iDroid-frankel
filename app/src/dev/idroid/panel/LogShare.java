@@ -43,6 +43,7 @@ final class LogShare {
             File home = Kernel.home(c);
             text(out, "device.txt", "Collected " + new Date() + "\n\n" + SettingsActivity.device(c)
                     + "- Saved IPv4 default route: " + NetworkSummary.ipv4(new File(home, "network-v4"))
+                    + "\n- Refresh mode selected: " + Gpu.RefreshMode.current(c)
                     + "\n- CPU rendering selected: " + Gpu.cpuChosen(c)
                     + "\n- Experiments selected: " + java.util.Arrays.toString(java.util.Arrays.stream(Experiment.values())
                             .filter(option -> option.enabled(home)).toArray())

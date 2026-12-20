@@ -714,6 +714,11 @@ void test_shell_and_refresh() {
 }
 
 int main() {
+  check(frame_hint_period(8333333, 60) == 16666666, "60 Hz guest on 120 Hz panel");
+  check(frame_hint_period(16666666, 30) == 33333333, "30 Hz guest on 60 Hz panel");
+  check(frame_hint_period(25000000, 60) == 25000000, "slower physical refresh wins");
+  check(frame_hint_period(8333333, 0) == 8333333, "auto retains physical refresh");
+  check(frame_hint_period(0, 60) == 0, "missing timing stays missing");
   test_shell_and_refresh();
   test_frame_policy();
   test_timeout_samples();
