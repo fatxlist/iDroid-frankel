@@ -1,0 +1,171 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fatxlist <140213329+fatxlist@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 01:10:46 +0400
+Subject: [PATCH] AIR: decode pre-3.7 FUNC_CODE_INST_STORE_OLD (code 24)
+ bitcode records
+
+Signed-off-by: fatxlist <140213329+fatxlist@users.noreply.github.com>
+---
+ crates/metal2vulkan-air/src/bitcode/codes.rs  |  7 ++-
+ .../metal2vulkan-air/src/bitcode/function.rs  | 32 +++++++----
+ .../src/bitcode/function_tests.rs             | 53 +++++++++++++++++++
+ crates/metal2vulkan/src/cache/mod.rs          |  2 +-
+ 4 files changed, 81 insertions(+), 13 deletions(-)
+
+diff --git a/crates/metal2vulkan-air/src/bitcode/codes.rs b/crates/metal2vulkan-air/src/bitcode/codes.rs
+index 5d84fa5c0fada3ae60885dcc20e8e7c149e5da67..4fb2be945df667b360b10d40f1e2867bee12f293 100644
+--- a/crates/metal2vulkan-air/src/bitcode/codes.rs
++++ b/crates/metal2vulkan-air/src/bitcode/codes.rs
+@@ -171,6 +171,9 @@ pub(crate) const FUNC_UNREACHABLE: u32 = 15;
+ pub(crate) const FUNC_PHI: u32 = 16;
+ pub(crate) const FUNC_ALLOCA: u32 = 19;
+ pub(crate) const FUNC_LOAD: u32 = 20;
++/// `INST_STORE_OLD: [ptrty, ptr, val, align, isvolatile]` (pre-3.7 typed-pointer `store` whose
++/// value type is its pointer operand's pointee).
++pub(crate) const FUNC_STORE_OLD: u32 = 24;
+ pub(crate) const FUNC_EXTRACTVAL: u32 = 26;
+ pub(crate) const FUNC_INSERTVAL: u32 = 27;
+ pub(crate) const FUNC_CMP2: u32 = 28;
+@@ -192,11 +195,11 @@ pub(crate) const FUNC_FREEZE: u32 = 58;
+ pub(crate) const FUNC_ATOMICRMW: u32 = 59;
+ pub(crate) const FUNC_BLOCKADDR_USERS: u32 = 60;
+ /// Instruction codes LLVM defines outside the closed instruction set: GEP_OLD, SELECT (the
+-/// pre-`VSELECT` spelling), INVOKE, VAARG, STORE_OLD, INDIRECTBR, CMPXCHG_OLD, ATOMICRMW_OLD,
++/// pre-`VSELECT` spelling), INVOKE, VAARG, INDIRECTBR, CMPXCHG_OLD, ATOMICRMW_OLD,
+ /// RESUME, LANDINGPAD_OLD, STOREATOMIC_OLD, LANDINGPAD, CLEANUPRET, CATCHRET, CATCHPAD,
+ /// CLEANUPPAD, CATCHSWITCH, OPERAND_BUNDLE, CALLBR.
+ pub(crate) const FUNC_UNSUPPORTED: &[u32] = &[
+-    4, 5, 13, 23, 24, 31, 37, 38, 39, 40, 42, 47, 48, 49, 50, 51, 52, 55, 57,
++    4, 5, 13, 23, 31, 37, 38, 39, 40, 42, 47, 48, 49, 50, 51, 52, 55, 57,
+ ];
+ /// Debug records (`DEBUG_RECORD_VALUE` … `DEBUG_RECORD_LABEL`, LLVM 19+): debug info, which the IR
+ /// does not keep, like `DEBUG_LOC`.
+diff --git a/crates/metal2vulkan-air/src/bitcode/function.rs b/crates/metal2vulkan-air/src/bitcode/function.rs
+index c50846e061ed9be4ce9dc9717a645348ecbc7979..d0650772ecc59875ac72024cbb8b3cf504091024 100644
+--- a/crates/metal2vulkan-air/src/bitcode/function.rs
++++ b/crates/metal2vulkan-air/src/bitcode/function.rs
+@@ -33,14 +33,14 @@
+ //! bit is malformed. A call's calling convention is checked (C or fast) and not stored: the
+ //! callee's is.
+ //!
+-//! The typed-pointer spellings without an explicit type (pre-3.7 writers) of `load`, `call` and
+-//! `getelementptr inbounds` (`INBOUNDS_GEP_OLD`) take the type from their pointer operand, as
+-//! LLVM's reader does: every value carries LLVM's type id (`types::TypeIds`), its arguments'
+-//! from the function type, a constant's from its `SETTYPE`, a global's or function's a pointer
+-//! to the object it addresses, an instruction's as the reader's `ResTypeID` gives it
++//! The typed-pointer spellings without an explicit type (pre-3.7 writers) of `load`, `store`
++//! (`STORE_OLD`), `call` and `getelementptr inbounds` (`INBOUNDS_GEP_OLD`) take the type from their
++//! pointer operand, as LLVM's reader does: every value carries LLVM's type id (`types::TypeIds`),
++//! its arguments' from the function type, a constant's from its `SETTYPE`, a global's or function's
++//! a pointer to the object it addresses, an instruction's as the reader's `ResTypeID` gives it
+ //! (`llvm/lib/Bitcode/Reader/BitcodeReader.cpp` at `llvmorg-23.1.2`), and the record's type is
+ //! that id's contained type. The same spellings of `alloca` and `load atomic`, and the older
+-//! `STORE_OLD` and `GEP_OLD` (a GEP that is not inbounds), stay refused.
++//! `GEP_OLD` (a GEP that is not inbounds), stay refused.
+ //!
+ //! # Calls
+ //!
+@@ -1202,10 +1202,22 @@ impl FnDecoder {
+                 };
+                 self.push(s, cx, code, (ty, tid), kind, m)
+             }
+-            FUNC_STORE | FUNC_STOREATOMIC => {
+-                let (ptr, _) = self.pair(s, cx, &mut r, m)?;
+-                let (val, _) = self.pair(s, cx, &mut r, m)?;
+-                let fixed = if code == FUNC_STORE { 2 } else { 4 };
++            FUNC_STORE_OLD | FUNC_STORE | FUNC_STOREATOMIC => {
++                let (ptr, ptr_ty, ptr_tid) = self.pair_id(s, cx, &mut r, m)?;
++                let val = if code == FUNC_STORE_OLD {
++                    if !matches!(cx.types.get(ptr_ty), Some(Type::Ptr { .. })) {
++                        return Err(bad());
++                    }
++                    let elem_tid = Self::contained(cx, ptr_tid, 0);
++                    let elem_ty = cx
++                        .type_ids
++                        .ty(cx.bc_types, elem_tid)
++                        .ok_or_else(|| s.err(BitcodeError::BadType))?;
++                    self.typed(s, cx, &mut r, elem_ty, m)?
++                } else {
++                    self.pair(s, cx, &mut r, m)?.0
++                };
++                let fixed = if code == FUNC_STOREATOMIC { 4 } else { 2 };
+                 if r.left() != fixed {
+                     return Err(bad());
+                 }
+diff --git a/crates/metal2vulkan-air/src/bitcode/function_tests.rs b/crates/metal2vulkan-air/src/bitcode/function_tests.rs
+index 3695a99db6988864005fb3b898122de43861d81b..51a2a18e7fc9f4060c8faf2918ad5f83abc8d05e 100644
+--- a/crates/metal2vulkan-air/src/bitcode/function_tests.rs
++++ b/crates/metal2vulkan-air/src/bitcode/function_tests.rs
+@@ -1247,6 +1247,59 @@ fn typed_pointer_records_without_their_types_read_as_with_them() {
+     unsupported(legacy(1, (4, vec![rel(8, 4), rel(8, 2), rel(8, 3)])), 4);
+ }
+ 
++#[test]
++fn store_old_reads_as_store_and_checks_pointee() {
++    let explicit = decode(&typed_module(&typed_records(true))).unwrap();
++    let mut records = typed_records(false);
++    for (code, _) in &mut records {
++        if *code == 44 {
++            *code = 24;
++        }
++    }
++    assert_eq!(decode(&typed_module(&records)).unwrap(), explicit);
++
++    // Forward-referenced value in STORE_OLD carries no explicit type operand.
++    let fwd = vec![
++        (1, vec![1]),
++        (30, vec![rel(8, 4), rel(8, 2), rel(8, 3)]),
++        (20, vec![rel(9, 8), 3, 0]),
++        (30, vec![rel(10, 5), rel(10, 2), rel(10, 6)]),
++        (20, vec![rel(11, 10), 3, 0]),
++        (34, vec![0, 0, rel(12, 1), rel(12, 11)]),
++        (20, vec![rel(13, 9), 3, 0]),
++        (3, vec![rel(14, 9), 12, 11]),
++        (20, vec![rel(15, 14), 3, 0]),
++        (24, vec![rel(16, 9), rel(16, 12), 3, 0]),
++        (24, vec![rel(16, 10), rel(16, 13), 3, 0]),
++        (24, vec![rel(16, 14), rel(16, 15), 3, 0]),
++        (10, vec![]),
++    ];
++    assert_eq!(decode(&typed_module(&fwd)).unwrap(), explicit);
++
++    let legacy = |i: usize, record: (u64, Vec<u64>)| {
++        let mut r = typed_records(false);
++        r[i] = record;
++        decode(&typed_module(&r))
++    };
++    // Non-pointer `ptr` operand in STORE_OLD is malformed.
++    let e = legacy(9, (24, vec![rel(16, 6), rel(16, 12), 3, 0])).unwrap_err();
++    assert_eq!(
++        bitcode_kind(&e),
++        Some(&BitcodeError::MalformedRecord { block: 12, code: 24 }),
++        "{e}"
++    );
++    // Opaque pointer contains no pointee type.
++    let mut op = typed_records(false);
++    op[7] = (3, vec![rel(14, 9), 11, 11]);
++    for (code, _) in &mut op {
++        if *code == 44 {
++            *code = 24;
++        }
++    }
++    let e = decode(&typed_module(&op)).unwrap_err();
++    assert_eq!(bitcode_kind(&e), Some(&BitcodeError::BadType), "{e}");
++}
++
+ /// [`prefix`]'s module with its metadata spelled as writers before LLVM 4.0 spell it: type 6
+ /// `metadata`, then a first `METADATA` block with `STRING_OLD` 0 `llvm.loop.mustprogress`,
+ /// `OLD_NODE` 1 `!{i32 0, i32 7}` and the `KIND` records of `range` (0) and `llvm.loop` (1), and
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index c06e6a005ccbc36d2a94a7dad80f8b570c311044..ec8b6250e33775705941d05d9e65d1c618aec362 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -60,7 +60,7 @@ mod tests;
+ /// unchanged version, and its bless records the version. Independent of the crate's version and of
+ /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
+ /// history.
+-pub const SEMANTICS_VERSION: u32 = 2484;
++pub const SEMANTICS_VERSION: u32 = 2485;
+ 
+ /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
+ /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another

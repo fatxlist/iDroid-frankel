@@ -17,6 +17,10 @@
 #include "log.h"
 #include "signals.h"
 
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
+
 namespace idroid::scaler {
 namespace {
 
@@ -530,6 +534,154 @@ struct YuvEnlargement {
   std::vector<Tap> x, y;
 };
 
+template <int channels>
+void downscale_yuv8_rows(void* ctx, int first, int last) {
+  const auto& job = *static_cast<const YuvEnlargement*>(ctx);
+  const PlaneCopy& c = job.plane;
+  const Plane& src = c.s->pl[c.plane];
+  const Plane& dst = c.d->pl[c.plane];
+  const Walk& w = c.walk[c.plane];
+  const int max_y = src.h - 1;
+  const int width = int(job.x.size());
+  for (int row = first; row < last; ++row) {
+    uint8_t* line = dst.p + uint64_t(c.y0 + row) * dst.stride + c.x0 * channels;
+    const int32_t py = int32_t(w.y0 + w.dyy * row);
+    const int y0 = std::clamp(py >> 16, 0, max_y);
+    const int y1 = std::clamp((py >> 16) + 1, 0, max_y);
+    const uint32_t ay = (uint32_t(py) >> 8) & 0xff;
+    const uint32_t inv_ay = 256 - ay;
+    const uint8_t* r0 = src.p + uint64_t(y0) * src.stride;
+    const uint8_t* r1 = src.p + uint64_t(y1) * src.stride;
+    int x = 0;
+#if defined(__ARM_NEON)
+    const uint16x8_t v_ay = vdupq_n_u16(uint16_t(ay));
+    const uint16x8_t v_inv_ay = vdupq_n_u16(uint16_t(inv_ay));
+    if constexpr (channels == 1) {
+      for (; x + 8 <= width; x += 8) {
+        uint16_t q00[8], q01[8], q10[8], q11[8], ax[8], inv_ax[8];
+        for (int k = 0; k < 8; ++k) {
+          const Tap& t = job.x[x + k];
+          q00[k] = r0[t.lo];
+          q01[k] = r0[t.hi];
+          q10[k] = r1[t.lo];
+          q11[k] = r1[t.hi];
+          ax[k] = uint16_t(t.weight);
+          inv_ax[k] = uint16_t(256 - t.weight);
+        }
+        const uint16x8_t v_ax = vld1q_u16(ax);
+        const uint16x8_t v_inv = vld1q_u16(inv_ax);
+        const uint16x8_t top = vshrq_n_u16(
+            vmlaq_u16(vmulq_u16(vld1q_u16(q00), v_inv), vld1q_u16(q01), v_ax), 8);
+        const uint16x8_t bot = vshrq_n_u16(
+            vmlaq_u16(vmulq_u16(vld1q_u16(q10), v_inv), vld1q_u16(q11), v_ax), 8);
+        const uint16x8_t res = vshrq_n_u16(vmlaq_u16(vmulq_u16(top, v_inv_ay), bot, v_ay), 8);
+        vst1_u8(line + x, vmovn_u16(res));
+      }
+    } else {
+      for (; x + 4 <= width; x += 4) {
+        uint16_t q00[8], q01[8], q10[8], q11[8], ax[8], inv_ax[8];
+        for (int k = 0; k < 4; ++k) {
+          const Tap& t = job.x[x + k];
+          const int lo = t.lo * 2, hi = t.hi * 2;
+          q00[k * 2] = r0[lo];
+          q00[k * 2 + 1] = r0[lo + 1];
+          q01[k * 2] = r0[hi];
+          q01[k * 2 + 1] = r0[hi + 1];
+          q10[k * 2] = r1[lo];
+          q10[k * 2 + 1] = r1[lo + 1];
+          q11[k * 2] = r1[hi];
+          q11[k * 2 + 1] = r1[hi + 1];
+          ax[k * 2] = ax[k * 2 + 1] = uint16_t(t.weight);
+          inv_ax[k * 2] = inv_ax[k * 2 + 1] = uint16_t(256 - t.weight);
+        }
+        const uint16x8_t v_ax = vld1q_u16(ax);
+        const uint16x8_t v_inv = vld1q_u16(inv_ax);
+        const uint16x8_t top = vshrq_n_u16(
+            vmlaq_u16(vmulq_u16(vld1q_u16(q00), v_inv), vld1q_u16(q01), v_ax), 8);
+        const uint16x8_t bot = vshrq_n_u16(
+            vmlaq_u16(vmulq_u16(vld1q_u16(q10), v_inv), vld1q_u16(q11), v_ax), 8);
+        const uint16x8_t res = vshrq_n_u16(vmlaq_u16(vmulq_u16(top, v_inv_ay), bot, v_ay), 8);
+        vst1_u8(line + x * 2, vmovn_u16(res));
+      }
+    }
+#endif
+    for (; x < width; ++x) {
+      const Tap& t = job.x[x];
+      const uint32_t ax = t.weight, inv_ax = 256 - ax;
+      const uint8_t* q00 = r0 + t.lo * channels;
+      const uint8_t* q01 = r0 + t.hi * channels;
+      const uint8_t* q10 = r1 + t.lo * channels;
+      const uint8_t* q11 = r1 + t.hi * channels;
+      for (int i = 0; i < channels; ++i) {
+        const uint32_t top = (q00[i] * inv_ax + q01[i] * ax) >> 8;
+        const uint32_t bot = (q10[i] * inv_ax + q11[i] * ax) >> 8;
+        line[x * channels + i] = uint8_t((top * inv_ay + bot * ay) >> 8);
+      }
+    }
+  }
+}
+
+template <int channels>
+void turn_downscale_yuv8_rows(void* ctx, int first, int last) {
+  const auto& job = *static_cast<const YuvEnlargement*>(ctx);
+  const PlaneCopy& c = job.plane;
+  const Plane& src = c.s->pl[c.plane];
+  const Plane& dst = c.d->pl[c.plane];
+  const int width = int(job.y.size());
+  constexpr int kTile = 16;
+  for (int r0 = first; r0 < last; r0 += kTile) {
+    const int r1 = std::min(last, r0 + kTile);
+    for (int x0 = 0; x0 < width; x0 += kTile) {
+      const int x1 = std::min(width, x0 + kTile);
+      for (int r = r0; r < r1; ++r) {
+        const Tap& xt = job.x[r];
+        const uint32_t ax = xt.weight, inv_ax = 256 - ax;
+        const int xo0 = xt.lo * channels, xo1 = xt.hi * channels;
+        uint8_t* dstrow = dst.p + uint64_t(c.y0 + r) * dst.stride + (c.x0 + x0) * channels;
+        int x = x0;
+#if defined(__ARM_NEON)
+        const uint16x8_t v_ax = vdupq_n_u16(uint16_t(ax));
+        const uint16x8_t v_inv_ax = vdupq_n_u16(uint16_t(inv_ax));
+        if constexpr (channels == 1) {
+          for (; x + 8 <= x1; x += 8, dstrow += 8) {
+            uint16_t q00[8], q01[8], q10[8], q11[8], ay[8], inv_ay[8];
+            for (int k = 0; k < 8; ++k) {
+              const Tap& yt = job.y[x + k];
+              const uint8_t* sr0 = src.p + uint64_t(yt.lo) * src.stride;
+              const uint8_t* sr1 = src.p + uint64_t(yt.hi) * src.stride;
+              q00[k] = sr0[xo0];
+              q01[k] = sr0[xo1];
+              q10[k] = sr1[xo0];
+              q11[k] = sr1[xo1];
+              ay[k] = uint16_t(yt.weight);
+              inv_ay[k] = uint16_t(256 - yt.weight);
+            }
+            const uint16x8_t top = vshrq_n_u16(
+                vmlaq_u16(vmulq_u16(vld1q_u16(q00), v_inv_ax), vld1q_u16(q01), v_ax), 8);
+            const uint16x8_t bot = vshrq_n_u16(
+                vmlaq_u16(vmulq_u16(vld1q_u16(q10), v_inv_ax), vld1q_u16(q11), v_ax), 8);
+            const uint16x8_t res = vshrq_n_u16(
+                vmlaq_u16(vmulq_u16(top, vld1q_u16(inv_ay)), bot, vld1q_u16(ay)), 8);
+            vst1_u8(dstrow, vmovn_u16(res));
+          }
+        }
+#endif
+        for (; x < x1; ++x, dstrow += channels) {
+          const Tap& yt = job.y[x];
+          const uint32_t ay = yt.weight, inv_ay = 256 - ay;
+          const uint8_t* sr0 = src.p + uint64_t(yt.lo) * src.stride;
+          const uint8_t* sr1 = src.p + uint64_t(yt.hi) * src.stride;
+          for (int i = 0; i < channels; ++i) {
+            const uint32_t top = (sr0[xo0 + i] * inv_ax + sr0[xo1 + i] * ax) >> 8;
+            const uint32_t bot = (sr1[xo0 + i] * inv_ax + sr1[xo1 + i] * ax) >> 8;
+            dstrow[i] = uint8_t((top * inv_ay + bot * ay) >> 8);
+          }
+        }
+      }
+    }
+  }
+}
+
 template <int channels, bool turn>
 void enlarge_yuv8_rows(void* ctx, int first, int last) {
   const auto& job = *static_cast<const YuvEnlargement*>(ctx);
@@ -615,7 +767,19 @@ bool try_copy_or_enlarge_yuv8(const PlaneCopy& c, int rows, bool turn) {
   // Cache filtered rows for enlargement along the source vertical axis.
   // A quarter turn advances along that axis across a destination row.
   const int64_t step = turn ? w.dxy : w.dyy;
-  if (std::abs(step) >= one) return false;
+  if (std::abs(step) >= one) {
+    if (!turn && w.dxy == 0 && w.dyx == 0) {
+      YuvEnlargement job{c, taps(w.x0, w.dxx, width, src.w), {}};
+      Pool::run(rows, c.plane ? downscale_yuv8_rows<2> : downscale_yuv8_rows<1>, &job);
+      return true;
+    }
+    if (turn && w.dxx == 0 && w.dyy == 0) {
+      YuvEnlargement job{c, taps(w.x0, w.dyx, rows, src.w), taps(w.y0, w.dxy, width, src.h)};
+      Pool::run(rows, c.plane ? turn_downscale_yuv8_rows<2> : turn_downscale_yuv8_rows<1>, &job);
+      return true;
+    }
+    return false;
+  }
   YuvEnlargement job{c, taps(w.x0, turn ? w.dyx : w.dxx, turn ? rows : width, src.w),
                      taps(w.y0, step, turn ? width : rows, src.h)};
   auto fn = turn ? (c.plane ? enlarge_yuv8_rows<2, true> : enlarge_yuv8_rows<1, true>)

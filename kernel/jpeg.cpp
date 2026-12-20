@@ -2,10 +2,22 @@
 
 #include "jpeg.h"
 
+#include <pthread.h>
+#include <unistd.h>
+
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
+#include <mutex>
 #include <vector>
+
+#include "signals.h"
+
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 
 namespace idroid::jpeg {
 namespace {
@@ -95,10 +107,18 @@ bool build_huffman(Huffman& h, const uint8_t bits[16], const uint8_t* vals, int 
 class Writer {
  public:
   Writer(uint8_t* out, size_t cap) : p_(out), cap_(cap) {}
+  explicit Writer(std::vector<uint8_t>& vec, size_t reserve_bytes) : vec_(&vec) {
+    vec_->clear();
+    vec_->reserve(reserve_bytes);
+  }
   bool ok() const { return ok_; }
-  size_t size() const { return pos_; }
+  size_t size() const { return vec_ ? vec_->size() : pos_; }
 
   void byte(uint8_t v) {
+    if (vec_) {
+      vec_->push_back(v);
+      return;
+    }
     if (pos_ >= cap_) {
       ok_ = false;
       return;
@@ -106,6 +126,11 @@ class Writer {
     p_[pos_++] = v;
   }
   void bytes(const void* d, size_t n) {
+    if (vec_) {
+      const uint8_t* b = static_cast<const uint8_t*>(d);
+      vec_->insert(vec_->end(), b, b + n);
+      return;
+    }
     if (!ok_ || n > cap_ - pos_) {
       ok_ = false;
       return;
@@ -151,11 +176,110 @@ class Writer {
   }
 
  private:
-  uint8_t* p_;
-  size_t cap_, pos_ = 0;
+  uint8_t* p_ = nullptr;
+  std::vector<uint8_t>* vec_ = nullptr;
+  size_t cap_ = 0, pos_ = 0;
   uint64_t acc_ = 0;
   int nbits_ = 0;
   bool ok_ = true;
+};
+
+// Fork-safe thread pool for parallel JPEG strip encoding (matches scaler::Pool).
+class JpegPool {
+ public:
+  using Fn = void (*)(void*, int, int);
+
+  static void run(int n, Fn f, void* ctx) {
+    JpegPool* p = here();
+    if (!p || !p->workers_ || n <= 1 || !p->one_job_.try_lock()) {
+      f(ctx, 0, n);
+      return;
+    }
+    Job job{f, ctx, n, {0}};
+    {
+      std::lock_guard<std::mutex> hold(p->m_);
+      p->job_ = &job;
+      p->acked_ = 0;
+      ++p->gen_;
+    }
+    p->wake_.notify_all();
+    work(&job);
+    {
+      std::unique_lock<std::mutex> hold(p->m_);
+      p->finished_.wait(hold, [&] { return p->acked_ == p->workers_; });
+      p->job_ = nullptr;
+    }
+    p->one_job_.unlock();
+  }
+
+ private:
+  struct Job {
+    Fn f;
+    void* ctx;
+    int n;
+    std::atomic<int> next;
+  };
+
+  static void work(Job* j) {
+    for (;;) {
+      const int idx = j->next.fetch_add(1);
+      if (idx >= j->n) return;
+      j->f(j->ctx, idx, idx + 1);
+    }
+  }
+
+  static void* main(void* arg) {
+    JpegPool* p = static_cast<JpegPool*>(arg);
+    uint64_t seen = 0;
+    for (;;) {
+      Job* job;
+      {
+        std::unique_lock<std::mutex> hold(p->m_);
+        p->wake_.wait(hold, [&] { return p->gen_ != seen; });
+        seen = p->gen_;
+        job = p->job_;
+      }
+      work(job);
+      {
+        std::lock_guard<std::mutex> hold(p->m_);
+        ++p->acked_;
+      }
+      p->finished_.notify_all();
+    }
+    return nullptr;
+  }
+
+  static JpegPool* here() {
+    static std::atomic<JpegPool*> pool{nullptr};
+    static std::atomic<int> pid{0};
+    static std::mutex making;
+    const int me = getpid();
+    if (pid.load(std::memory_order_acquire) == me) return pool.load(std::memory_order_acquire);
+    if (!making.try_lock()) return nullptr;
+    if (pid.load(std::memory_order_acquire) != me) {
+      JpegPool* p = new JpegPool;
+      const int cpus = int(sysconf(_SC_NPROCESSORS_ONLN));
+      for (int i = 0; i < std::clamp(cpus - 2, 0, 4); ++i) {
+        pthread_t t;
+        if (create_host_thread(&t, nullptr, main, p) != 0) break;
+        pthread_detach(t);
+        ++p->workers_;
+      }
+      pool.store(p, std::memory_order_release);
+      pid.store(me, std::memory_order_release);
+    }
+    making.unlock();
+    return pool.load(std::memory_order_acquire);
+  }
+
+  std::mutex one_job_;
+  std::mutex m_;
+  std::condition_variable wake_;
+  std::condition_variable finished_;
+  Job* job_ = nullptr;
+  uint64_t gen_ = 0;
+  int acked_ = 0;
+  int workers_ = 0;
 };
 
 struct Source {
@@ -342,6 +466,59 @@ void fdct(const int in[64], const int64_t inv_q[64], int out[64]) {
 
   // Pass 2: columns.
   int32_t f[64];
+#if defined(__ARM_NEON)
+  const int32x4_t v_c0382 = vdupq_n_s32(kC0382);
+  const int32x4_t v_c0541 = vdupq_n_s32(kC0541);
+  const int32x4_t v_c0707 = vdupq_n_s32(kC0707);
+  const int32x4_t v_c1306 = vdupq_n_s32(kC1306);
+  const int32x4_t v_half = vdupq_n_s32(kFixHalf);
+  for (int col = 0; col < 8; col += 4) {
+    const int32x4_t r0 = vld1q_s32(ws + 0 * 8 + col);
+    const int32x4_t r1 = vld1q_s32(ws + 1 * 8 + col);
+    const int32x4_t r2 = vld1q_s32(ws + 2 * 8 + col);
+    const int32x4_t r3 = vld1q_s32(ws + 3 * 8 + col);
+    const int32x4_t r4 = vld1q_s32(ws + 4 * 8 + col);
+    const int32x4_t r5 = vld1q_s32(ws + 5 * 8 + col);
+    const int32x4_t r6 = vld1q_s32(ws + 6 * 8 + col);
+    const int32x4_t r7 = vld1q_s32(ws + 7 * 8 + col);
+
+    const int32x4_t t0 = vaddq_s32(r0, r7);
+    const int32x4_t t7 = vsubq_s32(r0, r7);
+    const int32x4_t t1 = vaddq_s32(r1, r6);
+    const int32x4_t t6 = vsubq_s32(r1, r6);
+    const int32x4_t t2 = vaddq_s32(r2, r5);
+    const int32x4_t t5 = vsubq_s32(r2, r5);
+    const int32x4_t t3 = vaddq_s32(r3, r4);
+    const int32x4_t t4 = vsubq_s32(r3, r4);
+
+    const int32x4_t t10 = vaddq_s32(t0, t3);
+    const int32x4_t t13 = vsubq_s32(t0, t3);
+    const int32x4_t t11 = vaddq_s32(t1, t2);
+    const int32x4_t t12 = vsubq_s32(t1, t2);
+
+    vst1q_s32(f + 0 * 8 + col, vaddq_s32(t10, t11));
+    vst1q_s32(f + 4 * 8 + col, vsubq_s32(t10, t11));
+
+    const int32x4_t z1 = vshrq_n_s32(vmlaq_s32(v_half, vaddq_s32(t12, t13), v_c0707), 12);
+    vst1q_s32(f + 2 * 8 + col, vaddq_s32(t13, z1));
+    vst1q_s32(f + 6 * 8 + col, vsubq_s32(t13, z1));
+
+    const int32x4_t o10 = vaddq_s32(t4, t5);
+    const int32x4_t o11 = vaddq_s32(t5, t6);
+    const int32x4_t o12 = vaddq_s32(t6, t7);
+    const int32x4_t z5 = vshrq_n_s32(vmlaq_s32(v_half, vsubq_s32(o10, o12), v_c0382), 12);
+    const int32x4_t z2 = vaddq_s32(vshrq_n_s32(vmlaq_s32(v_half, v_c0541, o10), 12), z5);
+    const int32x4_t z4 = vaddq_s32(vshrq_n_s32(vmlaq_s32(v_half, v_c1306, o12), 12), z5);
+    const int32x4_t z3 = vshrq_n_s32(vmlaq_s32(v_half, o11, v_c0707), 12);
+    const int32x4_t z11 = vaddq_s32(t7, z3);
+    const int32x4_t z13 = vsubq_s32(t7, z3);
+
+    vst1q_s32(f + 5 * 8 + col, vaddq_s32(z13, z2));
+    vst1q_s32(f + 3 * 8 + col, vsubq_s32(z13, z2));
+    vst1q_s32(f + 1 * 8 + col, vaddq_s32(z11, z4));
+    vst1q_s32(f + 7 * 8 + col, vsubq_s32(z11, z4));
+  }
+#else
   for (int col = 0; col < 8; ++col) {
     const int32_t t0 = ws[0 * 8 + col] + ws[7 * 8 + col];
     const int32_t t7 = ws[0 * 8 + col] - ws[7 * 8 + col];
@@ -379,6 +556,7 @@ void fdct(const int in[64], const int64_t inv_q[64], int out[64]) {
     f[1 * 8 + col] = z11 + z4;
     f[7 * 8 + col] = z11 - z4;
   }
+#endif
 
   for (int k = 0; k < 64; ++k) {
     const int64_t p = static_cast<int64_t>(f[kZigzag[k]]) * inv_q[k];
@@ -546,6 +724,24 @@ size_t encode_jpeg(const Surface& src, const EncodeOptions& opt, uint8_t* out, s
   write_dht(wr, 0, 1, kDcChromaBits, kDcChromaVals, 12);
   write_dht(wr, 1, 1, kAcChromaBits, kAcChromaVals, 162);
 
+  const uint32_t mcus_x = (w + mcu_w - 1) / mcu_w;
+  const uint32_t mcus_y = (h + mcu_h - 1) / mcu_h;
+  uint32_t strip_rows = 0, actual_strips = 0;
+  if (s.kind == Source::kYuv420_8 && (sub == 0 || sub == 3) && mcus_y >= 16 && uint64_t(w) * h >= 256 * 256) {
+    uint32_t num_strips = std::min<uint32_t>(mcus_y, 6);
+    strip_rows = (mcus_y + num_strips - 1) / num_strips;
+    while (uint64_t(strip_rows) * mcus_x > 65535 && strip_rows > 1)
+      strip_rows = std::max<uint32_t>(1, 65535u / mcus_x);
+    actual_strips = (mcus_y + strip_rows - 1) / strip_rows;
+    if (actual_strips > 1 && uint64_t(strip_rows) * mcus_x <= 65535) {
+      wr.u16be(0xffdd);
+      wr.u16be(4);
+      wr.u16be(static_cast<uint16_t>(strip_rows * mcus_x));
+    } else {
+      actual_strips = 0;
+    }
+  }
+
   // SOS
   wr.u16be(0xffda);
   wr.u16be(12);
@@ -561,8 +757,6 @@ size_t encode_jpeg(const Surface& src, const EncodeOptions& opt, uint8_t* out, s
   wr.byte(0);
 
   int prev_y = 0, prev_cb = 0, prev_cr = 0;
-  const uint32_t mcus_x = (w + mcu_w - 1) / mcu_w;
-  const uint32_t mcus_y = (h + mcu_h - 1) / mcu_h;
   const int blocks_x = hsam, blocks_y = vsam;
   int yblock[64], cbb[64], crb[64], coef[64];
 
@@ -616,124 +810,162 @@ size_t encode_jpeg(const Surface& src, const EncodeOptions& opt, uint8_t* out, s
     }
     const uint32_t max_x = s.w - 1;
     const uint32_t max_y = s.h - 1;
-    auto load_y = [&](uint32_t ox, uint32_t oy) {
-      const bool fast = (ox + 7 < w) && (oy + 7 < h);
-      if (fast) {
-        for (int j = 0; j < 8; ++j) {
-          const uint8_t* row = s.y + static_cast<uint64_t>(opt.y + oy + j) * s.ys + (opt.x + ox);
-          int* dst = yblock + j * 8;
-          for (int i = 0; i < 8; ++i) dst[i] = ylut[row[i]];
+    auto encode_mcu_rows = [&](Writer& dst_wr, uint32_t my_begin, uint32_t my_end, bool stop_on_err) {
+      int py_dc = 0, pcb_dc = 0, pcr_dc = 0;
+      int yb[64], cb_blk[64], cr_blk[64], cf[64];
+      auto load_y_blk = [&](uint32_t ox, uint32_t oy) {
+        const bool fast = (ox + 7 < w) && (oy + 7 < h);
+        if (fast) {
+          for (int j = 0; j < 8; ++j) {
+            const uint8_t* row = s.y + static_cast<uint64_t>(opt.y + oy + j) * s.ys + (opt.x + ox);
+            int* dst = yb + j * 8;
+            for (int i = 0; i < 8; ++i) dst[i] = ylut[row[i]];
+          }
+        } else {
+          for (int j = 0; j < 8; ++j) {
+            uint32_t py = oy + j;
+            if (py >= h) py = h - 1;
+            const uint8_t* row = s.y + static_cast<uint64_t>(opt.y + py) * s.ys;
+            int* dst = yb + j * 8;
+            for (int i = 0; i < 8; ++i) {
+              uint32_t px = ox + i;
+              if (px >= w) px = w - 1;
+              dst[i] = ylut[row[opt.x + px]];
+            }
+          }
+        }
+      };
+      if (sub == 0) {
+        for (uint32_t my = my_begin; my < my_end && (!stop_on_err || dst_wr.ok()); ++my) {
+          const uint32_t oy = my * 8;
+          for (uint32_t mx = 0; mx < mcus_x && (!stop_on_err || dst_wr.ok()); ++mx) {
+            const uint32_t ox = mx * 8;
+            load_y_blk(ox, oy);
+            fdct(yb, inv_qy, cf);
+            encode_block(dst_wr, cf, dc_y, ac_y, py_dc);
+            const bool fast_c = (ox + 7 < w) && (oy + 7 < h) && ((opt.x & 1) == 0) && ((opt.y & 1) == 0);
+            if (fast_c) {
+              for (int j = 0; j < 8; ++j) {
+                const uint8_t* cr = s.c + static_cast<uint64_t>((opt.y + oy + j) >> 1) * s.cs + (opt.x + ox);
+                int* cb_dst = cb_blk + j * 8;
+                int* cr_dst = cr_blk + j * 8;
+                for (int i = 0; i < 8; i += 2) {
+                  const int cbv = clut[cr[i]];
+                  const int crv = clut[cr[i + 1]];
+                  cb_dst[i] = cbv;
+                  cb_dst[i + 1] = cbv;
+                  cr_dst[i] = crv;
+                  cr_dst[i + 1] = crv;
+                }
+              }
+            } else {
+              for (int j = 0; j < 8; ++j) {
+                uint32_t py = oy + j;
+                if (py >= h) py = h - 1;
+                const uint32_t sy = std::min(opt.y + py, max_y);
+                const uint8_t* cr = s.c + static_cast<uint64_t>(sy >> 1) * s.cs;
+                int* cb_dst = cb_blk + j * 8;
+                int* cr_dst = cr_blk + j * 8;
+                for (int i = 0; i < 8; ++i) {
+                  uint32_t px = ox + i;
+                  if (px >= w) px = w - 1;
+                  const uint32_t sx = std::min(opt.x + px, max_x);
+                  const uint8_t* cp = cr + (sx >> 1) * 2;
+                  cb_dst[i] = clut[cp[0]];
+                  cr_dst[i] = clut[cp[1]];
+                }
+              }
+            }
+            fdct(cb_blk, inv_qc, cf);
+            encode_block(dst_wr, cf, dc_c, ac_c, pcb_dc);
+            fdct(cr_blk, inv_qc, cf);
+            encode_block(dst_wr, cf, dc_c, ac_c, pcr_dc);
+          }
         }
       } else {
-        for (int j = 0; j < 8; ++j) {
-          uint32_t py = oy + j;
-          if (py >= h) py = h - 1;
-          const uint8_t* row = s.y + static_cast<uint64_t>(opt.y + py) * s.ys;
-          int* dst = yblock + j * 8;
-          for (int i = 0; i < 8; ++i) {
-            uint32_t px = ox + i;
-            if (px >= w) px = w - 1;
-            dst[i] = ylut[row[opt.x + px]];
+        // sub == 3 (4:2:0): 16x16 MCU maps directly to an 8x8 chroma block when origin is even.
+        const bool aligned = ((opt.x & 1) == 0) && ((opt.y & 1) == 0);
+        for (uint32_t my = my_begin; my < my_end && (!stop_on_err || dst_wr.ok()); ++my) {
+          const uint32_t oy = my * 16;
+          for (uint32_t mx = 0; mx < mcus_x && (!stop_on_err || dst_wr.ok()); ++mx) {
+            const uint32_t ox = mx * 16;
+            for (int by = 0; by < 2; ++by) {
+              for (int bx = 0; bx < 2; ++bx) {
+                load_y_blk(ox + bx * 8, oy + by * 8);
+                fdct(yb, inv_qy, cf);
+                encode_block(dst_wr, cf, dc_y, ac_y, py_dc);
+              }
+            }
+            if (aligned && (ox + 15 < w) && (oy + 15 < h)) {
+              for (int j = 0; j < 8; ++j) {
+                const uint8_t* cr =
+                    s.c + static_cast<uint64_t>((opt.y + oy + j * 2) >> 1) * s.cs + (opt.x + ox);
+                int* cb_dst = cb_blk + j * 8;
+                int* cr_dst = cr_blk + j * 8;
+                for (int i = 0; i < 8; ++i) {
+                  cb_dst[i] = clut[cr[i * 2]];
+                  cr_dst[i] = clut[cr[i * 2 + 1]];
+                }
+              }
+            } else {
+              for (int j = 0; j < 8; ++j) {
+                const uint32_t py0 = std::min(oy + uint32_t(j) * 2, h - 1);
+                const uint32_t py1 = std::min(oy + uint32_t(j) * 2 + 1, h - 1);
+                const uint8_t* r0 = s.c + static_cast<uint64_t>((opt.y + py0) >> 1) * s.cs;
+                const uint8_t* r1 = s.c + static_cast<uint64_t>((opt.y + py1) >> 1) * s.cs;
+                for (int i = 0; i < 8; ++i) {
+                  const uint32_t px0 = std::min(ox + uint32_t(i) * 2, w - 1);
+                  const uint32_t px1 = std::min(ox + uint32_t(i) * 2 + 1, w - 1);
+                  const uint32_t sx0 = (opt.x + px0) >> 1, sx1 = (opt.x + px1) >> 1;
+                  const int cb = (r0[sx0 * 2] + r0[sx1 * 2] + r1[sx0 * 2] + r1[sx1 * 2] + 2) >> 2;
+                  const int cr = (r0[sx0 * 2 + 1] + r0[sx1 * 2 + 1] + r1[sx0 * 2 + 1] + r1[sx1 * 2 + 1] + 2) >> 2;
+                  cb_blk[j * 8 + i] = clut[cb];
+                  cr_blk[j * 8 + i] = clut[cr];
+                }
+              }
+            }
+            fdct(cb_blk, inv_qc, cf);
+            encode_block(dst_wr, cf, dc_c, ac_c, pcb_dc);
+            fdct(cr_blk, inv_qc, cf);
+            encode_block(dst_wr, cf, dc_c, ac_c, pcr_dc);
           }
         }
       }
     };
-    if (sub == 0) {
-      for (uint32_t my = 0; my < mcus_y && wr.ok(); ++my) {
-        const uint32_t oy = my * 8;
-        for (uint32_t mx = 0; mx < mcus_x && wr.ok(); ++mx) {
-          const uint32_t ox = mx * 8;
-          load_y(ox, oy);
-          fdct(yblock, inv_qy, coef);
-          encode_block(wr, coef, dc_y, ac_y, prev_y);
-          const bool fast_c = (ox + 7 < w) && (oy + 7 < h) && ((opt.x & 1) == 0) && ((opt.y & 1) == 0);
-          if (fast_c) {
-            for (int j = 0; j < 8; ++j) {
-              const uint8_t* cr = s.c + static_cast<uint64_t>((opt.y + oy + j) >> 1) * s.cs + (opt.x + ox);
-              int* cb_dst = cbb + j * 8;
-              int* cr_dst = crb + j * 8;
-              for (int i = 0; i < 8; i += 2) {
-                const int cbv = clut[cr[i]];
-                const int crv = clut[cr[i + 1]];
-                cb_dst[i] = cbv;
-                cb_dst[i + 1] = cbv;
-                cr_dst[i] = crv;
-                cr_dst[i + 1] = crv;
-              }
-            }
-          } else {
-            for (int j = 0; j < 8; ++j) {
-              uint32_t py = oy + j;
-              if (py >= h) py = h - 1;
-              const uint32_t sy = std::min(opt.y + py, max_y);
-              const uint8_t* cr = s.c + static_cast<uint64_t>(sy >> 1) * s.cs;
-              int* cb_dst = cbb + j * 8;
-              int* cr_dst = crb + j * 8;
-              for (int i = 0; i < 8; ++i) {
-                uint32_t px = ox + i;
-                if (px >= w) px = w - 1;
-                const uint32_t sx = std::min(opt.x + px, max_x);
-                const uint8_t* cp = cr + (sx >> 1) * 2;
-                cb_dst[i] = clut[cp[0]];
-                cr_dst[i] = clut[cp[1]];
-              }
-            }
-          }
-          fdct(cbb, inv_qc, coef);
-          encode_block(wr, coef, dc_c, ac_c, prev_cb);
-          fdct(crb, inv_qc, coef);
-          encode_block(wr, coef, dc_c, ac_c, prev_cr);
+
+    if (actual_strips > 1) {
+      std::vector<std::vector<uint8_t>> strips(actual_strips);
+      std::vector<size_t> strip_sizes(actual_strips, 0);
+      const size_t est = std::max<size_t>(4096, (uint64_t(w) * h) / (actual_strips * 2));
+      struct StripJob {
+        decltype(encode_mcu_rows)* fn;
+        std::vector<std::vector<uint8_t>>* strips;
+        std::vector<size_t>* sizes;
+        uint32_t strip_rows, mcus_y;
+        size_t est;
+      } job{&encode_mcu_rows, &strips, &strip_sizes, strip_rows, mcus_y, est};
+      JpegPool::run(int(actual_strips), [](void* ctx, int first, int last) {
+        StripJob& j = *static_cast<StripJob*>(ctx);
+        for (int si = first; si < last; ++si) {
+          const uint32_t y0 = uint32_t(si) * j.strip_rows;
+          const uint32_t y1 = std::min(j.mcus_y, y0 + j.strip_rows);
+          Writer sw((*j.strips)[si], j.est);
+          (*j.fn)(sw, y0, y1, false);
+          sw.entropy_flush();
+          (*j.sizes)[si] = sw.size();
+        }
+      }, &job);
+      for (uint32_t si = 0; si < actual_strips && wr.ok(); ++si) {
+        wr.bytes(strips[si].data(), strip_sizes[si]);
+        if (si + 1 < actual_strips) {
+          wr.byte(0xff);
+          wr.byte(static_cast<uint8_t>(0xd0 | (si & 7)));
         }
       }
-    } else {
-      // sub == 3 (4:2:0): 16x16 MCU maps directly to an 8x8 chroma block when origin is even.
-      const bool aligned = ((opt.x & 1) == 0) && ((opt.y & 1) == 0);
-      for (uint32_t my = 0; my < mcus_y && wr.ok(); ++my) {
-        const uint32_t oy = my * 16;
-        for (uint32_t mx = 0; mx < mcus_x && wr.ok(); ++mx) {
-          const uint32_t ox = mx * 16;
-          for (int by = 0; by < 2; ++by) {
-            for (int bx = 0; bx < 2; ++bx) {
-              load_y(ox + bx * 8, oy + by * 8);
-              fdct(yblock, inv_qy, coef);
-              encode_block(wr, coef, dc_y, ac_y, prev_y);
-            }
-          }
-          if (aligned && (ox + 15 < w) && (oy + 15 < h)) {
-            for (int j = 0; j < 8; ++j) {
-              const uint8_t* cr =
-                  s.c + static_cast<uint64_t>((opt.y + oy + j * 2) >> 1) * s.cs + (opt.x + ox);
-              int* cb_dst = cbb + j * 8;
-              int* cr_dst = crb + j * 8;
-              for (int i = 0; i < 8; ++i) {
-                cb_dst[i] = clut[cr[i * 2]];
-                cr_dst[i] = clut[cr[i * 2 + 1]];
-              }
-            }
-          } else {
-            for (int j = 0; j < 8; ++j) {
-              const uint32_t py0 = std::min(oy + uint32_t(j) * 2, h - 1);
-              const uint32_t py1 = std::min(oy + uint32_t(j) * 2 + 1, h - 1);
-              const uint8_t* r0 = s.c + static_cast<uint64_t>((opt.y + py0) >> 1) * s.cs;
-              const uint8_t* r1 = s.c + static_cast<uint64_t>((opt.y + py1) >> 1) * s.cs;
-              for (int i = 0; i < 8; ++i) {
-                const uint32_t px0 = std::min(ox + uint32_t(i) * 2, w - 1);
-                const uint32_t px1 = std::min(ox + uint32_t(i) * 2 + 1, w - 1);
-                const uint32_t sx0 = (opt.x + px0) >> 1, sx1 = (opt.x + px1) >> 1;
-                const int cb = (r0[sx0 * 2] + r0[sx1 * 2] + r1[sx0 * 2] + r1[sx1 * 2] + 2) >> 2;
-                const int cr = (r0[sx0 * 2 + 1] + r0[sx1 * 2 + 1] + r1[sx0 * 2 + 1] + r1[sx1 * 2 + 1] + 2) >> 2;
-                cbb[j * 8 + i] = clut[cb];
-                crb[j * 8 + i] = clut[cr];
-              }
-            }
-          }
-          fdct(cbb, inv_qc, coef);
-          encode_block(wr, coef, dc_c, ac_c, prev_cb);
-          fdct(crb, inv_qc, coef);
-          encode_block(wr, coef, dc_c, ac_c, prev_cr);
-        }
-      }
+      wr.u16be(0xffd9);
+      return wr.ok() ? wr.size() : 0;
     }
+    encode_mcu_rows(wr, 0, mcus_y, true);
   } else {
     for (uint32_t my = 0; my < mcus_y && wr.ok(); ++my) {
       for (uint32_t mx = 0; mx < mcus_x && wr.ok(); ++mx) {
@@ -975,7 +1207,6 @@ bool decode_jpeg(const uint8_t* data, size_t size, const SurfaceOut& dst,
     } else if (marker == 0xdd) {
       if (slen < 2) return false;
       restart = (seg[0] << 8) | seg[1];
-      if (restart) return false;  // restart markers are not written by the capture path
     } else if (marker == 0xda) {
       if (slen < 4) return false;
       scan_ns = seg[0];
@@ -1078,6 +1309,8 @@ bool decode_jpeg(const uint8_t* data, size_t size, const SurfaceOut& dst,
     idct(nat, cosv, blk);
   };
 
+  const int total_mcus = mcus_x * mcus_y;
+  int mcu_done = 0, mcu_in_restart = 0, rst_idx = 0;
   for (int my = 0; my < mcus_y && !br.err; ++my) {
     for (int mx = 0; mx < mcus_x && !br.err; ++mx) {
       for (int s = 0; s < sc_ns && !br.err; ++s) {
@@ -1093,6 +1326,19 @@ bool decode_jpeg(const uint8_t* data, size_t size, const SurfaceOut& dst,
               std::memcpy(c.px.data() + static_cast<size_t>(oy + y) * c.stride + ox, blk + y * 8, 8);
           }
         }
+      }
+      ++mcu_done;
+      if (restart > 0 && ++mcu_in_restart == restart && mcu_done < total_mcus && !br.err) {
+        br.nbits = 0;
+        br.acc = 0;
+        if (br.pos + 2 > br.n || br.p[br.pos] != 0xff || br.p[br.pos + 1] != (0xd0 | (rst_idx & 7))) {
+          br.err = true;
+          break;
+        }
+        br.pos += 2;
+        std::memset(prev_dc, 0, sizeof prev_dc);
+        mcu_in_restart = 0;
+        rst_idx = (rst_idx + 1) & 7;
       }
     }
   }

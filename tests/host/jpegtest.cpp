@@ -4,10 +4,18 @@
 // does not implement. Build through scripts/test-host.sh (jpegtest).
 #include "../../kernel/jpeg.h"
 
+#include <pthread.h>
+
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <vector>
+
+namespace idroid {
+int create_host_thread(pthread_t* t, const pthread_attr_t* attr, void* (*main)(void*), void* arg) {
+  return pthread_create(t, attr, main, arg);
+}
+}  // namespace idroid
 
 namespace {
 
@@ -84,5 +92,53 @@ int main() {
   std::vector<uint8_t> incomplete = jpeg;
   incomplete[sos + 4] = 2;  // only two of the three frame components
   expect(decode(incomplete), false, "incomplete scan");
+
+  // Parallel DRI/RSTm round-trip on 512x384 420f for both sub=0 (4:4:4) and sub=3 (4:2:0).
+  constexpr uint32_t rw = 512, rh = 384;
+  std::vector<uint8_t> ry(rw * rh), ruv(rw * (rh / 2));
+  for (uint32_t y0 = 0; y0 < rh; ++y0)
+    for (uint32_t x0 = 0; x0 < rw; ++x0)
+      ry[y0 * rw + x0] = uint8_t(32 + ((x0 * 190) / rw + (y0 * 190) / rh) / 2);
+  for (uint32_t y0 = 0; y0 < rh / 2; ++y0) {
+    for (uint32_t x0 = 0; x0 < rw / 2; ++x0) {
+      ruv[y0 * rw + x0 * 2] = uint8_t((64 + x0 / 2) & 255);
+      ruv[y0 * rw + x0 * 2 + 1] = uint8_t((192 - y0 / 2) & 255);
+    }
+  }
+  idroid::jpeg::Surface bigSrc{};
+  bigSrc.pixel_format = fourcc("420f");
+  bigSrc.width = rw;
+  bigSrc.height = rh;
+  bigSrc.plane[0] = ry.data();
+  bigSrc.plane[1] = ruv.data();
+  bigSrc.stride[0] = bigSrc.stride[1] = rw;
+  for (uint8_t sub : {uint8_t{0}, uint8_t{3}}) {
+    idroid::jpeg::EncodeOptions bigOpt{};
+    bigOpt.width = rw;
+    bigOpt.height = rh;
+    bigOpt.subsampling = sub;
+    std::vector<uint8_t> encoded(rw * rh * 2);
+    const size_t n = idroid::jpeg::encode_jpeg(bigSrc, bigOpt, encoded.data(), encoded.size());
+    expect(n != 0, true, sub == 0 ? "DRI 4:4:4 encode" : "DRI 4:2:0 encode");
+    encoded.resize(n);
+    expect(marker(encoded, 0xdd) != encoded.size(), true, sub == 0 ? "DRI 4:4:4 marker" : "DRI 4:2:0 marker");
+    std::vector<uint8_t> dy(rw * rh), duv(rw * (rh / 2));
+    idroid::jpeg::SurfaceOut bigOut{};
+    bigOut.pixel_format = fourcc("420f");
+    bigOut.width = rw;
+    bigOut.height = rh;
+    bigOut.plane[0] = dy.data();
+    bigOut.plane[1] = duv.data();
+    bigOut.stride[0] = bigOut.stride[1] = rw;
+    expect(idroid::jpeg::decode_jpeg(encoded.data(), encoded.size(), bigOut), true,
+           sub == 0 ? "DRI 4:4:4 decode" : "DRI 4:2:0 decode");
+    int max_diff = 0;
+    for (size_t i = 0; i < ry.size(); ++i)
+      max_diff = std::max(max_diff, std::abs(int(dy[i]) - int(ry[i])));
+    if (max_diff > 20) {
+      std::fprintf(stderr, "jpegtest: DRI sub=%u max luma diff %d > 20\n", sub, max_diff);
+      std::exit(1);
+    }
+  }
   std::puts("jpegtest: OK");
 }
