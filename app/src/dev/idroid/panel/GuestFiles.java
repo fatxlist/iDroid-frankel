@@ -41,6 +41,7 @@ final class GuestFiles {
         // cache patches take the display zoom factors and the phone's 4K support from it.
         if (enableCamera) camera(c, root);
         daemonJobs(c, root);
+        AppleServicesEnabler.ensureEnabled(root);
     }
 
     private static void camera(Context c, File root) {

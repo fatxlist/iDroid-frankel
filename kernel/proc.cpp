@@ -4,6 +4,7 @@
 
 #include "battery.h"
 #include "bsd_aio.h"
+#include "fairplay.h"
 #include "fileport.h"
 #include "gpu.h"
 #include "hostlink.h"
@@ -472,9 +473,35 @@ void exec_image(const char* path_in, const char* invoked_path, const char* const
   while (argv_in && argv_in[argc]) ++argc;
   while (envp_in && envp_in[nenv]) ++nenv;
   char** argv = static_cast<char**>(calloc(argc + 1, sizeof(char*)));
-  char** envp = static_cast<char**>(calloc(nenv + 1, sizeof(char*)));
+  std::string inject_libs;
+  const bool do_inject = fairplay::find_dyld_inject(path_buf, &inject_libs);
+  if (do_inject) {
+    const char* b = strrchr(path_buf, '/');
+    logf("ikernel: dyld-inject pid=%d (%s) -> %s", self().pid, b ? b + 1 : path_buf, inject_libs.c_str());
+  }
+  const bool has_store_inj = do_inject && inject_libs.find("libhakios-store.dylib") != std::string::npos;
+  char** envp = static_cast<char**>(calloc(nenv + (do_inject ? 2 : 1) + (has_store_inj ? 4 : 0), sizeof(char*)));
   for (int i = 0; i < argc; ++i) argv[i] = strdup(argv_in[i]);
-  for (int i = 0; i < nenv; ++i) envp[i] = strdup(envp_in[i]);
+  bool merged_inject = false;
+  for (int i = 0; i < nenv; ++i) {
+    if (do_inject && strncmp(envp_in[i], "DYLD_INSERT_LIBRARIES=", 22) == 0) {
+      std::string combined = std::string("DYLD_INSERT_LIBRARIES=") + inject_libs + ":" + (envp_in[i] + 22);
+      envp[i] = strdup(combined.c_str());
+      merged_inject = true;
+    } else {
+      envp[i] = strdup(envp_in[i]);
+    }
+  }
+  if (do_inject && !merged_inject) {
+    std::string entry = std::string("DYLD_INSERT_LIBRARIES=") + inject_libs;
+    envp[nenv++] = strdup(entry.c_str());
+  }
+  if (has_store_inj) {
+    envp[nenv++] = strdup("HAKIOS_GRANT_ACCOUNT_ACCESS=1");
+    envp[nenv++] = strdup("HAKIOS_BYPASS_ACCOUNT_FILTER=1");
+    envp[nenv++] = strdup("HAKIOS_FEED_LOCAL_ACCOUNT=1");
+    envp[nenv++] = strdup("HAKIOS_TOKEN_REUSE=1");
+  }
 
   // XNU shell image activation: replace a script with its interpreter, passing
   // all interpreter arguments, the script path, then the original arguments.

@@ -29,7 +29,7 @@ import java.util.zip.ZipOutputStream;
 final class LogShare {
     private static final long LOG_TAIL = 16L << 20, LOGCAT_TAIL = 4L << 20, CRASH_TAIL = 1L << 20;
     private static final int CRASH_REPORTS = 30;
-    private static final String[] LOGS = {"ikernel.log", "gpu-host.log", "gpu-host.previous.log", "gpu-host.lost.log", "gpu-probe.log", "fwprep.log", "fwprep-job.log", "fwprep-camera.log", "fwprep-registry.log", "fwprep-locale.log"};
+    private static final String[] LOGS = {"ikernel.log", "gpu-host.log", "gpu-host.previous.log", "gpu-host.lost.log", "gpu-probe.log", "fwprep.log", "fwprep-job.log", "fwprep-camera.log", "fwprep-registry.log", "fwprep-locale.log", "root/private/var/tmp/sapd.log", "root/private/var/tmp/hakios.log"};
     private static final String[] SETTINGS = {"ikernel.args", "ikernel.run", "gpu-host.args", "display-mode"};
     private static final String[] CRASH_DIRS = {
         "root/private/var/mobile/Library/Logs/CrashReporter", "root/private/var/root/Library/Logs/CrashReporter",
