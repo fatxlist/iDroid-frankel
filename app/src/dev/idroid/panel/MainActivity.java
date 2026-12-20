@@ -139,6 +139,8 @@ public final class MainActivity extends Activity {
     }
 
     private Kernel.EndListener end;  // Kernel.onEnd while this activity is the one
+    private Runnable gpuLost;  // Kernel.onGpuLost, likewise
+    private boolean gpuLostShown;  // its card is on the panel
     private BootHelp bootHelp;
     private int lastDensityDpi;
     private final ReturnKey returnKey = new ReturnKey();
@@ -196,6 +198,10 @@ public final class MainActivity extends Activity {
             });
         };
         Kernel.onEnd = end;
+        gpuLost = () -> runOnUiThread(() -> {
+            if (!isFinishing() && !isDestroyed()) showGpuLost();
+        });
+        Kernel.onGpuLost = gpuLost;
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         // The whole screen, under the system bars and around a camera cutout, as the
         // phone's own panel goes around its.
@@ -776,8 +782,18 @@ public final class MainActivity extends Activity {
         sound = startSound;
         new Thread(() -> {  // (it looks for a running system at its panel socket first)
             boolean first = Setup.firstBoot(app);  // before the boot: it makes what tells
-            BootStats previous = Kernel.stats;
-            Kernel.State state = Kernel.boot(app);
+            BootStats previous;
+            Kernel.State state;
+            synchronized (Kernel.class) {
+                if (Kernel.gpuGaveUp()) {  // lost while this activity was away, or it is made anew
+                    runOnUiThread(() -> {
+                        if (link == startLink && !isFinishing() && !isDestroyed()) showGpuLost();
+                    });
+                    return;
+                }
+                previous = Kernel.stats;
+                state = Kernel.boot(app);
+            }
             // A reconnect skips GuestFiles.install. Never create input for a running guest.
             if (state == Kernel.State.RUNNING && MicLink.available(app)) {
                 runOnUiThread(() -> {
@@ -1016,6 +1032,10 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onStop() {
+        if (gpuLostShown && !isChangingConfigurations()) {
+            gpuLostShown = false;
+            Kernel.gpuGaveUpSeen();
+        }
         if (mic != null) { mic.focus(false); mic = null; }
         if (motionLink != null) { motionLink.release(); motionLink = null; }
         LocationLink.stop(this);
@@ -1045,7 +1065,13 @@ public final class MainActivity extends Activity {
         if (visible == self) visible = null;
         self.clear();
         if (Kernel.onEnd == end) Kernel.onEnd = null;
+        if (Kernel.onGpuLost == gpuLost) Kernel.onGpuLost = null;
         if (camera != null) { camera.close(); camera = null; }
         super.onDestroy();
+    }
+
+    private void showGpuLost() {
+        gpuLostShown = true;
+        panel.showFailure(getString(R.string.gpu_lost), getString(R.string.gpu_lost_detail));
     }
 }

@@ -29,7 +29,7 @@ import java.util.zip.ZipOutputStream;
 final class LogShare {
     private static final long LOG_TAIL = 16L << 20, LOGCAT_TAIL = 4L << 20, CRASH_TAIL = 1L << 20;
     private static final int CRASH_REPORTS = 30;
-    private static final String[] LOGS = {"ikernel.log", "gpu-host.log", "gpu-host.previous.log", "gpu-probe.log", "fwprep.log", "fwprep-job.log", "fwprep-camera.log", "fwprep-registry.log", "fwprep-locale.log"};
+    private static final String[] LOGS = {"ikernel.log", "gpu-host.log", "gpu-host.previous.log", "gpu-host.lost.log", "gpu-probe.log", "fwprep.log", "fwprep-job.log", "fwprep-camera.log", "fwprep-registry.log", "fwprep-locale.log"};
     private static final String[] SETTINGS = {"ikernel.args", "ikernel.run", "gpu-host.args", "display-mode"};
     private static final String[] CRASH_DIRS = {
         "root/private/var/mobile/Library/Logs/CrashReporter", "root/private/var/root/Library/Logs/CrashReporter",
@@ -214,11 +214,16 @@ final class LogShare {
     // ProcessBuilder truncates ikernel.log even if the user only reopens the app to
     // share a failure. Keep one bounded tail per device, never a growing log history.
     static void beforeBoot(File home) {
-        File previous = new File(home, PREVIOUS);
+        keepTail(home, "ikernel.log", PREVIOUS, PREVIOUS_BYTES);
+    }
+
+    /** Keeps the last bytes of a log, in whole lines, under another name. */
+    static void keepTail(File home, String log, String as, int bytes) {
+        File previous = new File(home, as);
         File tmp = null;
-        try (RandomAccessFile in = new RandomAccessFile(new File(home, "ikernel.log"), "r")) {
+        try (RandomAccessFile in = new RandomAccessFile(new File(home, log), "r")) {
             long end = in.length();
-            long start = Math.max(0, end - PREVIOUS_BYTES);
+            long start = Math.max(0, end - bytes);
             in.seek(start == 0 ? 0 : start - 1);
             int preceding = start == 0 ? '\n' : in.read();
             byte[] data = new byte[(int) (end - start)];

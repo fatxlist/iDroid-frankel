@@ -3,10 +3,14 @@
 // Host test of the CPU placement's reading of the CPU's clusters, and of which threads it places,
 // how often it looks, and what it does with a refusal.
 //   scripts/test-host.sh
+#include <condition_variable>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
+#include <sched.h>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "../../gpu/host/gpu_perf.hpp"
@@ -703,6 +707,121 @@ void test_compile_thread_refusal() {
         "once background nice succeeds it is recorded and not retried again");
 }
 
+void test_process_allowed_union() {
+  const std::vector<int> all8 = {0, 1, 2, 3, 4, 5, 6, 7};
+  check(joined(gpu_process_allowed({{7}, {4, 5, 6, 7}, all8}, all8)) == "0,1,2,3,4,5,6,7",
+        "single-thread pin on leader does not narrow process allowed CPUs");
+  check(joined(gpu_process_allowed({{0, 1, 2, 3}, {0, 1, 2, 3}}, all8)) == "0,1,2,3",
+        "process-wide cpuset narrowing is preserved");
+  check(joined(gpu_process_allowed({}, {0, 1, 2})) == "0,1,2",
+        "empty thread mask list falls back to online CPUs");
+  check(joined(gpu_process_allowed({{3, 1}, {1, 0}}, {})) == "0,1,3",
+        "empty online list returns sorted deduplicated thread union");
+
+  // MT6899-style topology (4x 2.2 GHz + 3x 3.25 GHz + 1x 3.4 GHz): toggling the thread-group
+  // leader's per-thread affinity between 0-7, 7, and 4-7 must not trigger false "1 of 1 CPUs"
+  // drops or squeeze frame threads onto a single core.
+  Fake fake;
+  g = &fake;
+  fake.policies = {{2200000, {0, 1, 2, 3}}, {3250000, {4, 5, 6}}, {3400000, {7}}};
+  fake.threads = {{100, "libgpuhost.so"}, {101, "gpu-service"}, {102, "m2v-submit"},
+                  {103, "rvg-compile-0"}};
+  fake.now = std::chrono::steady_clock::time_point(std::chrono::seconds(50));
+
+  std::vector<int> main_mask = all8;
+  std::vector<int> worker_mask = all8;
+  fake.allowed = gpu_process_allowed({main_mask, {4, 5, 6, 7}, worker_mask}, all8);
+  GpuPerf perf(seam_say, test_seams());
+  perf.init();
+  perf.apply_placement();
+  check(perf.has_p_cores() && joined(perf.p_cpus()) == "4,5,6,7",
+        "MT6899 starts pinned to 4-7");
+  check(joined(fake.affinities[101]) == "4,5,6,7" && joined(fake.affinities[102]) == "4,5,6,7",
+        "frame threads pinned to 4-7");
+  const size_t pins_after_init = fake.pins.size();
+
+  for (const std::vector<int>& leader_pin :
+       std::vector<std::vector<int>>{{7}, {4, 5, 6, 7}, {7}, all8, {7}}) {
+    main_mask = leader_pin;
+    fake.allowed = gpu_process_allowed({main_mask, fake.affinities[101], worker_mask}, all8);
+    fake.now += std::chrono::milliseconds(500);
+    perf.apply_placement();
+  }
+  check(perf.has_p_cores() && joined(perf.p_cpus()) == "4,5,6,7",
+        "thread-group leader single-core pins keep MT6899 P-core placement stable");
+  check(logged("1 of 1 CPUs") == 0, "no false 1-CPU placement drop logged");
+  check(fake.pins.size() == pins_after_init,
+        "frame threads are neither squeezed onto 1 core nor repinned during leader pins");
+
+  // Moving the entire process to a background cpuset clamps all threads and disables P-core pin.
+  main_mask = {0, 1, 2, 3};
+  worker_mask = {0, 1, 2, 3};
+  fake.affinities[101] = {0, 1, 2, 3};
+  fake.affinities[102] = {0, 1, 2, 3};
+  fake.allowed = gpu_process_allowed({main_mask, fake.affinities[101], worker_mask}, all8);
+  fake.now += std::chrono::milliseconds(100);
+  perf.apply_placement();
+  check(!perf.has_p_cores(), "process-wide background cpuset still disables P-core pinning");
+}
+
+void test_self_allowed_ignores_main_thread_pin() {
+  cpu_set_t orig_mask;
+  CPU_ZERO(&orig_mask);
+  if (sched_getaffinity(0, sizeof orig_mask, &orig_mask) != 0) return;
+
+  const std::vector<int> initial = GpuPerf::self_allowed();
+  if (initial.size() < 2) return;
+
+  // Keep a sibling thread alive with the process's original affinity mask while pinning only
+  // this thread (the thread-group leader) to one CPU.
+  std::mutex m;
+  std::condition_variable cv;
+  bool ready = false, stop = false;
+  std::thread sibling([&] {
+    std::unique_lock<std::mutex> lk(m);
+    ready = true;
+    cv.notify_one();
+    cv.wait(lk, [&] { return stop; });
+  });
+  {
+    std::unique_lock<std::mutex> lk(m);
+    cv.wait(lk, [&] { return ready; });
+  }
+
+  cpu_set_t one;
+  CPU_ZERO(&one);
+  CPU_SET(initial[0], &one);
+  const bool pinned = sched_setaffinity(0, sizeof one, &one) == 0;
+  std::vector<int> status_cpus;
+  std::vector<int> process_cpus;
+  if (pinned) {
+    if (FILE* f = fopen("/proc/self/status", "r")) {
+      char line[512];
+      while (fgets(line, sizeof line, f)) {
+        if (strncmp(line, "Cpus_allowed_list:", 18) != 0) continue;
+        status_cpus = gpu_parse_cpulist(line + 18);
+        break;
+      }
+      fclose(f);
+    }
+    process_cpus = GpuPerf::self_allowed();
+    sched_setaffinity(0, sizeof orig_mask, &orig_mask);
+  }
+  {
+    std::lock_guard<std::mutex> lk(m);
+    stop = true;
+  }
+  cv.notify_one();
+  sibling.join();
+
+  if (pinned) {
+    check(status_cpus.size() == 1 && status_cpus[0] == initial[0],
+          "/proc/self/status narrows to 1 CPU when only the main thread is pinned");
+    check(process_cpus == initial,
+          "GpuPerf::self_allowed() retains full process CPUs while main thread is pinned to 1 CPU");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -726,6 +845,8 @@ int main() {
   test_exynos2400_plan();
   test_dynamic_replan_and_cpuset_reset();
   test_deferred_scan_after_throttle();
+  test_process_allowed_union();
+  test_self_allowed_ignores_main_thread_pin();
   printf("%s: %d failure(s)\n", failures ? "FAIL" : "ok", failures);
   return failures != 0;
 }

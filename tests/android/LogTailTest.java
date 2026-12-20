@@ -76,8 +76,49 @@ public class LogTailTest {
         }
     }
 
+    private static void keepTail() throws IOException {
+        File dir = Files.createTempDirectory("keep-tail").toFile();
+        File src = new File(dir, "gpu-host.log");
+        File dst = new File(dir, "gpu-host.lost.log");
+        try {
+            // Short text: copied verbatim.
+            Files.write(src.toPath(), "one\ntwo\n".getBytes(StandardCharsets.UTF_8));
+            LogShare.keepTail(dir, "gpu-host.log", "gpu-host.lost.log", 100);
+            if (!"one\ntwo\n".equals(new String(Files.readAllBytes(dst.toPath()), StandardCharsets.UTF_8)))
+                throw new AssertionError("short text");
+
+            // Too long: drops partial leading line, keeps whole lines only.
+            Files.write(src.toPath(), "first line\nsecond\nthird\n".getBytes(StandardCharsets.UTF_8));
+            LogShare.keepTail(dir, "gpu-host.log", "gpu-host.lost.log", 10);
+            if (!"third\n".equals(new String(Files.readAllBytes(dst.toPath()), StandardCharsets.UTF_8)))
+                throw new AssertionError("too long whole lines");
+
+            // Boundary exactly at start of a line (preceding byte is '\n').
+            Files.write(src.toPath(), "abc\n1234\n5678\n".getBytes(StandardCharsets.UTF_8));
+            LogShare.keepTail(dir, "gpu-host.log", "gpu-host.lost.log", 10);
+            if (!"1234\n5678\n".equals(new String(Files.readAllBytes(dst.toPath()), StandardCharsets.UTF_8)))
+                throw new AssertionError("exact line boundary in keepTail");
+
+            // Single line longer than the limit removes old destination.
+            Files.write(src.toPath(), "0123456789\n".getBytes(StandardCharsets.UTF_8));
+            LogShare.keepTail(dir, "gpu-host.log", "gpu-host.lost.log", 4);
+            if (dst.exists()) throw new AssertionError("single overlong line kept stale dst");
+
+            // Missing source removes old destination.
+            Files.write(dst.toPath(), "stale\n".getBytes(StandardCharsets.UTF_8));
+            Files.delete(src.toPath());
+            LogShare.keepTail(dir, "gpu-host.log", "gpu-host.lost.log", 100);
+            if (dst.exists()) throw new AssertionError("missing source kept stale dst");
+        } finally {
+            src.delete();
+            dst.delete();
+            dir.delete();
+        }
+    }
+
     private static void rotation() throws IOException {
         previousBoot();
+        keepTail();
         File dir = Files.createTempDirectory("share").toFile();
         try {
             File first = archive(dir, 1);
