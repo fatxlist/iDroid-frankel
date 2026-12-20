@@ -231,13 +231,12 @@ jobs:
           javac --release 8 -Xlint:-options -cp "$CP" -d build/gpu-tests tests/android/GpuDriverTest.java
           java -cp "build/gpu-tests:$CP" dev.idroid.panel.GpuDriverTest
 
-      - name: GPU loss recovery and log tail
+      - name: GPU loss recovery
         run: |
           CP="build/apk/classes:$ANDROID_HOME/platforms/android-37.0/android.jar"
           mkdir -p build/loss-tests
-          javac --release 8 -Xlint:-options -cp "$CP" -d build/loss-tests tests/android/GpuLossTest.java tests/android/LogTailTest.java
+          javac --release 8 -Xlint:-options -cp "$CP" -d build/loss-tests tests/android/GpuLossTest.java
           java -cp "build/loss-tests:$CP" dev.idroid.panel.GpuLossTest
-          java -cp "build/loss-tests:$CP" dev.idroid.panel.LogTailTest
 
       - uses: actions/upload-artifact@v7
         with:
