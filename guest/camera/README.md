@@ -56,8 +56,15 @@ reconnect with new rate and shape handshakes; the latter avoids asking for UHD60
 after selecting 1080p60. High-rate requests from a UHD reader are deferred in
 either setter order until that replacement connection. A same-shape crossing
 between 30 and high rates also reconnects so Android can apply the saved
-still/video combination. Additional smaller data outputs and 30 fps shrinkage
-continue to share the current source. The telephoto stream takes camera socket
+still/video combination. Pending transitions survive repeated rate setters and
+empty intermediate output snapshots; UHD waits for a compatible smaller pool
+instead of reopening at 60 fps, and only a replacement handshake or stop clears
+the pending rate. Publication revalidates the complete output set and rate after
+open, and a failed conditional restart retries when the missing properties
+return. A larger pool installed before a compatible rate discards frames rather
+than upscaling the old source. A still-only snapshot is not a continuous source
+and keeps publication pending until preview/video returns. Additional smaller
+data outputs and 30 fps shrinkage continue to share the current source. The telephoto stream takes camera socket
 mode 9.
 
 Above 30 fps CameraLink asks for the frames unsharpened (`EDGE_MODE` off):

@@ -500,8 +500,11 @@ class Host {
       say("the region's file is not among this process's");
       return false;
     }
-    dma_heap_fd_ = open("/dev/dma_heap/system", O_RDONLY | O_CLOEXEC);
-    say("dma-heap zero-copy: %s", dma_heap_fd_ >= 0 ? "/dev/dma_heap/system" : "unavailable");
+    const char* dma_env = getenv("IDROID_DMA_HEAP");
+    if (dma_env && strcmp(dma_env, "1") == 0)
+      dma_heap_fd_ = open("/dev/dma_heap/system", O_RDONLY | O_CLOEXEC);
+    say("dma-heap zero-copy: %s",
+        dma_heap_fd_ >= 0 ? "/dev/dma_heap/system" : "disabled (swappable memfd)");
     const uint64_t end = (size_ - RGFX_CURSOR_SPAN) & ~(kPage - 1);
     free_[RGFX_CONTEXT_ALLOCATIONS_OFFSET] = end - RGFX_CONTEXT_ALLOCATIONS_OFFSET;
     perf_.init();

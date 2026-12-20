@@ -618,15 +618,10 @@ func cameraCapabilityPatches(p cameraPatchParams) []codePatch {
 				words: []uint32{branch(telephotoPtr, slotAddr+16)}},
 			// With the telephoto display zoom, video 60 fps resolves the wide-dual device and
 			// gets three significant zoom stops (0.6x, 1x, 3.2x), where every other video
-			// format has at most two. -[CAMZoomControl
-			// configureForContinuousZoomWithZoomFactor:zoomPoints:
-			// createButtonForMaxZoomFactor:compactPlatterLayout:animated:] then lays the
-			// control out as a row of buttons instead of a single button with a dial:
-			// `csinc w8, w23, wzr, ls` sets w8 (the mode selector) to w23 (whether a
-			// max-zoom button is asked for) only for two or fewer significant stops, and to
-			// 1 otherwise; video never asks for that button (w23 = 0). Follow w23 alone so
-			// the control mode is the single-button one whenever there is no max-zoom
-			// button: csinc w8, w23, wzr, ls -> mov w8, w23.
+			// format has at most two. The continuous zoom control uses a row of buttons
+			// for this configuration and its single-button mode when no maximum-zoom
+			// button is present. Select the mode directly from whether that button exists
+			// instead of deriving it from the number of stops.
 			codePatch{addr: 0x1BF2E3868,
 				sum:   "53530b415c05ba1c6e565b20977348669ecf8c6d1c4bb525d0e7bdd337244e15",
 				words: []uint32{0x2A1703E8}},
