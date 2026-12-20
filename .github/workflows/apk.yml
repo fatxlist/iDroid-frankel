@@ -219,7 +219,7 @@ jobs:
       - name: Camera preview conversion
         run: |
           cc -O2 -Wall -Wextra -Werror -shared -fPIC -I"$JAVA_HOME/include" -I"$JAVA_HOME/include/linux" \
-            app/jni/camera.c app/jni/video.c -o "$RUNNER_TEMP/camera.so"
+            app/jni/camera.c -o "$RUNNER_TEMP/camera.so"
           javac --release 8 -Xlint:-options -d "$RUNNER_TEMP" app/src/dev/idroid/panel/CameraYuv.java tests/android/CameraYuvTest.java
           java -cp "$RUNNER_TEMP" dev.idroid.panel.CameraYuvTest
           java -Xcheck:jni -cp "$RUNNER_TEMP" dev.idroid.panel.CameraYuvTest "$RUNNER_TEMP/camera.so"

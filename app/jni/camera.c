@@ -64,6 +64,20 @@ JNIEXPORT jboolean JNICALL Java_dev_idroid_panel_CameraYuv_packChroma(
   return JNI_TRUE;
 }
 
+JNIEXPORT jboolean JNICALL Java_dev_idroid_panel_CameraYuv_sameBytes(JNIEnv* env, jclass type,
+    jobject a, jint first, jobject b, jint second, jint length) {
+  (void)type;
+  if (first < 0 || second < 0 || length <= 0 ||
+      (*env)->GetDirectBufferCapacity(env, a) < (jlong)first + length ||
+      (*env)->GetDirectBufferCapacity(env, b) < (jlong)second + length)
+    return JNI_FALSE;
+  const uint8_t* u = (*env)->GetDirectBufferAddress(env, a);
+  const uint8_t* v = (*env)->GetDirectBufferAddress(env, b);
+  if (!u || !v) return JNI_FALSE;
+  // Two views of the same decoder memory need no reads at all.
+  return u + first == v + second || memcmp(u + first, v + second, (size_t)length) == 0;
+}
+
 // Native Y-plane copy/rotation (0, 90, 180, 270) avoiding per-byte Java loop overhead.
 JNIEXPORT jboolean JNICALL Java_dev_idroid_panel_CameraYuv_packLuma(
     JNIEnv* env, jclass type, jbyteArray output, jint offset, jobject y, jint yp,
