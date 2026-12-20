@@ -27,9 +27,9 @@ index 7497d3c279b9a3e4d8e65af9d580c7643d787d6a..43c1135c60b074f489b0199198117788
 -/// The most expected GPU run, in nanoseconds, of the command buffers one group holds, summed, and
 -/// of a queue's submissions behind its oldest not seen complete ([`room`]): 16 ms, the owner's
 -/// line for an intolerable wait. Each command buffer's
-+/// Limit the number of command buffers sent to the mobile driver at once.
-+/// A burst can otherwise retain sixteen buffers and their resources until completion.
-+pub(crate) const GROUP: usize = 8;
++/// Keep up to sixteen command buffers per submit to avoid doubling submit overhead,
++/// while capping expected GPU work at 12 ms for 60 Hz frame headroom.
++pub(crate) const GROUP: usize = 16;
 +
 +/// Budget 12 ms of estimated GPU time per group and behind the oldest submission
 +/// (see [`room`]), leaving headroom in a 60 Hz frame for presentation. Each buffer's

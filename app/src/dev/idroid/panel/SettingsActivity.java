@@ -145,7 +145,9 @@ public final class SettingsActivity extends Activity {
         root.addView(scroll, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1));
         setContentView(root);
 
-        Experiment.recoverDisplay(Kernel.home(this));
+        java.io.File home = Kernel.home(this);
+        Experiment.recoverDisplay(home);
+        Experiment.applyPixelDefaults(home);
         if (saved != null) {
             page = Page.valueOf(saved.getString("page", Page.MAIN.name()));
             textAsset = saved.getString("text");

@@ -57,6 +57,18 @@ enum Experiment {
         } catch (IOException ignored) { }
     }
 
+    // One-time Pixel 10 defaults: enable hardware H.264/HEVC video decode and direct
+    // display, and clear unstable/diagnostic flags (NOBATCH, TRACE, EARLY).
+    static void applyPixelDefaults(File home) {
+        File stamp = new File(home, "pixel-perf-v1");
+        if (stamp.exists()) return;
+        if (!DIRECT.set(home, true) || !AVC.set(home, true) || !HEVC.set(home, true)) return;
+        if (!NOBATCH.set(home, false) || !TRACE.set(home, false) || !EARLY.set(home, false)) return;
+        try {
+            stamp.createNewFile();
+        } catch (IOException ignored) { }
+    }
+
     // Only retire an active UI experiment on a native crash. Normal shutdown,
     // low-memory kills and manual gpu-host.args runs carry no such evidence.
     static boolean recoverEarly(File home, boolean active, int status) {

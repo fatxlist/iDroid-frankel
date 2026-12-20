@@ -210,6 +210,21 @@ public class GpuDriverTest {
             Experiment.DIRECT.set(home, false);
             Files.delete(old.toPath());
             Files.delete(stamp.toPath());
+            // Verify one-time Pixel 10 performance defaults.
+            Experiment.NOBATCH.set(home, true);
+            Experiment.TRACE.set(home, true);
+            Experiment.EARLY.set(home, true);
+            Experiment.applyPixelDefaults(home);
+            if (!Experiment.DIRECT.enabled(home) || !Experiment.AVC.enabled(home)
+                    || !Experiment.HEVC.enabled(home) || Experiment.NOBATCH.enabled(home)
+                    || Experiment.TRACE.enabled(home) || Experiment.EARLY.enabled(home))
+                throw new AssertionError("pixel perf defaults not applied");
+            // Subsequent user changes after stamp must persist.
+            Experiment.AVC.set(home, false);
+            Experiment.applyPixelDefaults(home);
+            if (Experiment.AVC.enabled(home)) throw new AssertionError("pixel perf defaults re-applied");
+            Files.delete(new File(home, "pixel-perf-v1").toPath());
+            for (Experiment option : Experiment.values()) option.set(home, false);
             checkCacheReset(home);
             checkDriverCache(home);
             List<String> blur = new java.util.ArrayList<>();

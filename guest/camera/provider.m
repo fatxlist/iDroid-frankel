@@ -298,7 +298,7 @@ static int stream_copy(CFTypeRef o, CFStringRef k, CFAllocatorRef a,
   (void)a;
   *out = NULL;
   struct StreamState *state = CMBaseObjectGetDerivedStorage(o);
-  enum { minFrameRate = 15, maxFrameRate = 30 };
+  enum { minFrameRate = 15, maxFrameRate = 60 };
   NSDictionary *empty = [NSDictionary dictionary];
   NSDictionary *configuration =
       @{@"Width" : @(state->width),

@@ -58,7 +58,7 @@ static bool convertPreview(CVPixelBufferRef source, CVPixelBufferRef image) {
                           CVPixelBufferGetWidth(image), CVPixelBufferGetBytesPerRow(image)};
   const uint8_t bgra[] = {3, 2, 1, 0};
   vImage_Error err = vImageConvert_420Yp8_CbCr8ToARGB8888(
-      &planes[0], &planes[1], &output, &info, bgra, 255, kvImageDoNotTile);
+      &planes[0], &planes[1], &output, &info, bgra, 255, kvImageNoFlags);
   CVPixelBufferUnlockBaseAddress(image, 0);
   CVPixelBufferUnlockBaseAddress(source, kCVPixelBufferLock_ReadOnly);
   return err == kvImageNoError;
@@ -67,10 +67,10 @@ static bool convertPreview(CVPixelBufferRef source, CVPixelBufferRef image) {
 @implementation IDroidPreviewConverter
 - (BOOL)shouldSkipPreview:(CMSampleBufferRef)sample {
   // The provider timestamps frames against the host clock. If the queue is
-  // three 30 Hz frames behind, keep updating the viewfinder as it catches up.
+  // three 60 Hz frames behind, keep updating the viewfinder as it catches up.
   double now = CMTimeGetSeconds(CMClockGetTime(CMClockGetHostTimeClock()));
   double pts = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sample));
-  if (now - pts > 0.100 && now - _lastPreview < 0.060) return YES;
+  if (now - pts > 0.050 && now - _lastPreview < 0.030) return YES;
   _lastPreview = now;
   return NO;
 }

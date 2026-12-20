@@ -48,10 +48,8 @@ final class CameraLink implements Closeable {
     static final String LIGHT_PREVIEW = "iphone_light_preview";
 
     static boolean lightPreview(Context context) {
-        int quality = context.getSharedPreferences(PhoneDisplay.PREFS, Context.MODE_PRIVATE)
-                .getInt(PhoneDisplay.SCALE, PhoneDisplay.DEFAULT_SCALE);
         return context.getSharedPreferences("panel", Context.MODE_PRIVATE)
-                .getBoolean(LIGHT_PREVIEW, quality == PhoneDisplay.BALANCED);
+                .getBoolean(LIGHT_PREVIEW, false);
     }
 
     static final int REQUEST = 71;
@@ -560,8 +558,15 @@ final class CameraLink implements Closeable {
             builder.set(CaptureRequest.SCALER_ROTATE_AND_CROP, cameraRotation);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && zoomRatio != null)
             builder.set(CaptureRequest.CONTROL_ZOOM_RATIO, zoomRatio);
-        if (template == CameraDevice.TEMPLATE_PREVIEW && previewFps != null)
-            builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, previewFps);
+        if (template == CameraDevice.TEMPLATE_PREVIEW) {
+            builder.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO);
+            builder.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_FAST);
+            builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_FAST);
+            builder.set(CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE,
+                    CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE_FAST);
+            if (previewFps != null)
+                builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, previewFps);
+        }
         if (torchOn) builder.set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_TORCH);
         builder.addTarget(target);
         return builder.build();
@@ -569,14 +574,18 @@ final class CameraLink implements Closeable {
 
     private void startPreview(Client client, Size[] sizes, CameraCharacteristics info) {
         try {
-            // Match the guest's 30 fps capture profile only if the HAL advertises
-            // that fixed range. Leave still capture and unsupported devices alone.
+            // Prefer 60 fps for responsive preview, then variable up to 60, then 30 fps.
             previewFps = null;
+            android.util.Range<Integer> fixed60 = null, var60 = null, fixed30 = null;
             android.util.Range<Integer>[] ranges =
                     info.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES);
             if (ranges != null) for (android.util.Range<Integer> range : ranges) {
-                if (range.getLower() == 30 && range.getUpper() == 30) previewFps = range;
+                int lo = range.getLower(), hi = range.getUpper();
+                if (lo == 60 && hi == 60) fixed60 = range;
+                else if (hi == 60 && (var60 == null || lo > var60.getLower())) var60 = range;
+                else if (lo == 30 && hi == 30) fixed30 = range;
             }
+            previewFps = fixed60 != null ? fixed60 : var60 != null ? var60 : fixed30;
             OutputStream out = client.socket.getOutputStream();
             // A display mode that changed meanwhile would choose other sizes than the guest has.
             Size still = client.sentStill != null ? client.sentStill : stillSize(activity, info, sizes);
@@ -630,6 +639,7 @@ final class CameraLink implements Closeable {
                     lastSizes = client.sentPreview + "/" + client.sentStill;
                     Log.i("iDroidCamera", "Camera2 " + camera.getId() + " preview " + reader.getWidth() + "x" +
                           reader.getHeight() + " still " + still.getWidth() + "x" + still.getHeight() + " copy rotation " + copyRotation
+                          + (previewFps == null ? "" : " fps " + previewFps)
                           + (zoomRatio == null ? "" : " zoom " + zoomRatio));
                     try {
                         configured.setRepeatingRequest(request(CameraDevice.TEMPLATE_PREVIEW, reader.getSurface()),
@@ -682,17 +692,21 @@ final class CameraLink implements Closeable {
         final int opened = generation;
         int width = size.getWidth(), height = size.getHeight(), rotation = copyRotation;
         int payload = 1 + Long.BYTES;
-        byte[] frame = new byte[payload + width * height * 3 / 2];
+        int slots = tag == 0 ? 2 : 1;
+        byte[][] frames = new byte[slots][payload + width * height * 3 / 2];
+        ByteBuffer[] headers = new ByteBuffer[slots];
+        for (int i = 0; i < slots; i++) {
+            frames[i][0] = (byte) tag;
+            headers[i] = ByteBuffer.wrap(frames[i]).order(ByteOrder.LITTLE_ENDIAN);
+        }
         CameraYuv yuv = new CameraYuv(width, height, rotation, tag == 0 && DisplayLink.LOADED);
-        frame[0] = (byte) tag;
-        ByteBuffer header = ByteBuffer.wrap(frame).order(ByteOrder.LITTLE_ENDIAN);
-        // acquireLatestImage needs two free slots in addition to the waiting preview.
-        int maxImages = tag == 1 ? 2 : 3;
+        // acquireLatestImage needs headroom so 60 fps bursts never stall the Camera2 HAL.
+        int maxImages = tag == 1 ? 2 : 4;
         ImageReader images = ImageReader.newInstance(width, height, ImageFormat.YUV_420_888, maxImages);
         images.setOnImageAvailableListener(new ImageReader.OnImageAvailableListener() {
-            private boolean sending;
-            private Image pending;
-            private boolean shotAtAcquisition;
+            private boolean inFlight;
+            private int readySlot = -1;
+            private int freeSlot;
 
             private boolean active() {
                 return !closed && !paused && current == client && opened == generation;
@@ -700,62 +714,65 @@ final class CameraLink implements Closeable {
 
             @Override public void onImageAvailable(ImageReader source) {
                 if (!active() || (source != reader && source != stillReader)) return;
-                if (sending && tag == 1) return;
+                if (inFlight && tag == 1) return;
                 Image next = tag == 1 ? source.acquireNextImage() : source.acquireLatestImage();
                 if (next == null) return;
-                // A preview waiting on the socket cannot satisfy a later shutter request.
-                shotAtAcquisition = client.pendingPreviewShots > 0;
-                if (sending) {
-                    // A short socket stall shouldn't cost the recorder a frame. On
-                    // longer stalls keep draining Camera2 and replace stale previews.
-                    if (pending != null) {
-                        pending.close();
-                        replacedFrames++;
-                    }
-                    pending = next;
-                    return;
-                }
-                send(source, next);
-            }
-
-            private void send(ImageReader source, Image next) {
+                int slot = tag == 0 ? freeSlot : 0;
+                byte[] buf = frames[slot];
                 try (Image image = next) {
                     retries = errors = 0;
-                    header.putLong(1, image.getTimestamp());
+                    headers[slot].putLong(1, image.getTimestamp());
                     Image.Plane[] planes = image.getPlanes();
                     Image.Plane y = planes[0], u = planes[1], v = planes[2];
-                    yuv.copy(frame, payload,
+                    yuv.copy(buf, payload,
                             y.getBuffer(), y.getRowStride(), y.getPixelStride(),
                             u.getBuffer(), u.getRowStride(), u.getPixelStride(),
                             v.getBuffer(), v.getRowStride(), v.getPixelStride());
                     if (tag == 0) {
-                        frame[0] = 0;
-                        if (shotAtAcquisition) {
-                            frame[0] = 1;
+                        buf[0] = 0;
+                        if (client.pendingPreviewShots > 0) {
+                            buf[0] = 1;
                             client.pendingPreviewShots--;
                         }
                     }
                 }
-                sending = true;
+                if (tag == 0 && inFlight) {
+                    if (readySlot != -1) replacedFrames++;
+                    readySlot = slot;
+                    return;
+                }
+                dispatch(source, slot);
+            }
+
+            private void dispatch(ImageReader source, int slot) {
+                inFlight = true;
+                if (tag == 0) freeSlot = 1 - slot;
+                final byte[] buf = frames[slot];
                 sender.post(() -> {
                     boolean delivered = false;
                     try {
                         if (active()) {
-                            out.write(frame);
+                            out.write(buf);
                             delivered = true;
-                            if (frame[0] == 0) previewFrames++;
+                            if (buf[0] == 0) previewFrames++;
                             else photoFrames++;
                         }
                     } catch (IOException e) { disconnect(client.socket); }
                     final boolean sent = delivered;
                     handler.post(() -> {
-                        sending = false;
-                        if (tag == 1 && sent) onImageAvailable(source);
-                        else if (pending != null) {
-                            Image latest = pending;
-                            pending = null;
-                            if (sent && active() && source == reader) send(source, latest);
-                            else latest.close();
+                        if (tag == 1) {
+                            inFlight = false;
+                            if (sent) onImageAvailable(source);
+                        } else if (readySlot != -1) {
+                            int nextSlot = readySlot;
+                            readySlot = -1;
+                            if (sent && active() && source == reader) dispatch(source, nextSlot);
+                            else {
+                                inFlight = false;
+                                freeSlot = 0;
+                            }
+                        } else {
+                            inFlight = false;
                         }
                     });
                 });

@@ -88,6 +88,7 @@ final class AvcProtocol {
             P010.convert(nv12, 2 * chroma, nv12.length, P010.UV);
             return;
         }
+        if (DisplayLink.LOADED && CameraYuv.toVideoRange8(nv12, chroma)) return;
         for (int i = 0; i < chroma; i++) nv12[i] = VIDEO_Y[nv12[i] & 255];
         for (int i = chroma; i < nv12.length; i++) nv12[i] = VIDEO_UV[nv12[i] & 255];
     }

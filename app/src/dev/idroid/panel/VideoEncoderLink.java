@@ -26,7 +26,7 @@ final class VideoEncoderLink {
     private static final int NV12 = MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar;
     private final MediaCodec codec;
     private final MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
-    private final int width, height, stride, slice;
+    private final int width, height, stride, slice, fps;
     private final byte[] pixels;
     private byte[] encoded = new byte[65536];
     private final Semaphore queued = new Semaphore(0);
@@ -39,7 +39,8 @@ final class VideoEncoderLink {
         if (w <= 0 || h <= 0 || w > 4096 || h > 4096 || ((w | h) & 1) != 0) return;
         MediaFormat format = MediaFormat.createVideoFormat(MIME, w, h);
         format.setInteger(MediaFormat.KEY_COLOR_FORMAT, NV12);
-        format.setInteger(MediaFormat.KEY_FRAME_RATE, 30);
+        format.setInteger(MediaFormat.KEY_FRAME_RATE, 60);
+        format.setInteger(MediaFormat.KEY_OPERATING_RATE, 60);
         format.setInteger(MediaFormat.KEY_BIT_RATE, w * h * 9);
         format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1);
         format.setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0);
@@ -55,12 +56,18 @@ final class VideoEncoderLink {
                     continue;
                 if (!Arrays.asList(entry.getSupportedTypes()).contains(MIME)) continue;
                 MediaCodecInfo.CodecCapabilities caps = entry.getCapabilitiesForType(MIME);
-                if (!caps.isFormatSupported(format) || Arrays.stream(caps.colorFormats).noneMatch(c -> c == NV12))
-                    continue;
+                if (Arrays.stream(caps.colorFormats).noneMatch(c -> c == NV12)) continue;
+                int chosenFps = 60;
+                if (!caps.isFormatSupported(format)) {
+                    format.setInteger(MediaFormat.KEY_FRAME_RATE, 30);
+                    format.removeKey(MediaFormat.KEY_OPERATING_RATE);
+                    if (!caps.isFormatSupported(format)) continue;
+                    chosenFps = 30;
+                }
                 codec = MediaCodec.createByCodecName(entry.getName());
                 codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
                 codec.start();
-                new VideoEncoderLink(codec, w, h).record(socket, in, out);
+                new VideoEncoderLink(codec, w, h, chosenFps).record(socket, in, out);
                 return;
             }
         } catch (RuntimeException e) {
@@ -70,10 +77,11 @@ final class VideoEncoderLink {
         }
     }
 
-    private VideoEncoderLink(MediaCodec codec, int w, int h) throws IOException {
+    private VideoEncoderLink(MediaCodec codec, int w, int h, int fps) throws IOException {
         this.codec = codec;
         width = w;
         height = h;
+        this.fps = fps;
         MediaFormat layout = codec.getInputFormat();
         stride = layout.getInteger(MediaFormat.KEY_STRIDE, width);
         int rows = layout.getInteger(MediaFormat.KEY_SLICE_HEIGHT, height);
@@ -112,7 +120,7 @@ final class VideoEncoderLink {
                     codec.setParameters(sync);
                 }
                 in.readFully(pixels);
-                submit(++frames * 1000000L / 30);
+                submit(++frames * 1000000L / fps);
                 queued.release();
             }
         } finally {
@@ -128,7 +136,7 @@ final class VideoEncoderLink {
         try {
             while (true) {
                 queued.acquire();
-                receive(++frames * 1000000L / 30);
+                receive(++frames * 1000000L / fps);
                 boolean key = (info.flags & MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0;
                 if (frames == 1 && !key) throw new IOException("AVC stream needs an IDR");
                 out.writeInt(key ? info.size : -info.size);

@@ -98,7 +98,10 @@ final class Kernel {
         BootStats boot = new BootStats(android.os.SystemClock.elapsedRealtime(), DisplayLink.frames());
         stats = boot;
         File home = home(c);
-        if (!safe) Experiment.recoverDisplay(home);
+        if (!safe) {
+            Experiment.recoverDisplay(home);
+            Experiment.applyPixelDefaults(home);
+        }
         java.util.List<String> extra = safe ? java.util.Collections.emptyList() : lines(new File(home, "ikernel.args"));
         java.util.List<String> decoders = takeDecoderOptions(extra);
         String customSerial = serial(c);

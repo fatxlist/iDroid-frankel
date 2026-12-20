@@ -13,6 +13,9 @@ final class CameraYuv {
 
     private static native boolean packChroma(byte[] dst, int offset, ByteBuffer u, int up,
             ByteBuffer v, int vp, int stride, int width, int rows, boolean rotate);
+    private static native boolean packLuma(byte[] dst, int offset, ByteBuffer y, int yp,
+            int stride, int width, int height, int rotation);
+    static native boolean toVideoRange8(byte[] data, int chromaOffset);
 
     CameraYuv(int width, int height, int rotation) {
         this(width, height, rotation, false);
@@ -29,7 +32,10 @@ final class CameraYuv {
     void copy(byte[] dst, int start, ByteBuffer y, int yRow, int yPixel,
               ByteBuffer u, int uRow, int uPixel, ByteBuffer v, int vRow, int vPixel) {
         int uv = start + width * height;
-        plane(y, yRow, yPixel, dst, start, width, height, 1);
+        if (!(nativePreview && yPixel == 1 && y.isDirect()
+                && packLuma(dst, start, y, y.position(), yRow, width, height, rotation))) {
+            plane(y, yRow, yPixel, dst, start, width, height, 1);
+        }
         if ((rotation == 0 || rotation == 180) && uPixel == vPixel && (uPixel == 1 || uPixel == 2)) {
             if (nativePreview && uPixel == 2 && uRow == vRow && u.isDirect() && v.isDirect()) {
                 long span = (long) (height / 2 - 1) * uRow + width - 1;
@@ -48,7 +54,10 @@ final class CameraYuv {
     // at the final Cb, so read the last Cr from V even when the rows are packed.
     void copyNv12Direct(byte[] dst, int start, ByteBuffer y, int yRow,
                         ByteBuffer u, int uRow, ByteBuffer v, int vRow) {
-        plane(y, yRow, 1, dst, start, width, height, 1);
+        if (!(DisplayLink.LOADED && y.isDirect()
+                && packLuma(dst, start, y, y.position(), yRow, width, height, 0))) {
+            plane(y, yRow, 1, dst, start, width, height, 1);
+        }
         int uv = start + width * height;
         int pu = u.position(), pv = v.position();
         int halfH = height / 2;
