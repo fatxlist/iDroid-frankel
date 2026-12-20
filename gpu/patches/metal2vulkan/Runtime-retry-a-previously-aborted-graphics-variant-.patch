@@ -20,8 +20,8 @@ index a99dd6ea8c0be7f3f1a3c5f2c185eba67f4eb2c2..3c379c0070232eb065c39c9a56ee29c7
      /// The pipeline cache header the device's driver writes ([`usable_header`]), set before the
      /// reaper makes the cache; unset where the driver writes none.
      header: OnceLock<[u8; 32]>,
-+    // Bounded list of aborting variants. Never persist driver handles or shader bytes.
-+    pub(crate) aborted_graphics: Mutex<Vec<[u8; 41]>>,
++    // One bounded hint. Never persist driver handles or shader bytes.
++    pub(crate) aborted_graphics: OnceLock<[u8; 41]>,
      pipelines: Mutex<Pipelines>,
      /// Signalled once the reaper made the cache.
      made: Condvar,
@@ -29,58 +29,35 @@ index a99dd6ea8c0be7f3f1a3c5f2c185eba67f4eb2c2..3c379c0070232eb065c39c9a56ee29c7
              dir: dir.map(Path::to_owned),
              blob: OnceLock::new(),
              header: OnceLock::new(),
-+            aborted_graphics: Mutex::new(Vec::new()),
++            aborted_graphics: OnceLock::new(),
              pipelines: Mutex::new(Pipelines {
                  made: false,
                  seeding: false,
-@@ -1552,6 +1555,54 @@ impl Caches {
+@@ -1552,6 +1555,31 @@ impl Caches {
          )
      }
  
-+    const MAX_ABORTED_GRAPHICS: usize = 64;
-+
-+    pub(crate) fn has_abort(&self, key: &[u8; 41]) -> bool {
-+        lock(&self.aborted_graphics).contains(key)
-+    }
-+
-+    /// Restore only whole records from a compatible Vulkan pipeline cache.
++    /// Restore only a whole record from a compatible Vulkan pipeline cache.
 +    pub(crate) fn load_abort(&self, header: &[u8; 32]) {
 +        let _ = self.header.set(*header);
 +        let Some(dir) = self.dir() else { return };
-+        let max = 24 + 32 + 41 * Self::MAX_ABORTED_GRAPHICS;
-+        let Ok(Some(bytes)) = read_whole(&dir.join("graphics-abort-v1"), Some(max)) else {
++        let Ok(Some(bytes)) = read_whole(&dir.join("graphics-abort-v1"), Some(24 + 32 + 41)) else {
 +            return;
 +        };
-+        if let Some(rest) = unframe(&bytes).and_then(|data| data.strip_prefix(header.as_slice())) {
-+            if rest.len() % 41 != 0 {
-+                return;
-+            }
-+            let mut list = lock(&self.aborted_graphics);
-+            list.clear();
-+            for chunk in rest.chunks_exact(41).take(Self::MAX_ABORTED_GRAPHICS) {
-+                if let Ok(key) = chunk.try_into() {
-+                    list.push(key);
-+                }
++        if let Some(key) = unframe(&bytes).and_then(|data| data.strip_prefix(header.as_slice())) {
++            if let Ok(key) = key.try_into() {
++                let _ = self.aborted_graphics.set(key);
 +            }
 +        }
 +    }
 +
-+    /// Remember up to MAX_ABORTED_GRAPHICS compiler aborts. A write failure leaves memory intact.
++    /// Keep the first compiler abort. A failure to write leaves the in-memory hint intact.
 +    pub(crate) fn remember_abort(&self, key: [u8; 41]) {
-+        let snapshot = {
-+            let mut list = lock(&self.aborted_graphics);
-+            if list.contains(&key) || list.len() >= Self::MAX_ABORTED_GRAPHICS {
-+                return;
-+            }
-+            list.push(key);
-+            list.clone()
-+        };
++        if self.aborted_graphics.set(key).is_err() {
++            return;
++        }
 +        if let (Some(dir), Some(header)) = (self.dir(), self.header.get()) {
-+            let mut data = Vec::with_capacity(32 + snapshot.len() * 41);
-+            data.extend_from_slice(header.as_slice());
-+            for entry in &snapshot {
-+                data.extend_from_slice(entry.as_slice());
-+            }
++            let data = [header.as_slice(), key.as_slice()].concat();
 +            let _ = write_whole(&dir.join("graphics-abort-v1"), &[&frame(&data), &data]);
 +        }
 +    }
@@ -88,7 +65,7 @@ index a99dd6ea8c0be7f3f1a3c5f2c185eba67f4eb2c2..3c379c0070232eb065c39c9a56ee29c7
      /// The cache directory, where the device has one.
      pub(crate) fn dir(&self) -> Option<&Path> {
          self.dir.as_deref()
-@@ -1680,7 +1731,7 @@ impl Caches {
+@@ -1680,7 +1708,7 @@ impl Caches {
          let size = empty.map_or(0, |cache| unsafe { data_size(device, cache) });
          counters.set(Gauge::PipelineCacheBytes, size);
          if let Some(header) = header {
@@ -124,7 +101,7 @@ index ae6eff8c983dff34f809d7de77a21f6b6444e4f0..e9215b2460873f63d20b40b23af9ebd0
              eprintln!("metal2vulkan: pipeline: {}", described());
          }
 -        let made = if subset.is_empty() {
-+        let conservative = subset.is_empty() && core.caches.has_abort(&key);
++        let conservative = subset.is_empty() && core.caches.aborted_graphics.get() == Some(&key);
 +        let made = if conservative {
 +            // On a later request only, leave the driver's optimizer and both
 +            // caches out. Keep the shader, layout, MSAA and render state intact.
@@ -170,7 +147,7 @@ diff --git a/crates/metal2vulkan-runtime/src/tests/cache.rs b/crates/metal2vulka
 index 340101bb06909d2c886f5811441377519192ddb3..2e79caba828bafc239ca9be361f5da3f081b7983 100644
 --- a/crates/metal2vulkan-runtime/src/tests/cache.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/cache.rs
-@@ -1163,3 +1163,33 @@ fn stores_in_threads_and_processes_racing_writes_moves_and_flips_corrupt_nothing
+@@ -1163,3 +1163,30 @@ fn stores_in_threads_and_processes_racing_writes_moves_and_flips_corrupt_nothing
          assert_ne!(read, Some(false), "key {k} whole");
      }
  }
@@ -186,21 +163,18 @@ index 340101bb06909d2c886f5811441377519192ddb3..2e79caba828bafc239ca9be361f5da3f
 +    let key = [7; 41];
 +    let other = [8; 41];
 +    let first = open([1; 32]);
-+    assert!(!first.has_abort(&key));
++    assert!(first.aborted_graphics.get().is_none());
 +    first.remember_abort(key);
 +    first.remember_abort(other);
-+    assert!(first.has_abort(&key));
-+    assert!(first.has_abort(&other));
++    assert_eq!(first.aborted_graphics.get(), Some(&key));
 +    drop(first);
-+    let reopened = open([1; 32]);
-+    assert!(reopened.has_abort(&key));
-+    assert!(reopened.has_abort(&other));
-+    assert!(!open([2; 32]).has_abort(&key));
++    assert_eq!(open([1; 32]).aborted_graphics.get(), Some(&key));
++    assert!(open([2; 32]).aborted_graphics.get().is_none());
 +    let path = scratch.0.join("graphics-abort-v1");
 +    let mut bytes = fs::read(&path).expect("abort hint");
 +    bytes[70] ^= 1;
 +    fs::write(&path, bytes).expect("corrupt hint");
-+    assert!(!open([1; 32]).has_abort(&key));
++    assert!(open([1; 32]).aborted_graphics.get().is_none());
 +    fs::write(&path, b"short").expect("truncate hint");
-+    assert!(!open([1; 32]).has_abort(&key));
++    assert!(open([1; 32]).aborted_graphics.get().is_none());
 +}
