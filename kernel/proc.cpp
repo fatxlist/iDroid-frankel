@@ -876,7 +876,7 @@ void shed_under_pressure() {
   // not relief. Capacity 512 (> 20 s * 16 severe kills/s = 320), only expired slots reused,
   // and entries are recorded only after a successful kill.
   constexpr int kCooldownCap = 512;
-  constexpr int64_t kCooldownNs = 20000000000LL;
+  constexpr int64_t kCooldownNs = 60000000000LL;
   static struct {
     uint64_t hash;
     int64_t at_ns;

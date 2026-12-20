@@ -31,13 +31,15 @@ import java.io.FileDescriptor;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 
-/** One hardware AVC or HEVC session at a time on an app-private socket. */
+/** Hardware AVC or HEVC sessions on an app-private socket (up to MAX_SESSIONS concurrent). */
 final class VideoDecoderLink implements Closeable {
     private static final String TAG = "iDroidVideo";
     private static final int EOS = MediaCodec.BUFFER_FLAG_END_OF_STREAM;
-    private static final int PAUSE_MS = 5 * 60 * 1000;
+    private static final int PAUSE_MS = 45 * 1000;
+    private static final int MAX_SESSIONS = 6;
     private final File path;
-    private LocalSocket bound, current; // guarded by this
+    private LocalSocket bound; // guarded by this
+    private final java.util.Set<LocalSocket> active = new java.util.HashSet<>(); // guarded by this
     private volatile boolean closed;
 
     VideoDecoderLink(File path) { this.path = path; }
@@ -114,7 +116,7 @@ final class VideoDecoderLink implements Closeable {
     @Override public synchronized void close() {
         if (closed) return;
         closed = true;
-        if (current != null) shutdown(current);
+        for (LocalSocket s : active) shutdown(s);
         if (bound != null) {
             shutdown(bound); // wake accept(); the listener thread owns the descriptors
             path.delete();
@@ -126,11 +128,11 @@ final class VideoDecoderLink implements Closeable {
             while (!closed) {
                 LocalSocket peer = listener.accept();
                 synchronized (this) {
-                    if (closed || current != null) { // reject a second session without queuing behind a paused one
+                    if (closed || active.size() >= MAX_SESSIONS) {
                         peer.close();
                         continue;
                     }
-                    current = peer;
+                    active.add(peer);
                     new Thread(() -> servePeer(peer), "video-decoder").start();
                 }
             }
@@ -144,7 +146,7 @@ final class VideoDecoderLink implements Closeable {
     }
 
     private synchronized void finished(LocalSocket peer) {
-        if (current == peer) current = null;
+        active.remove(peer);
     }
 
     private void servePeer(LocalSocket socket) {

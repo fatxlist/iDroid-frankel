@@ -182,6 +182,45 @@ long do_openat2(int dirfd, const char* rel, uint64_t flags, uint64_t resolve) {
 
 }  // namespace
 
+bool g_var_private = false;
+bool g_tmp_private = false;
+bool g_etc_private = false;
+
+bool probe_private_link(const char* name, const char* expect_rel, const char* expect_abs) {
+  char p[kMax], target[kMax];
+  if (g_root_len + 1 + strlen(name) + 1 > kMax) return false;
+  snprintf(p, sizeof p, "%s/%s", g_root, name);
+  ssize_t n = readlink(p, target, sizeof target - 1);
+  if (n <= 0) return false;
+  target[n] = 0;
+  return strcmp(target, expect_rel) == 0 || strcmp(target, expect_abs) == 0;
+}
+
+bool rewrite_root_symlink(const char* guest, size_t plen, char* buf, size_t* out_len) {
+  if (plen > 5 && g_var_private && memcmp(guest, "/var/", 5) == 0) {
+    if (8 + plen + 1 > kMax) return false;
+    memcpy(buf, "/private", 8);
+    memcpy(buf + 8, guest, plen + 1);
+    *out_len = 8 + plen;
+    return true;
+  }
+  if (plen > 5 && g_tmp_private && memcmp(guest, "/tmp/", 5) == 0) {
+    if (8 + plen + 1 > kMax) return false;
+    memcpy(buf, "/private", 8);
+    memcpy(buf + 8, guest, plen + 1);
+    *out_len = 8 + plen;
+    return true;
+  }
+  if (plen > 5 && g_etc_private && memcmp(guest, "/etc/", 5) == 0) {
+    if (8 + plen + 1 > kMax) return false;
+    memcpy(buf, "/private", 8);
+    memcpy(buf + 8, guest, plen + 1);
+    *out_len = 8 + plen;
+    return true;
+  }
+  return false;
+}
+
 void set_root(const char* r_in) {
   if (g_root_fd >= 0) {
     close(g_root_fd);
@@ -194,6 +233,9 @@ void set_root(const char* r_in) {
   while (g_root_len > 1 && r[g_root_len - 1] == '/') --g_root_len;
   memcpy(g_root, r, g_root_len);
   g_root[g_root_len] = 0;
+  g_var_private = probe_private_link("var", "private/var", "/private/var");
+  g_tmp_private = probe_private_link("tmp", "private/tmp", "/private/tmp");
+  g_etc_private = probe_private_link("etc", "private/etc", "/private/etc");
   if (!g_shm[0]) snprintf(g_shm, sizeof g_shm, "%s/../.ikernel-shm", g_root);
   for (SysCacheSlot& slot : g_sys_cache) slot.valid = false;
   int fd = open(g_root, O_PATH | O_DIRECTORY | O_CLOEXEC);
@@ -212,8 +254,12 @@ int open_readonly_fast(const char* guest, int linux_flags, int* darwin_err_out) 
   if (!guest || g_root_fd < 0 || !g_openat2_ok.load(std::memory_order_relaxed)) return -1;
   size_t plen = strlen(guest);
   if (plen >= kMax || !is_clean_non_dev_abs(guest, plen)) return -1;
-  if (g_root_len + plen + 1 > kMax) return -1;
-  long fd = do_openat2(g_root_fd, guest + 1, static_cast<uint64_t>(linux_flags),
+  char rewritten[kMax];
+  const char* eff = guest;
+  size_t eff_len = plen;
+  if (rewrite_root_symlink(guest, plen, rewritten, &eff_len)) eff = rewritten;
+  if (g_root_len + eff_len + 1 > kMax) return -1;
+  long fd = do_openat2(g_root_fd, eff + 1, static_cast<uint64_t>(linux_flags),
                        kResolveInRoot | kResolveNoSymlinks);
   if (fd >= 0) return static_cast<int>(fd);
   if (errno == ENOENT && darwin_err_out) {
@@ -264,21 +310,25 @@ static int resolve_impl(const char* guest, bool follow_last, char* host_out, cha
   if (plen == 0) return darwin::ENOENT_;
   if (g_root_fd >= 0 && g_openat2_ok.load(std::memory_order_relaxed) && !no_link_anywhere &&
       is_clean_non_dev_abs(guest, plen)) {
-    long fd = do_openat2(g_root_fd, guest + 1,
+    char rewritten[kMax];
+    const char* eff = guest;
+    size_t eff_len = plen;
+    if (rewrite_root_symlink(guest, plen, rewritten, &eff_len)) eff = rewritten;
+    long fd = do_openat2(g_root_fd, eff + 1,
                          static_cast<uint64_t>(O_PATH | O_CLOEXEC | (follow_last ? 0 : O_NOFOLLOW)),
                          kResolveInRoot | kResolveNoSymlinks);
     if (fd >= 0) {
       if (st_out && have_st && fstatat(static_cast<int>(fd), "", st_out, AT_EMPTY_PATH) == 0)
         *have_st = true;
       close(static_cast<int>(fd));
-      if (guest_out) memcpy(guest_out, guest, plen + 1);
-      if (!to_host(guest, host_out)) return darwin::ENAMETOOLONG_;
+      if (guest_out) memcpy(guest_out, eff, eff_len + 1);
+      if (!to_host(eff, host_out)) return darwin::ENAMETOOLONG_;
       ILOG(kPath, "path %s -> %s", guest, host_out);
       return 0;
     }
     if (errno == ENOENT) {
-      if (guest_out) memcpy(guest_out, guest, plen + 1);
-      if (!to_host(guest, host_out)) return darwin::ENAMETOOLONG_;
+      if (guest_out) memcpy(guest_out, eff, eff_len + 1);
+      if (!to_host(eff, host_out)) return darwin::ENAMETOOLONG_;
       ILOG(kPath, "path %s -> %s", guest, host_out);
       return 0;
     }

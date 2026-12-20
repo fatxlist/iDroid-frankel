@@ -92,7 +92,8 @@ static int stream_requested_fps_locked(struct StreamState *state) {
   id value = state->properties ? state->properties[@"MaximumFrameRate"] : nil;
   if (![value isKindOfClass:[NSNumber class]]) return 30;
   int fps = (int)([(NSNumber *)value doubleValue] + 0.5);
-  return fps >= 1 && fps <= 240 ? fps : 30;
+  if (fps < 1 || fps > 240) return 30;
+  return fps < 30 ? 30 : fps;
 }
 
 // The app reads 0x02 and a little-endian 32-bit frame rate: it asks Android's Camera2
@@ -761,10 +762,10 @@ static void pump(CFTypeRef stream, int fd, uint64_t session, CFStringRef port) {
     CMTime base = kCMTimeInvalid;
     // The viewfinder and recorder both retain buffers from this continuous output.
     // Give Live Photo and 60 fps preview enough headroom without unbounded growth.
-    NSDictionary *captureLimits = @{(id)kCVPixelBufferPoolAllocationThresholdKey : @18};
+    NSDictionary *captureLimits = @{(id)kCVPixelBufferPoolAllocationThresholdKey : @8};
     // VT holds source buffers while MediaCodec starts and returns its parameter sets.
     // Allow up to 400 ms more at 30 fps, including the first replies after setup.
-    NSDictionary *startupLimits = @{(id)kCVPixelBufferPoolAllocationThresholdKey : @18};
+    NSDictionary *startupLimits = @{(id)kCVPixelBufferPoolAllocationThresholdKey : @14};
     int drainFrames = 0;
     while (buf && active) {
       // The kind byte: 0 a continuous frame, 1 a still; bit 7 says the camera left the frame

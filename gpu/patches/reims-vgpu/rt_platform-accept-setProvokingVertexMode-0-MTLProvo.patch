@@ -1,0 +1,27 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fatxlist <140213329+fatxlist@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 00:18:59 +0400
+Subject: [PATCH] rt_platform: accept setProvokingVertexMode:0
+ (MTLProvokingVertexModeFirst)
+
+Signed-off-by: fatxlist <140213329+fatxlist@users.noreply.github.com>
+---
+ crates/reims-vgpu-vulkan/src/rt_platform/render.rs | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/render.rs b/crates/reims-vgpu-vulkan/src/rt_platform/render.rs
+index 4a100cdbd4672982c92783370a7ad64f96bab5e6..06c2c6cc5303f04ce12a41c9ba0d1d43843352df 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/render.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/render.rs
+@@ -607,10 +607,10 @@ impl RtRenderEncoder {
+             | RenderCmd::DispatchThreadsPerTileInRegion { .. }
+             | RenderCmd::DispatchThreadsPerTileInRegionIndex { .. }
+             | RenderCmd::SetPointSize { .. }
+-            | RenderCmd::SetProvokingVertexMode { .. }
+             | RenderCmd::SetVertexAmplificationMode { .. }
+             | RenderCmd::SetDepthCleared
+             | RenderCmd::SetStencilCleared => return Err(Stop::Unbuilt(Unbuilt::RenderCommand)),
++            RenderCmd::SetProvokingVertexMode { mode } => unbuilt_unless(mode == 0)?,
+             RenderCmd::SetColorResolveTexture { texture, .. }
+             | RenderCmd::SetDepthResolveTexture { texture, .. }
+             | RenderCmd::SetStencilResolveTexture { texture, .. } => {

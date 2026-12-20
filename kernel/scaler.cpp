@@ -401,6 +401,69 @@ void copy_yuv8_rows(void* ctx, int first, int last) {
   const Plane& dst = c.d->pl[plane];
   const Walk& w = c.walk[plane];
   constexpr int n = plane + 1;  // one luma code or a Cb, Cr pair
+  const int max_x = src.w - 1, max_y = src.h - 1;
+  if (w.dxy == 0 && w.dyx == 0) {
+    // Axis-aligned scale/downscale: hoist row indices and weights out of the inner loop.
+    for (int row = first; row < last; ++row) {
+      uint8_t* line = dst.p + uint64_t(c.y0 + row) * dst.stride;
+      const int32_t py = int32_t(w.y0 + w.dyy * row);
+      const int y0 = std::clamp(py >> 16, 0, max_y);
+      const int y1 = std::clamp((py >> 16) + 1, 0, max_y);
+      const uint32_t ay = (uint32_t(py) >> 8) & 0xff;
+      const uint32_t inv_ay = 256 - ay;
+      const uint8_t* r0 = src.p + uint64_t(y0) * src.stride;
+      const uint8_t* r1 = src.p + uint64_t(y1) * src.stride;
+      int64_t px = w.x0;
+      for (int x = c.x0; x < c.x1; ++x, px += w.dxx) {
+        const int32_t fpx = int32_t(px);
+        const int x0 = std::clamp(fpx >> 16, 0, max_x);
+        const int x1 = std::clamp((fpx >> 16) + 1, 0, max_x);
+        const uint32_t ax = (uint32_t(fpx) >> 8) & 0xff;
+        const uint32_t inv_ax = 256 - ax;
+        const uint8_t* q00 = r0 + x0 * n;
+        const uint8_t* q01 = r0 + x1 * n;
+        const uint8_t* q10 = r1 + x0 * n;
+        const uint8_t* q11 = r1 + x1 * n;
+        for (int i = 0; i < n; ++i) {
+          const uint32_t top = (q00[i] * inv_ax + q01[i] * ax) >> 8;
+          const uint32_t bot = (q10[i] * inv_ax + q11[i] * ax) >> 8;
+          line[n * x + i] = uint8_t((top * inv_ay + bot * ay) >> 8);
+        }
+      }
+    }
+    return;
+  }
+  if (w.dxx == 0 && w.dyy == 0) {
+    // Quarter-turn scale/downscale: source x is constant across an entire output row.
+    for (int row = first; row < last; ++row) {
+      uint8_t* line = dst.p + uint64_t(c.y0 + row) * dst.stride;
+      const int32_t px = int32_t(w.x0 + w.dyx * row);
+      const int x0 = std::clamp(px >> 16, 0, max_x);
+      const int x1 = std::clamp((px >> 16) + 1, 0, max_x);
+      const uint32_t ax = (uint32_t(px) >> 8) & 0xff;
+      const uint32_t inv_ax = 256 - ax;
+      int64_t py = w.y0;
+      for (int x = c.x0; x < c.x1; ++x, py += w.dxy) {
+        const int32_t fpy = int32_t(py);
+        const int y0 = std::clamp(fpy >> 16, 0, max_y);
+        const int y1 = std::clamp((fpy >> 16) + 1, 0, max_y);
+        const uint32_t ay = (uint32_t(fpy) >> 8) & 0xff;
+        const uint32_t inv_ay = 256 - ay;
+        const uint8_t* r0 = src.p + uint64_t(y0) * src.stride;
+        const uint8_t* r1 = src.p + uint64_t(y1) * src.stride;
+        const uint8_t* q00 = r0 + x0 * n;
+        const uint8_t* q01 = r0 + x1 * n;
+        const uint8_t* q10 = r1 + x0 * n;
+        const uint8_t* q11 = r1 + x1 * n;
+        for (int i = 0; i < n; ++i) {
+          const uint32_t top = (q00[i] * inv_ax + q01[i] * ax) >> 8;
+          const uint32_t bot = (q10[i] * inv_ax + q11[i] * ax) >> 8;
+          line[n * x + i] = uint8_t((top * inv_ay + bot * ay) >> 8);
+        }
+      }
+    }
+    return;
+  }
   static constexpr int at[2] = {0, 1};
   for (int row = first; row < last; ++row) {
     uint8_t* line = dst.p + uint64_t(c.y0 + row) * dst.stride;
@@ -409,6 +472,40 @@ void copy_yuv8_rows(void* ctx, int first, int last) {
       uint32_t in[n];
       sample(src, int32_t(px), int32_t(py), at, n, false, in);
       for (int i = 0; i < n; ++i) line[n * x + i] = code8(in[i]);
+    }
+  }
+}
+
+template <int channels>
+void turn_copy_yuv8_rows(void* ctx, int first, int last) {
+  const PlaneCopy& c = *static_cast<const PlaneCopy*>(ctx);
+  const Plane& src = c.s->pl[c.plane];
+  const Plane& dst = c.d->pl[c.plane];
+  const Walk& w = c.walk[c.plane];
+  const int sx0 = int(w.x0 >> 16);
+  const int sy0 = int(w.y0 >> 16);
+  const int dx = w.dyx > 0 ? 1 : -1;
+  const int dy = w.dxy > 0 ? 1 : -1;
+  const int width = c.x1 - c.x0;
+  constexpr int kTile = 16;
+  for (int r0 = first; r0 < last; r0 += kTile) {
+    const int r1 = std::min(last, r0 + kTile);
+    for (int x0 = 0; x0 < width; x0 += kTile) {
+      const int x1 = std::min(width, x0 + kTile);
+      for (int r = r0; r < r1; ++r) {
+        const int sx = sx0 + r * dx;
+        uint8_t* dstrow = dst.p + uint64_t(c.y0 + r) * dst.stride + (c.x0 + x0) * channels;
+        for (int x = x0; x < x1; ++x, dstrow += channels) {
+          const int sy = sy0 + x * dy;
+          const uint8_t* sp = src.p + uint64_t(sy) * src.stride + sx * channels;
+          if constexpr (channels == 1) {
+            dstrow[0] = sp[0];
+          } else {
+            dstrow[0] = sp[0];
+            dstrow[1] = sp[1];
+          }
+        }
+      }
     }
   }
 }
@@ -502,6 +599,18 @@ bool try_copy_or_enlarge_yuv8(const PlaneCopy& c, int rows, bool turn) {
       memcpy(dst.p + (c.y0 + y) * dst.stride + c.x0 * dst.bpe,
              src.p + ((w.y0 >> 16) + y) * src.stride + (w.x0 >> 16) * src.bpe, width * src.bpe);
     return true;
+  }
+  if (turn && w.dxx == 0 && w.dyy == 0 && std::abs(w.dxy) == one && std::abs(w.dyx) == one &&
+      !((w.x0 | w.y0) & (one - 1))) {
+    const int sx0 = int(w.x0 >> 16), sy0 = int(w.y0 >> 16);
+    const int sx1 = sx0 + (rows - 1) * (w.dyx > 0 ? 1 : -1);
+    const int sy1 = sy0 + (width - 1) * (w.dxy > 0 ? 1 : -1);
+    if (sx0 >= 0 && sx0 < src.w && sx1 >= 0 && sx1 < src.w &&
+        sy0 >= 0 && sy0 < src.h && sy1 >= 0 && sy1 < src.h) {
+      Pool::run(rows, c.plane ? turn_copy_yuv8_rows<2> : turn_copy_yuv8_rows<1>,
+                const_cast<PlaneCopy*>(&c));
+      return true;
+    }
   }
   // Cache filtered rows for enlargement along the source vertical axis.
   // A quarter turn advances along that axis across a destination row.

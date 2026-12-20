@@ -1217,7 +1217,7 @@ class Host {
       clock_gettime(CLOCK_MONOTONIC, &ts);
       const uint64_t now_ns = static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
       uint64_t prev = last_placement_ns.load(std::memory_order_relaxed);
-      if (perf_.scan_due(now_ns) || (now_ns - prev >= 2000000000ull &&
+      if (perf_.scan_due(now_ns) || (now_ns - prev >= 10000000000ull &&
           last_placement_ns.compare_exchange_strong(prev, now_ns, std::memory_order_relaxed)))
         perf_.apply_placement();
       for (const std::string& line : deferred_logs) say("%s", line.c_str());

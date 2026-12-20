@@ -395,7 +395,7 @@ func configureCameraProfile(source []byte, lenses map[string]cameraLens, keepMic
 			} else {
 				f = videoPresetFormat(p)
 			}
-			preset := map[string]any{"DeviceFormat": f, "MinFrameRate": 15, "MaxFrameRate": 30}
+			preset := map[string]any{"DeviceFormat": f, "MinFrameRate": 30, "MaxFrameRate": 30}
 			if strings.HasSuffix(f, "60") {
 				preset["MinFrameRate"] = 60
 				preset["MaxFrameRate"] = 60

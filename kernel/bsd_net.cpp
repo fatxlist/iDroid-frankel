@@ -2675,15 +2675,15 @@ bool established_now(int fd) {
 
 Sys connect_socket(int fd, Address& dst) {
   // Network.framework can retry QUIC migration indefinitely without NECP
-  // flow registration. Give WebKit and the guest network check the same TCP
-  // fallback on both address families, for connect as well as connectx.
+  // flow registration. Force UDP/443 -> ENETUNREACH for all guest processes
+  // so URLSession / Network.framework cleanly fall back to HTTP/2 over TCP.
   const bool https = (dst.storage.ss_family == AF_INET &&
                       reinterpret_cast<sockaddr_in*>(dst.ptr())->sin_port == htons(443)) ||
                      (dst.storage.ss_family == AF_INET6 &&
                       reinterpret_cast<sockaddr_in6*>(dst.ptr())->sin6_port == htons(443));
   const bool diagnostic = https && !strcmp(g_exe_path, "/usr/libexec/idroid-installd");
   const bool webkit = https && std::string_view(g_exe_path).ends_with("/com.apple.WebKit.Networking");
-  if (diagnostic || webkit) {
+  if (https) {
     int type = 0;
     socklen_t length = sizeof type;
     if (!getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &length) && type == SOCK_DGRAM) {
@@ -2715,7 +2715,7 @@ Sys connect_socket(int fd, Address& dst) {
       g_has_https_reader.store(true, std::memory_order_release);
     }
   }
-  if ((diagnostic || webkit) && route.vpn()) {
+  if (https && route.vpn()) {
     // Don't hold a short final TLS record behind an outstanding segment.
     const int on = 1;
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &on, sizeof on);
@@ -2728,7 +2728,7 @@ Sys connect_socket(int fd, Address& dst) {
   if (!result.err || result.err == d::EINPROGRESS_) kevent::socket_connecting(fd);
   else kevent::socket_ready(fd);
   // Cover ordinary connect and zero-data connectx as well as a first write.
-  if ((diagnostic || webkit) && result.err == d::EINPROGRESS_ && established_now(fd))
+  if (https && result.err == d::EINPROGRESS_ && established_now(fd))
     result = Sys::ok();
   if (trace)
     logf("%s: IPv%d connect=%d, live=%d, matched=%d, vpn=%d",

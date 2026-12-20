@@ -85,7 +85,7 @@ static bool convertPreview(CVPixelBufferRef source, CVPixelBufferRef image) {
   // three 60 Hz frames behind, keep updating the viewfinder as it catches up.
   double now = CMTimeGetSeconds(CMClockGetTime(CMClockGetHostTimeClock()));
   double pts = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sample));
-  if (now - pts > 0.050 && now - _lastPreview < 0.030) return YES;
+  if (now - pts > 0.045 && now - _lastPreview < 0.045) return YES;
   _lastPreview = now;
   return NO;
 }

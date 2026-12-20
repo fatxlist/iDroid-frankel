@@ -130,12 +130,19 @@ class Writer {
     }
   }
   void entropy_bits(uint32_t v, int n) {
-    for (int i = n - 1; i >= 0; --i) entropy_bit(v >> i);
+    acc_ = (acc_ << n) | (v & ((1u << n) - 1u));
+    nbits_ += n;
+    while (nbits_ >= 8) {
+      nbits_ -= 8;
+      const uint8_t b = static_cast<uint8_t>(acc_ >> nbits_);
+      byte(b);
+      if (b == 0xff) byte(0x00);
+    }
   }
   void entropy_flush() {
     if (nbits_) {
       const int pad = 8 - nbits_;
-      const uint8_t b = static_cast<uint8_t>((acc_ << pad) | ((1u << pad) - 1));
+      const uint8_t b = static_cast<uint8_t>((acc_ << pad) | ((1u << pad) - 1u));
       byte(b);
       if (b == 0xff) byte(0x00);
       acc_ = 0;
@@ -146,7 +153,7 @@ class Writer {
  private:
   uint8_t* p_;
   size_t cap_, pos_ = 0;
-  uint32_t acc_ = 0;
+  uint64_t acc_ = 0;
   int nbits_ = 0;
   bool ok_ = true;
 };
@@ -258,31 +265,125 @@ struct Source {
   }
 };
 
-// One 8x8 block of samples (already centred: sample - 128).
-void fdct(const int in[64], double cosv[8][8], const uint8_t qzz[64], int out[64]) {
-  double tmp[64];
-  for (int row = 0; row < 8; ++row) {
-    const int* src = in + row * 8;
-    for (int u = 0; u < 8; ++u) {
-      double s = 0;
-      for (int x = 0; x < 8; ++x) s += src[x] * cosv[u][x];
-      const double c = u == 0 ? 0.3535533905932738 : 0.5;  // 0.5 * C(u)
-      tmp[row * 8 + u] = s * c;
-    }
-  }
-  double f[64];
-  for (int u = 0; u < 8; ++u) {
-    for (int v = 0; v < 8; ++v) {
-      double s = 0;
-      for (int y = 0; y < 8; ++y) s += tmp[y * 8 + u] * cosv[v][y];
-      const double c = v == 0 ? 0.3535533905932738 : 0.5;
-      f[v * 8 + u] = s * c;
-    }
-  }
+// AAN fixed-point reciprocal quantization table for integer FDCT.
+constexpr int64_t kDctScaleShift = 30;
+constexpr int64_t kDctRound = 1LL << (kDctScaleShift - 1);
+
+void make_inv_quant(const uint8_t qzz[64], int64_t inv_q[64]) {
+  static constexpr double kAanScale[8] = {
+      1.0,
+      1.3870398453221475,
+      1.3065629648763766,
+      1.1758756024193588,
+      1.0,
+      0.7856949583871022,
+      0.5411961001461971,
+      0.2758993792829430,
+  };
   for (int k = 0; k < 64; ++k) {
-    const double x = f[kZigzag[k]] / qzz[k];
-    const double r = x >= 0 ? x + 0.5 : x - 0.5;
-    int v = static_cast<int>(r);
+    const int nat = kZigzag[k];
+    const int v = nat >> 3;
+    const int u = nat & 7;
+    // Rows are shifted left by 2 before column pass, and AAN adds a factor of 8.
+    const double denom = 32.0 * kAanScale[u] * kAanScale[v] * static_cast<double>(qzz[k]);
+    inv_q[k] = static_cast<int64_t>(std::llround(static_cast<double>(1LL << kDctScaleShift) / denom));
+  }
+}
+
+// Separable integer AAN 8x8 FDCT (rows then columns) + reciprocal quantization.
+void fdct(const int in[64], const int64_t inv_q[64], int out[64]) {
+  static constexpr int32_t kC0382 = 1567;  // round(0.382683433 * 4096)
+  static constexpr int32_t kC0541 = 2217;  // round(0.541196100 * 4096)
+  static constexpr int32_t kC0707 = 2896;  // round(0.707106781 * 4096)
+  static constexpr int32_t kC1306 = 5352;  // round(1.306562965 * 4096)
+  static constexpr int32_t kFixHalf = 1 << 11;
+
+  int32_t ws[64];
+  // Pass 1: rows (keep 2 extra fractional bits).
+  for (int row = 0; row < 8; ++row) {
+    const int* s = in + row * 8;
+    int32_t* d = ws + row * 8;
+    const int32_t t0 = s[0] + s[7];
+    const int32_t t7 = s[0] - s[7];
+    const int32_t t1 = s[1] + s[6];
+    const int32_t t6 = s[1] - s[6];
+    const int32_t t2 = s[2] + s[5];
+    const int32_t t5 = s[2] - s[5];
+    const int32_t t3 = s[3] + s[4];
+    const int32_t t4 = s[3] - s[4];
+
+    const int32_t t10 = t0 + t3;
+    const int32_t t13 = t0 - t3;
+    const int32_t t11 = t1 + t2;
+    const int32_t t12 = t1 - t2;
+
+    d[0] = (t10 + t11) << 2;
+    d[4] = (t10 - t11) << 2;
+
+    const int32_t z1 = ((t12 + t13) * kC0707 + kFixHalf) >> 12;
+    d[2] = (t13 + z1) << 2;
+    d[6] = (t13 - z1) << 2;
+
+    const int32_t o10 = t4 + t5;
+    const int32_t o11 = t5 + t6;
+    const int32_t o12 = t6 + t7;
+    const int32_t z5 = ((o10 - o12) * kC0382 + kFixHalf) >> 12;
+    const int32_t z2 = ((kC0541 * o10 + kFixHalf) >> 12) + z5;
+    const int32_t z4 = ((kC1306 * o12 + kFixHalf) >> 12) + z5;
+    const int32_t z3 = (o11 * kC0707 + kFixHalf) >> 12;
+    const int32_t z11 = t7 + z3;
+    const int32_t z13 = t7 - z3;
+
+    d[5] = (z13 + z2) << 2;
+    d[3] = (z13 - z2) << 2;
+    d[1] = (z11 + z4) << 2;
+    d[7] = (z11 - z4) << 2;
+  }
+
+  // Pass 2: columns.
+  int32_t f[64];
+  for (int col = 0; col < 8; ++col) {
+    const int32_t t0 = ws[0 * 8 + col] + ws[7 * 8 + col];
+    const int32_t t7 = ws[0 * 8 + col] - ws[7 * 8 + col];
+    const int32_t t1 = ws[1 * 8 + col] + ws[6 * 8 + col];
+    const int32_t t6 = ws[1 * 8 + col] - ws[6 * 8 + col];
+    const int32_t t2 = ws[2 * 8 + col] + ws[5 * 8 + col];
+    const int32_t t5 = ws[2 * 8 + col] - ws[5 * 8 + col];
+    const int32_t t3 = ws[3 * 8 + col] + ws[4 * 8 + col];
+    const int32_t t4 = ws[3 * 8 + col] - ws[4 * 8 + col];
+
+    const int32_t t10 = t0 + t3;
+    const int32_t t13 = t0 - t3;
+    const int32_t t11 = t1 + t2;
+    const int32_t t12 = t1 - t2;
+
+    f[0 * 8 + col] = t10 + t11;
+    f[4 * 8 + col] = t10 - t11;
+
+    const int32_t z1 = ((t12 + t13) * kC0707 + kFixHalf) >> 12;
+    f[2 * 8 + col] = t13 + z1;
+    f[6 * 8 + col] = t13 - z1;
+
+    const int32_t o10 = t4 + t5;
+    const int32_t o11 = t5 + t6;
+    const int32_t o12 = t6 + t7;
+    const int32_t z5 = ((o10 - o12) * kC0382 + kFixHalf) >> 12;
+    const int32_t z2 = ((kC0541 * o10 + kFixHalf) >> 12) + z5;
+    const int32_t z4 = ((kC1306 * o12 + kFixHalf) >> 12) + z5;
+    const int32_t z3 = (o11 * kC0707 + kFixHalf) >> 12;
+    const int32_t z11 = t7 + z3;
+    const int32_t z13 = t7 - z3;
+
+    f[5 * 8 + col] = z13 + z2;
+    f[3 * 8 + col] = z13 - z2;
+    f[1 * 8 + col] = z11 + z4;
+    f[7 * 8 + col] = z11 - z4;
+  }
+
+  for (int k = 0; k < 64; ++k) {
+    const int64_t p = static_cast<int64_t>(f[kZigzag[k]]) * inv_q[k];
+    int v = p >= 0 ? static_cast<int>((p + kDctRound) >> kDctScaleShift)
+                   : -static_cast<int>((-p + kDctRound) >> kDctScaleShift);
     if (k == 0) {
       if (v > 1023) v = 1023;
       if (v < -1024) v = -1024;
@@ -295,13 +396,8 @@ void fdct(const int in[64], double cosv[8][8], const uint8_t qzz[64], int out[64
 }
 
 int magnitude_category(int v) {
-  int a = v < 0 ? -v : v;
-  int n = 0;
-  while (a) {
-    ++n;
-    a >>= 1;
-  }
-  return n;
+  const unsigned a = static_cast<unsigned>(v < 0 ? -v : v);
+  return a ? (32 - __builtin_clz(a)) : 0;
 }
 
 void encode_block(Writer& w, const int coef[64], const Huffman& dc, const Huffman& ac, int& prev_dc) {
@@ -412,10 +508,9 @@ size_t encode_jpeg(const Surface& src, const EncodeOptions& opt, uint8_t* out, s
       !build_huffman(ac_c, kAcChromaBits, kAcChromaVals, 162))
     return 0;
 
-  double cosv[8][8];
-  const double pi = 3.14159265358979323846;
-  for (int u = 0; u < 8; ++u)
-    for (int x = 0; x < 8; ++x) cosv[u][x] = std::cos((2.0 * x + 1.0) * u * pi / 16.0);
+  int64_t inv_qy[64], inv_qc[64];
+  make_inv_quant(qy, inv_qy);
+  make_inv_quant(qc, inv_qc);
 
   Writer wr(out, cap);
   // Start of image and JFIF header.
@@ -506,22 +601,157 @@ size_t encode_jpeg(const Surface& src, const EncodeOptions& opt, uint8_t* out, s
     }
   };
 
-  for (uint32_t my = 0; my < mcus_y && wr.ok(); ++my) {
-    for (uint32_t mx = 0; mx < mcus_x && wr.ok(); ++mx) {
-      const uint32_t mcu_x = mx * mcu_w, mcu_y = my * mcu_h;
-      for (int by = 0; by < blocks_y; ++by) {
-        for (int bx = 0; bx < blocks_x; ++bx) {
-          load_luma_block(mcu_x + bx * 8, mcu_y + by * 8);
-          fdct(yblock, cosv, qy, coef);
-          encode_block(wr, coef, dc_y, ac_y, prev_y);
+  if (s.kind == Source::kYuv420_8 && (sub == 0 || sub == 3)) {
+    int ylut[256], clut[256];
+    for (int i = 0; i < 256; ++i) {
+      if (s.full_range) {
+        ylut[i] = i - 128;
+        clut[i] = i - 128;
+      } else {
+        int Y = (i - 16) * 255 / 219;
+        int C = 128 + (i - 128) * 255 / 224;
+        ylut[i] = (Y < 0 ? 0 : Y > 255 ? 255 : Y) - 128;
+        clut[i] = (C < 0 ? 0 : C > 255 ? 255 : C) - 128;
+      }
+    }
+    const uint32_t max_x = s.w - 1;
+    const uint32_t max_y = s.h - 1;
+    auto load_y = [&](uint32_t ox, uint32_t oy) {
+      const bool fast = (ox + 7 < w) && (oy + 7 < h);
+      if (fast) {
+        for (int j = 0; j < 8; ++j) {
+          const uint8_t* row = s.y + static_cast<uint64_t>(opt.y + oy + j) * s.ys + (opt.x + ox);
+          int* dst = yblock + j * 8;
+          for (int i = 0; i < 8; ++i) dst[i] = ylut[row[i]];
+        }
+      } else {
+        for (int j = 0; j < 8; ++j) {
+          uint32_t py = oy + j;
+          if (py >= h) py = h - 1;
+          const uint8_t* row = s.y + static_cast<uint64_t>(opt.y + py) * s.ys;
+          int* dst = yblock + j * 8;
+          for (int i = 0; i < 8; ++i) {
+            uint32_t px = ox + i;
+            if (px >= w) px = w - 1;
+            dst[i] = ylut[row[opt.x + px]];
+          }
         }
       }
-      load_chroma_block(mcu_x, mcu_y, hsam, vsam, false, cbb);
-      fdct(cbb, cosv, qc, coef);
-      encode_block(wr, coef, dc_c, ac_c, prev_cb);
-      load_chroma_block(mcu_x, mcu_y, hsam, vsam, true, crb);
-      fdct(crb, cosv, qc, coef);
-      encode_block(wr, coef, dc_c, ac_c, prev_cr);
+    };
+    if (sub == 0) {
+      for (uint32_t my = 0; my < mcus_y && wr.ok(); ++my) {
+        const uint32_t oy = my * 8;
+        for (uint32_t mx = 0; mx < mcus_x && wr.ok(); ++mx) {
+          const uint32_t ox = mx * 8;
+          load_y(ox, oy);
+          fdct(yblock, inv_qy, coef);
+          encode_block(wr, coef, dc_y, ac_y, prev_y);
+          const bool fast_c = (ox + 7 < w) && (oy + 7 < h) && ((opt.x & 1) == 0) && ((opt.y & 1) == 0);
+          if (fast_c) {
+            for (int j = 0; j < 8; ++j) {
+              const uint8_t* cr = s.c + static_cast<uint64_t>((opt.y + oy + j) >> 1) * s.cs + (opt.x + ox);
+              int* cb_dst = cbb + j * 8;
+              int* cr_dst = crb + j * 8;
+              for (int i = 0; i < 8; i += 2) {
+                const int cbv = clut[cr[i]];
+                const int crv = clut[cr[i + 1]];
+                cb_dst[i] = cbv;
+                cb_dst[i + 1] = cbv;
+                cr_dst[i] = crv;
+                cr_dst[i + 1] = crv;
+              }
+            }
+          } else {
+            for (int j = 0; j < 8; ++j) {
+              uint32_t py = oy + j;
+              if (py >= h) py = h - 1;
+              const uint32_t sy = std::min(opt.y + py, max_y);
+              const uint8_t* cr = s.c + static_cast<uint64_t>(sy >> 1) * s.cs;
+              int* cb_dst = cbb + j * 8;
+              int* cr_dst = crb + j * 8;
+              for (int i = 0; i < 8; ++i) {
+                uint32_t px = ox + i;
+                if (px >= w) px = w - 1;
+                const uint32_t sx = std::min(opt.x + px, max_x);
+                const uint8_t* cp = cr + (sx >> 1) * 2;
+                cb_dst[i] = clut[cp[0]];
+                cr_dst[i] = clut[cp[1]];
+              }
+            }
+          }
+          fdct(cbb, inv_qc, coef);
+          encode_block(wr, coef, dc_c, ac_c, prev_cb);
+          fdct(crb, inv_qc, coef);
+          encode_block(wr, coef, dc_c, ac_c, prev_cr);
+        }
+      }
+    } else {
+      // sub == 3 (4:2:0): 16x16 MCU maps directly to an 8x8 chroma block when origin is even.
+      const bool aligned = ((opt.x & 1) == 0) && ((opt.y & 1) == 0);
+      for (uint32_t my = 0; my < mcus_y && wr.ok(); ++my) {
+        const uint32_t oy = my * 16;
+        for (uint32_t mx = 0; mx < mcus_x && wr.ok(); ++mx) {
+          const uint32_t ox = mx * 16;
+          for (int by = 0; by < 2; ++by) {
+            for (int bx = 0; bx < 2; ++bx) {
+              load_y(ox + bx * 8, oy + by * 8);
+              fdct(yblock, inv_qy, coef);
+              encode_block(wr, coef, dc_y, ac_y, prev_y);
+            }
+          }
+          if (aligned && (ox + 15 < w) && (oy + 15 < h)) {
+            for (int j = 0; j < 8; ++j) {
+              const uint8_t* cr =
+                  s.c + static_cast<uint64_t>((opt.y + oy + j * 2) >> 1) * s.cs + (opt.x + ox);
+              int* cb_dst = cbb + j * 8;
+              int* cr_dst = crb + j * 8;
+              for (int i = 0; i < 8; ++i) {
+                cb_dst[i] = clut[cr[i * 2]];
+                cr_dst[i] = clut[cr[i * 2 + 1]];
+              }
+            }
+          } else {
+            for (int j = 0; j < 8; ++j) {
+              const uint32_t py0 = std::min(oy + uint32_t(j) * 2, h - 1);
+              const uint32_t py1 = std::min(oy + uint32_t(j) * 2 + 1, h - 1);
+              const uint8_t* r0 = s.c + static_cast<uint64_t>((opt.y + py0) >> 1) * s.cs;
+              const uint8_t* r1 = s.c + static_cast<uint64_t>((opt.y + py1) >> 1) * s.cs;
+              for (int i = 0; i < 8; ++i) {
+                const uint32_t px0 = std::min(ox + uint32_t(i) * 2, w - 1);
+                const uint32_t px1 = std::min(ox + uint32_t(i) * 2 + 1, w - 1);
+                const uint32_t sx0 = (opt.x + px0) >> 1, sx1 = (opt.x + px1) >> 1;
+                const int cb = (r0[sx0 * 2] + r0[sx1 * 2] + r1[sx0 * 2] + r1[sx1 * 2] + 2) >> 2;
+                const int cr = (r0[sx0 * 2 + 1] + r0[sx1 * 2 + 1] + r1[sx0 * 2 + 1] + r1[sx1 * 2 + 1] + 2) >> 2;
+                cbb[j * 8 + i] = clut[cb];
+                crb[j * 8 + i] = clut[cr];
+              }
+            }
+          }
+          fdct(cbb, inv_qc, coef);
+          encode_block(wr, coef, dc_c, ac_c, prev_cb);
+          fdct(crb, inv_qc, coef);
+          encode_block(wr, coef, dc_c, ac_c, prev_cr);
+        }
+      }
+    }
+  } else {
+    for (uint32_t my = 0; my < mcus_y && wr.ok(); ++my) {
+      for (uint32_t mx = 0; mx < mcus_x && wr.ok(); ++mx) {
+        const uint32_t mcu_x = mx * mcu_w, mcu_y = my * mcu_h;
+        for (int by = 0; by < blocks_y; ++by) {
+          for (int bx = 0; bx < blocks_x; ++bx) {
+            load_luma_block(mcu_x + bx * 8, mcu_y + by * 8);
+            fdct(yblock, inv_qy, coef);
+            encode_block(wr, coef, dc_y, ac_y, prev_y);
+          }
+        }
+        load_chroma_block(mcu_x, mcu_y, hsam, vsam, false, cbb);
+        fdct(cbb, inv_qc, coef);
+        encode_block(wr, coef, dc_c, ac_c, prev_cb);
+        load_chroma_block(mcu_x, mcu_y, hsam, vsam, true, crb);
+        fdct(crb, inv_qc, coef);
+        encode_block(wr, coef, dc_c, ac_c, prev_cr);
+      }
     }
   }
   wr.entropy_flush();

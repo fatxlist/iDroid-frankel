@@ -70,9 +70,9 @@ final class CameraLink implements Closeable {
     private static final String HIGH_RATE_VIDEO_ONLY = "camera_high_rate_video_only";
     static final int REQUEST = 71;
     private final Activity activity;
-    private final HandlerThread thread = new HandlerThread("camera-frames");
+    private final HandlerThread thread = new HandlerThread("camera-frames", android.os.Process.THREAD_PRIORITY_DISPLAY);
     private final Handler handler;
-    private final HandlerThread socketThread = new HandlerThread("camera-socket");
+    private final HandlerThread socketThread = new HandlerThread("camera-socket", android.os.Process.THREAD_PRIORITY_DISPLAY);
     private final Handler sender;
     private static final class Client {
         final LocalSocket socket;
@@ -198,7 +198,7 @@ final class CameraLink implements Closeable {
             if (socket.getPeerCredentials().getUid() != android.os.Process.myUid()) return;
             // A UHD frame is 12.4 MB; with the default 224 KB buffer the sender blocks and wakes
             // the guest some sixty times per frame, which stretches the copy past a frame interval.
-            socket.setSendBufferSize(4 * 1024 * 1024);
+            socket.setSendBufferSize(1024 * 1024);
             socket.setReceiveBufferSize(4 * 1024 * 1024);
             socket.setSoTimeout(5000);
             InputStream in = new LocalSocketInput(socket.getInputStream());
@@ -239,6 +239,7 @@ final class CameraLink implements Closeable {
                     still = true;
                     break;
                 }
+                if (initialFps > 0 && wanted != null) break;
             }
             client = new Client(socket, mode == 7, mode == 6, mode == 9);
             if (initialFps > 0) client.fps = initialFps;
@@ -1426,7 +1427,7 @@ final class CameraLink implements Closeable {
             builder.set(CaptureRequest.SCALER_ROTATE_AND_CROP, cameraRotation);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && zoomRatio != null)
             builder.set(CaptureRequest.CONTROL_ZOOM_RATIO, zoomRatio);
-        if (fps > 30) {
+        if (template != CameraDevice.TEMPLATE_STILL_CAPTURE && fps >= 24) {
             Range<Integer> range = supportedFpsRange(sourceInfo, fps);
             if (range != null) builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, range);
         }
@@ -1455,9 +1456,9 @@ final class CameraLink implements Closeable {
                 if (id != null) {
                     String key = highRateKey(id, preview);
                     client.videoOnlyRateTrial = videoOnlyRateTrials.remove(key);
-                    videoOnly = client.videoOnlyRateTrial
-                            || highRateSetContains(activity, HIGH_RATE_VIDEO_ONLY, id, preview);
                 }
+                // Default to video-only at high rate so Camera2 does not downgrade on a paired 12 MP still stream.
+                videoOnly = true;
             }
             reader = makeReader(client, out, preview, 0);
             client.rateSize = new Size(reader.getWidth(), reader.getHeight());
@@ -1528,14 +1529,15 @@ final class CameraLink implements Closeable {
         targets.add(reader.getSurface());
         if (stillReader != null) targets.add(stillReader.getSurface());
         final int fps = client.fps;
-        final Range<Integer> rateRange = fps > 30 ? supportedFpsRange(sourceInfo, fps) : null;
+        final Range<Integer> rateRange = fps >= 24 ? supportedFpsRange(sourceInfo, fps) : null;
         if (fps > 30 && rateRange == null) {
             // The guest or an old profile can still ask for a rate this camera cannot do.
             if (!retryAt30(client, fps, true))
                 throw new IllegalArgumentException("No supported AE range for " + fps + " fps");
             return;
         }
-        CaptureRequest preview = request(CameraDevice.TEMPLATE_PREVIEW, reader.getSurface(), fps);
+        final int requestTemplate = fps > 30 ? CameraDevice.TEMPLATE_RECORD : CameraDevice.TEMPLATE_PREVIEW;
+        CaptureRequest preview = request(requestTemplate, reader.getSurface(), fps);
         final int opened = generation;
         CameraCaptureSession.StateCallback callback = new CameraCaptureSession.StateCallback() {
             @Override public void onConfigured(CameraCaptureSession configured) {
@@ -1623,12 +1625,12 @@ final class CameraLink implements Closeable {
         };
         // The frame-rate range is a session parameter on this HAL; the same keys go in the
         // request itself too, since a template request's own defaults would override them.
-        if (fps > 30 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+        if (rateRange != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             List<OutputConfiguration> outputs = new ArrayList<>();
             for (Surface surface : targets) outputs.add(new OutputConfiguration(surface));
             SessionConfiguration configuration = new SessionConfiguration(
                     SessionConfiguration.SESSION_REGULAR, outputs, command -> handler.post(command), callback);
-            CaptureRequest.Builder parameters = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW);
+            CaptureRequest.Builder parameters = camera.createCaptureRequest(requestTemplate);
             parameters.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, rateRange);
             configuration.setSessionParameters(parameters.build());
             camera.createCaptureSession(configuration);
@@ -1697,11 +1699,9 @@ final class CameraLink implements Closeable {
         // Still capture keeps one frame in flight, so 2 buffers suffice for the still reader;
         // 4 for the preview reader's queue.
         int maxImages = tag == 1 ? 2 : 4;
-        // A frame is packed while the last ones are still on their way to the guest, so each
-        // needs a buffer of its own: preview keeps five (four in flight at most, about 67 ms
-        // at 60 fps), which rides out the guest's short stalls without dropping. UHD frames
-        // are four times larger, so they keep four (133 ms at 30 fps) to bound Java heap use.
-        int slots = tag == 1 ? 1 : (long) width * height > 1920L * 1080 ? 4 : 5;
+        // Still capture keeps one frame in flight (1 slot). Preview uses a 3-buffer latest-frame-wins
+        // handoff (packing, pending, writing) so stale frames are overwritten instead of queueing in FIFO.
+        int slots = tag == 1 ? 1 : 3;
         byte[][] frames = new byte[slots][];
         ByteBuffer[] headers = new ByteBuffer[slots];
         for (int i = 0; i < slots; i++) {
@@ -1711,18 +1711,70 @@ final class CameraLink implements Closeable {
         }
         ImageReader images = ImageReader.newInstance(width, height, ImageFormat.YUV_420_888, maxImages);
         images.setOnImageAvailableListener(new ImageReader.OnImageAvailableListener() {
-            private int free = (1 << slots) - 1;  // buffers neither in flight nor being packed
+            private final Object slotLock = new Object();
+            private int writingSlot = -1;
+            private int pendingSlot = -1;
+            private boolean senderScheduled;
+            private int free = (1 << slots) - 1;  // still reader only
             // What became of the frames, and what the two steps of one took. Camera handler only.
             private int taken, dropped;
             private long packNs, packMax, writeNs, writeMax, reported = SystemClock.elapsedRealtime();
 
+            private int acquirePackSlot() {
+                if (tag == 1) {
+                    int s = Integer.numberOfTrailingZeros(free);
+                    return s < slots ? s : -1;
+                }
+                synchronized (slotLock) {
+                    for (int i = 0; i < slots; i++) {
+                        if (i != writingSlot && i != pendingSlot) return i;
+                    }
+                    return -1;
+                }
+            }
+
+            private void drainPreview() {
+                for (;;) {
+                    final int slot;
+                    synchronized (slotLock) {
+                        if (pendingSlot < 0) {
+                            writingSlot = -1;
+                            senderScheduled = false;
+                            return;
+                        }
+                        slot = pendingSlot;
+                        pendingSlot = -1;
+                        writingSlot = slot;
+                    }
+                    long start = SystemClock.elapsedRealtimeNanos();
+                    try {
+                        out.write(frames[slot]);
+                        previewFrames++;
+                    } catch (IOException e) {
+                        disconnect(client.socket);
+                        synchronized (slotLock) {
+                            writingSlot = -1;
+                            pendingSlot = -1;
+                            senderScheduled = false;
+                        }
+                        return;
+                    }
+                    long took = SystemClock.elapsedRealtimeNanos() - start;
+                    handler.post(() -> {
+                        writeNs += took;
+                        if (took > writeMax) writeMax = took;
+                        report();
+                    });
+                }
+            }
+
             @Override public void onImageAvailable(ImageReader source) {
                 if (current != client || (source != reader && source != stillReader)) return;
-                int slot = Integer.numberOfTrailingZeros(free);
-                if (tag == 1 && slot >= slots) return;
+                int slot = acquirePackSlot();
+                if (tag == 1 && slot < 0) return;
                 try (Image image = tag == 1 ? source.acquireNextImage() : source.acquireLatestImage()) {
-                    // Always drain preview buffers, even while every buffer is with the sender.
-                    if (image == null || slot >= slots) {
+                    // Always drain preview buffers, even while a frame is in flight.
+                    if (image == null || slot < 0) {
                         if (image != null && tag == 0) {
                             dropped++;
                             droppedFrames++;
@@ -1730,7 +1782,7 @@ final class CameraLink implements Closeable {
                         return;
                     }
                     retries = errors = 0;
-                    free &= ~(1 << slot);
+                    if (tag == 1) free &= ~(1 << slot);
                     long start = SystemClock.elapsedRealtimeNanos();
                     headers[slot].putLong(1, image.getTimestamp());
                     Image.Plane[] planes = image.getPlanes();
@@ -1753,13 +1805,26 @@ final class CameraLink implements Closeable {
                     packNs += took;
                     if (took > packMax) packMax = took;
                 }
+                if (tag == 0) {
+                    boolean schedule;
+                    synchronized (slotLock) {
+                        if (pendingSlot >= 0) {
+                            dropped++;
+                            droppedFrames++;
+                        }
+                        pendingSlot = slot;
+                        schedule = !senderScheduled;
+                        if (schedule) senderScheduled = true;
+                    }
+                    if (schedule) sender.post(this::drainPreview);
+                    return;
+                }
                 byte[] frame = frames[slot];
                 sender.post(() -> {
                     long start = SystemClock.elapsedRealtimeNanos();
                     try {
                         out.write(frame);
-                        if (tag == 0) previewFrames++;
-                        else photoFrames++;
+                        photoFrames++;
                     }
                     catch (IOException e) { disconnect(client.socket); }
                     long took = SystemClock.elapsedRealtimeNanos() - start;
@@ -1767,7 +1832,7 @@ final class CameraLink implements Closeable {
                         free |= 1 << slot;
                         writeNs += took;
                         if (took > writeMax) writeMax = took;
-                        if (tag == 1) onImageAvailable(source);
+                        onImageAvailable(source);
                         report();
                     });
                 });
