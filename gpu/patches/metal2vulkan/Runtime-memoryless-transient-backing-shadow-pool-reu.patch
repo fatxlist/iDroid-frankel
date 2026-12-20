@@ -1179,7 +1179,7 @@ index 89709134671c42867bf9648abdbdc77a43dc6d73..3225b4ee8c08c15316ff21518b166a82
 +    assert!(pool.drain_all().is_empty());
 +}
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index 085b18362315501ed649fd4be9927b928f6f1889..7d82de7f2b092c00da02d4ca0ff3419d3805fe41 100644
+index 085b18362315501ed649fd4be9927b928f6f1889..58e534808947414d1531e844a190b67e7a9b9261 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
 @@ -55,7 +55,7 @@ use crate::hazard::HeapId;
@@ -1422,7 +1422,7 @@ index 085b18362315501ed649fd4be9927b928f6f1889..7d82de7f2b092c00da02d4ca0ff3419d
 +        )
 +        && (plan.usage.contains(vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT)
 +            || (plan.usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT)
-+                && (core.render_pass_inputs || core.tile_image_color_read)
++                && (!core.feedback_loop || core.tile_image_color_read)
 +                && matches!(
 +                    plan.emulation,
 +                    FormatEmulation::Direct
@@ -1433,7 +1433,7 @@ index 085b18362315501ed649fd4be9927b928f6f1889..7d82de7f2b092c00da02d4ca0ff3419d
 +        let is_depth = plan.usage.contains(vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT);
 +        let mut t_usage = if is_depth {
 +            vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
-+        } else if core.render_pass_inputs && plan.supported.contains(vk::ImageUsageFlags::INPUT_ATTACHMENT) {
++        } else if !core.feedback_loop && plan.supported.contains(vk::ImageUsageFlags::INPUT_ATTACHMENT) {
 +            vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::INPUT_ATTACHMENT
 +        } else {
 +            vk::ImageUsageFlags::COLOR_ATTACHMENT
