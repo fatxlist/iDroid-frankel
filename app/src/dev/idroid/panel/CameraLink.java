@@ -1427,7 +1427,7 @@ final class CameraLink implements Closeable {
             builder.set(CaptureRequest.SCALER_ROTATE_AND_CROP, cameraRotation);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && zoomRatio != null)
             builder.set(CaptureRequest.CONTROL_ZOOM_RATIO, zoomRatio);
-        if (template != CameraDevice.TEMPLATE_STILL_CAPTURE && fps >= 24) {
+        if (template != CameraDevice.TEMPLATE_STILL_CAPTURE && fps > 30) {
             Range<Integer> range = supportedFpsRange(sourceInfo, fps);
             if (range != null) builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, range);
         }
@@ -1529,7 +1529,7 @@ final class CameraLink implements Closeable {
         targets.add(reader.getSurface());
         if (stillReader != null) targets.add(stillReader.getSurface());
         final int fps = client.fps;
-        final Range<Integer> rateRange = fps >= 24 ? supportedFpsRange(sourceInfo, fps) : null;
+        final Range<Integer> rateRange = fps > 30 ? supportedFpsRange(sourceInfo, fps) : null;
         if (fps > 30 && rateRange == null) {
             // The guest or an old profile can still ask for a rate this camera cannot do.
             if (!retryAt30(client, fps, true))

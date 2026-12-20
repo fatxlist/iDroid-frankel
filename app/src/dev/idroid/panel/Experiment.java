@@ -58,14 +58,14 @@ enum Experiment {
     }
 
     // One-time Pixel 10 defaults: enable hardware H.264/HEVC video decode, direct
-    // display, present-at-commit (EARLY), render-pass blur, and IPC adaptive spin;
-    // clear diagnostic flags (NOBATCH, TRACE).
+    // display, render-pass blur, and IPC adaptive spin; clear diagnostic flags
+    // (NOBATCH, TRACE) and EARLY (present-at-commit, which flickers on PowerVR).
     static void applyPixelDefaults(File home) {
-        File stamp = new File(home, "pixel-perf-v2");
+        File stamp = new File(home, "pixel-perf-v3");
         if (stamp.exists()) return;
-        if (!DIRECT.set(home, true) || !EARLY.set(home, true) || !BLUR.set(home, true)
-                || !IPC.set(home, true) || !AVC.set(home, true) || !HEVC.set(home, true)) return;
-        if (!NOBATCH.set(home, false) || !TRACE.set(home, false)) return;
+        if (!DIRECT.set(home, true) || !BLUR.set(home, true) || !IPC.set(home, true)
+                || !AVC.set(home, true) || !HEVC.set(home, true)) return;
+        if (!NOBATCH.set(home, false) || !TRACE.set(home, false) || !EARLY.set(home, false)) return;
         try {
             stamp.createNewFile();
         } catch (IOException ignored) { }
