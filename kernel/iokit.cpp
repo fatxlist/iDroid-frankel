@@ -4068,7 +4068,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         }
       } else if (cls == "AppleJPEGDriver") {
         if (async) { out.ret = kIOReturnUnsupported; return true; }
-        out.ret = applejpeg::method(selector, inband, obytes);
+        out.ret = applejpeg::method(selector, std::string(inband), obytes);
         if (out.ret) return true;
         inband_out = static_cast<uint32_t>(obytes.size());
       } else if (cls == "AppleM2ScalerCSCDriver" && !async) {
