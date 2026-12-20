@@ -460,13 +460,19 @@ final class CameraLink implements Closeable {
                 // so the stream is always what the inventory promised.
                 List<String> teleCandidates = teleAdvertised != null ? teleAdvertised : telephotoCandidates(manager);
                 Log.i("iDroidCamera", "tele open candidates=" + teleCandidates);
-                if (teleCandidates.isEmpty()) { disconnect(client.socket); return; }
-                String telephotoId = teleCandidates.get(0);
-                CameraCharacteristics info = manager.getCameraCharacteristics(telephotoId);
-                Size[] sizes = yuvSizes(info);
-                Size still = sizes == null ? null : stillSize(activity, info, sizes);
-                if (still != null)
-                    picked = new Source(telephotoId, info, sizes, still, telephotoCropZoom(manager, info));
+                if (!teleCandidates.isEmpty()) {
+                    String telephotoId = teleCandidates.get(0);
+                    CameraCharacteristics info = manager.getCameraCharacteristics(telephotoId);
+                    Size[] sizes = yuvSizes(info);
+                    Size still = sizes == null ? null : stillSize(activity, info, sizes);
+                    if (still != null)
+                        picked = new Source(telephotoId, info, sizes, still, telephotoCropZoom(manager, info));
+                } else {
+                    LogicalTelephoto lt = logicalTelephoto(activity, manager);
+                    if (lt == null) { disconnect(client.socket); return; }
+                    Log.i("iDroidCamera", "tele open logical id=" + lt.logicalId + " zoom=" + lt.zoom);
+                    picked = new Source(lt.logicalId, lt.logicalInfo, lt.sizes, lt.still, lt.zoom);
+                }
             } else {
                 boolean preferWide = !client.front && Device.current(activity) == Device.PHONE
                         && activity.getSharedPreferences("panel", Context.MODE_PRIVATE).getBoolean(PREFER_WIDE, false);
@@ -1252,15 +1258,103 @@ final class CameraLink implements Closeable {
         return candidates.isEmpty() ? null : candidates.get(0);
     }
 
+    private static final class LogicalTelephoto {
+        final String logicalId, physicalId;
+        final CameraCharacteristics logicalInfo, physicalInfo;
+        final Size[] sizes;
+        final Size still;
+        final float zoom;
+        final double optical;
+
+        LogicalTelephoto(String logicalId, CameraCharacteristics logicalInfo, Size[] sizes, Size still,
+                         String physicalId, CameraCharacteristics physicalInfo, float zoom, double optical) {
+            this.logicalId = logicalId;
+            this.logicalInfo = logicalInfo;
+            this.sizes = sizes;
+            this.still = still;
+            this.physicalId = physicalId;
+            this.physicalInfo = physicalInfo;
+            this.zoom = zoom;
+            this.optical = optical;
+        }
+    }
+
+    /** Fallback for devices (e.g. Pixel 10) whose telephoto physical camera is only exposed
+     *  through a logical multi-camera's CONTROL_ZOOM_RATIO_RANGE rather than direct open. */
+    private static LogicalTelephoto logicalTelephoto(Context context, CameraManager manager)
+            throws CameraAccessException {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null;
+        for (String id : manager.getCameraIdList()) {
+            CameraCharacteristics info;
+            try {
+                info = manager.getCameraCharacteristics(id);
+            } catch (IllegalArgumentException e) {
+                continue;
+            }
+            Integer facing = info.get(CameraCharacteristics.LENS_FACING);
+            if (facing == null || facing != CameraCharacteristics.LENS_FACING_BACK) continue;
+            Range<Float> range = info.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE);
+            if (range == null || range.getUpper() == null || range.getUpper() <= 1.4f) continue;
+            Size[] sizes = yuvSizes(info);
+            if (sizes == null) continue;
+            Size still = stillSize(context, info, sizes);
+            if (still == null) continue;
+            String bestId = null;
+            CameraCharacteristics bestInfo = null;
+            double bestOptical = 1.4;
+            for (String physId : info.getPhysicalCameraIds()) {
+                try {
+                    CameraCharacteristics physInfo = manager.getCameraCharacteristics(physId);
+                    Integer physFacing = physInfo.get(CameraCharacteristics.LENS_FACING);
+                    if (physFacing == null || physFacing != CameraCharacteristics.LENS_FACING_BACK) continue;
+                    double optical = telephotoOpticalZoom(manager, physInfo);
+                    if (optical > bestOptical) {
+                        bestOptical = optical;
+                        bestId = physId;
+                        bestInfo = physInfo;
+                    }
+                } catch (CameraAccessException | IllegalArgumentException e) {
+                    // skip unreadable physical camera
+                }
+            }
+            if (bestId != null) {
+                float zoom = (float) Math.min(range.getUpper(), Math.ceil(bestOptical));
+                return new LogicalTelephoto(id, info, sizes, still, bestId, bestInfo, zoom, bestOptical);
+            }
+        }
+        return null;
+    }
+
     /**
      * The "Back Telephoto Camera" lens from the telephoto physical camera's own characteristics,
-     * or null where the phone has none. Opened by physical id, no zoom ratio is involved.
+     * or via logical-camera zoom where the physical id cannot be opened directly.
      */
     private static JSONObject telephotoLens(Context context, CameraManager manager)
             throws CameraAccessException, JSONException {
         String id = telephotoPhysicalId(manager);
         Log.i("iDroidCamera", "telephotoLens physical id=" + id);
-        if (id == null) return null;
+        if (id == null) {
+            LogicalTelephoto lt = logicalTelephoto(context, manager);
+            if (lt == null) return null;
+            Log.i("iDroidCamera", "telephotoLens logical id=" + lt.logicalId + " phys=" + lt.physicalId
+                    + " zoom=" + lt.zoom + " optical=" + lt.optical);
+            JSONObject lens = new JSONObject();
+            lens.put("width", lt.still.getWidth()).put("height", lt.still.getHeight());
+            putStreamSizes(context, lens, lt.logicalId + "#tele", lt.logicalInfo, lt.sizes);
+            float[] focal = lt.logicalInfo.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS);
+            if (focal != null && focal.length > 0) lens.put("FocalLength", focal[0] * lt.zoom);
+            lens.put("DisplayZoom", lt.zoom);
+            lens.put("OpticalZoom", lt.optical);
+            float[] apertures = lt.physicalInfo.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES);
+            SizeF physical = lt.physicalInfo.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE);
+            Size pixels = lt.physicalInfo.get(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE);
+            Float focus = lt.physicalInfo.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE);
+            if (apertures != null && apertures.length > 0) lens.put("LensFNumber", apertures[0]);
+            if (physical != null && pixels != null && pixels.getWidth() > 0)
+                lens.put("PixelSize", 1000.0 * physical.getWidth() / pixels.getWidth());
+            if (focus != null) lens.put("hasAutoFocus", focus > 0);
+            return lens;
+        }
         CameraCharacteristics info;
         try {
             info = manager.getCameraCharacteristics(id);
