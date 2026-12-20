@@ -97,3 +97,8 @@ Enable-RGB10_420_2P-sampling-in-plane_formats.patch
 Convert-implicit-two-plane-samples-from-the-device-s.patch
 Runtime-restore-GROUP-16-while-keeping-12-ms-burst-b.patch
 Runtime-remember-up-to-64-aborted-graphics-variants-.patch
+AIR-accept-disabled-native-type-options-in-older-Met.patch
+Runtime-a-copy-s-slab-barrier-orders-each-slab-s-wri.patch
+Runtime-a-slot-a-function-only-queries-is-no-read-of.patch
+Runtime-skip-the-fetch-restart-before-a-rendering-in.patch
+Runtime-memoryless-transient-backing-shadow-pool-reu.patch
