@@ -33,7 +33,7 @@ index a99dd6ea8c0be7f3f1a3c5f2c185eba67f4eb2c2..3c379c0070232eb065c39c9a56ee29c7
              pipelines: Mutex::new(Pipelines {
                  made: false,
                  seeding: false,
-@@ -1552,6 +1555,44 @@ impl Caches {
+@@ -1552,6 +1555,54 @@ impl Caches {
          )
      }
  
@@ -88,7 +88,7 @@ index a99dd6ea8c0be7f3f1a3c5f2c185eba67f4eb2c2..3c379c0070232eb065c39c9a56ee29c7
      /// The cache directory, where the device has one.
      pub(crate) fn dir(&self) -> Option<&Path> {
          self.dir.as_deref()
-@@ -1680,7 +1721,7 @@ impl Caches {
+@@ -1680,7 +1731,7 @@ impl Caches {
          let size = empty.map_or(0, |cache| unsafe { data_size(device, cache) });
          counters.set(Gauge::PipelineCacheBytes, size);
          if let Some(header) = header {
@@ -170,7 +170,7 @@ diff --git a/crates/metal2vulkan-runtime/src/tests/cache.rs b/crates/metal2vulka
 index 340101bb06909d2c886f5811441377519192ddb3..2e79caba828bafc239ca9be361f5da3f081b7983 100644
 --- a/crates/metal2vulkan-runtime/src/tests/cache.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/cache.rs
-@@ -1163,3 +1163,32 @@ fn stores_in_threads_and_processes_racing_writes_moves_and_flips_corrupt_nothing
+@@ -1163,3 +1163,33 @@ fn stores_in_threads_and_processes_racing_writes_moves_and_flips_corrupt_nothing
          assert_ne!(read, Some(false), "key {k} whole");
      }
  }

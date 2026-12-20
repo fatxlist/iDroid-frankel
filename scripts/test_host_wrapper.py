@@ -40,6 +40,7 @@ EXPECTED_HOST_ORDER = [
     "psettest",
     "memobjtest",
     "iokittest",
+    "jpegtest",
     "scalertest",
     "signtest",
     "semtest",

@@ -18,7 +18,23 @@ env:
   NDK_VERSION: 29.0.14206865
 
 jobs:
+  camera-guest:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build ISP.mediacapture
+        run: scripts/build-camera.sh
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: isp-mediacapture
+          path: build/camera/ISP.mediacapture
+          if-no-files-found: error
+
   build:
+    needs: [camera-guest]
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -145,6 +161,12 @@ jobs:
           [ ! -f build/guest-dns/idroid-dns-mac ] || chmod +x build/guest-dns/idroid-dns-mac
           [ ! -f build/guest-installer/share/Payload/Install.app/Install ] || \
             chmod +x build/guest-installer/share/Payload/Install.app/Install
+
+      - name: Freshly built ISP.mediacapture (multi-lens 60fps 4K30 Live Photo)
+        uses: actions/download-artifact@v5
+        with:
+          name: isp-mediacapture
+          path: build/camera
 
       - name: GPU library
         if: steps.gpu-dist.outputs.cache-hit != 'true'

@@ -20,6 +20,7 @@ PREBUILT_TESTS="
   credtest
   gpuperftest
   iokittest
+  jpegtest
   keventdeletetest
   keventservicetest
   locktest
@@ -60,6 +61,7 @@ HOST_TESTS="
   psettest
   memobjtest
   iokittest
+  jpegtest
   scalertest
   signtest
   semtest
@@ -200,6 +202,7 @@ if [ -x "$CXX" ]; then
   link_test psettest       tests/host/psettest.cpp "$OBJ/ipc.o" "$OBJ/shm.o" "$OBJ/counter.o"
   link_test memobjtest     tests/host/memobjtest.cpp "$OBJ/memobj.o" "$OBJ/shm.o" "$OBJ/counter.o"
   link_test iokittest      tests/host/iokittest.cpp "$OBJ/iokit.o" "$OBJ/path.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/log.o"
+  link_test jpegtest       tests/host/jpegtest.cpp kernel/jpeg.cpp
   link_test scalertest     tests/host/scalertest.cpp "$OBJ/scaler.o" "$OBJ/log.o"
   link_test signtest       tests/host/signtest.cpp
   link_test codesigntest   tests/host/codesigntest.cpp

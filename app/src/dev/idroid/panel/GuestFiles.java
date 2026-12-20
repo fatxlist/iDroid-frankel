@@ -34,11 +34,13 @@ final class GuestFiles {
         MicLink.prepare(c, root.getParentFile());
         copyCached(c, "assets/audio/iDroidAudio.driver/", new File(root, "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"));
         copyCached(c, "assets/daemons/", new File(root, "usr/libexec"));
-        daemonJobs(c, root);
         shallowFramebuffer(root);
         timeZone(root, device);
         registry(c, root);
+        // The camera inventory (camera-capabilities.json) comes before fwprep job: the job's
+        // cache patches take the display zoom factors and the phone's 4K support from it.
         if (enableCamera) camera(c, root);
+        daemonJobs(c, root);
     }
 
     private static void camera(Context c, File root) {
@@ -61,9 +63,12 @@ final class GuestFiles {
             }
             if (lenses.length() == 0) return;
             File fwprep = new File(c.getApplicationInfo().nativeLibraryDir, "libfwprep.so");
-            Process p = new ProcessBuilder(fwprep.getPath(), "camera", root.getPath(),
-                    new File(staging, "ISP.mediacapture").getPath(), inventory.getPath())
-                    .redirectErrorStream(true)
+            ProcessBuilder command = new ProcessBuilder(fwprep.getPath(), "camera", root.getPath(),
+                    new File(staging, "ISP.mediacapture").getPath(), inventory.getPath());
+            // Offer the profile's microphone device only while the guest audio input exists:
+            // a capture session told to record with no input fails to start (AVAudioSession !res).
+            if (!MicLink.available(c)) command.command().add("--no-microphone");
+            Process p = command.redirectErrorStream(true)
                     .redirectOutput(new File(c.getFilesDir(), "fwprep-camera.log")).start();
             if (!p.waitFor(30, java.util.concurrent.TimeUnit.SECONDS)) {
                 p.destroyForcibly();

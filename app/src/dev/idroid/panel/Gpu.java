@@ -355,7 +355,9 @@ final class Gpu {
                 "--system-env", "CA_DISABLE_COMPRESSED_CG_IMAGES=1");
         if (small) Collections.addAll(o, "--system-env", "RB_DISABLE_GPU=1");
         Collections.addAll(o, "--system-env", "CA_DISABLE_COMPUTE_BLUR=1",
-                "--system-env", "CA_DISABLE_BACKDROP_COMPUTE=1");
+                "--system-env", "CA_DISABLE_BACKDROP_COMPUTE=1",
+                "--system-env", "CA_DISABLE_GPU_PATH_FILLER=1",
+                "--system-env", "CA_VIBRANT_CLAMP_LIMIT=1");
         variableBlurOptions(home, o);
         // iOS draws as often as this screen refreshes, up to the rate the system allows.
         // The fastest advertised mode can be above that (a 165 Hz mode on a panel capped
