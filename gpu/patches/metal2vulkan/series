@@ -106,3 +106,4 @@ Runtime-use-dedicated-LAZILY_ALLOCATED-memory-for-tr.patch
 Runtime-free-dedicated-LAZILY_ALLOCATED-memory-direc.patch
 AIR-promote-AIR-1.x-inline-inttoptr-constexpr-sample.patch
 AIR-decode-pre-3.7-FUNC_CODE_INST_STORE_OLD-code-24-.patch
+Runtime-lock-LazyOwn-free-allow-swizzled-RT-skip-cle.patch

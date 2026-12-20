@@ -63,3 +63,4 @@ Enable-RGB10_420_2P-543-over-two-plane-x420-xf20-sur.patch
 Pipeline-creates-are-kept-and-made-again-ahead-of-th.patch
 graphics-vulkan-parallel-precompile-decode-fast-path.patch
 rt_platform-accept-setProvokingVertexMode-0-MTLProvo.patch
+rt_platform-accept-setProvokingVertexMode-1-MTLProvo.patch

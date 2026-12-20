@@ -423,48 +423,6 @@ void fdct(const int in[64], const int64_t inv_q[64], int out[64]) {
   static constexpr int32_t kFixHalf = 1 << 11;
 
   int32_t ws[64];
-  // Pass 1: rows (keep 2 extra fractional bits).
-  for (int row = 0; row < 8; ++row) {
-    const int* s = in + row * 8;
-    int32_t* d = ws + row * 8;
-    const int32_t t0 = s[0] + s[7];
-    const int32_t t7 = s[0] - s[7];
-    const int32_t t1 = s[1] + s[6];
-    const int32_t t6 = s[1] - s[6];
-    const int32_t t2 = s[2] + s[5];
-    const int32_t t5 = s[2] - s[5];
-    const int32_t t3 = s[3] + s[4];
-    const int32_t t4 = s[3] - s[4];
-
-    const int32_t t10 = t0 + t3;
-    const int32_t t13 = t0 - t3;
-    const int32_t t11 = t1 + t2;
-    const int32_t t12 = t1 - t2;
-
-    d[0] = (t10 + t11) << 2;
-    d[4] = (t10 - t11) << 2;
-
-    const int32_t z1 = ((t12 + t13) * kC0707 + kFixHalf) >> 12;
-    d[2] = (t13 + z1) << 2;
-    d[6] = (t13 - z1) << 2;
-
-    const int32_t o10 = t4 + t5;
-    const int32_t o11 = t5 + t6;
-    const int32_t o12 = t6 + t7;
-    const int32_t z5 = ((o10 - o12) * kC0382 + kFixHalf) >> 12;
-    const int32_t z2 = ((kC0541 * o10 + kFixHalf) >> 12) + z5;
-    const int32_t z4 = ((kC1306 * o12 + kFixHalf) >> 12) + z5;
-    const int32_t z3 = (o11 * kC0707 + kFixHalf) >> 12;
-    const int32_t z11 = t7 + z3;
-    const int32_t z13 = t7 - z3;
-
-    d[5] = (z13 + z2) << 2;
-    d[3] = (z13 - z2) << 2;
-    d[1] = (z11 + z4) << 2;
-    d[7] = (z11 - z4) << 2;
-  }
-
-  // Pass 2: columns.
   int32_t f[64];
 #if defined(__ARM_NEON)
   const int32x4_t v_c0382 = vdupq_n_s32(kC0382);
@@ -472,6 +430,74 @@ void fdct(const int in[64], const int64_t inv_q[64], int out[64]) {
   const int32x4_t v_c0707 = vdupq_n_s32(kC0707);
   const int32x4_t v_c1306 = vdupq_n_s32(kC1306);
   const int32x4_t v_half = vdupq_n_s32(kFixHalf);
+  // Pass 1: rows (keep 2 extra fractional bits) via 4x4 NEON transposes.
+  for (int band = 0; band < 8; band += 4) {
+    const int* b = in + band * 8;
+    auto transpose4x4 = [](int32x4_t& a0, int32x4_t& a1, int32x4_t& a2, int32x4_t& a3) {
+      const int32x4_t t0 = vtrn1q_s32(a0, a1);
+      const int32x4_t t1 = vtrn2q_s32(a0, a1);
+      const int32x4_t t2 = vtrn1q_s32(a2, a3);
+      const int32x4_t t3 = vtrn2q_s32(a2, a3);
+      a0 = vcombine_s32(vget_low_s32(t0), vget_low_s32(t2));
+      a1 = vcombine_s32(vget_low_s32(t1), vget_low_s32(t3));
+      a2 = vcombine_s32(vget_high_s32(t0), vget_high_s32(t2));
+      a3 = vcombine_s32(vget_high_s32(t1), vget_high_s32(t3));
+    };
+    int32x4_t c0 = vld1q_s32(b + 0 * 8), c1 = vld1q_s32(b + 1 * 8);
+    int32x4_t c2 = vld1q_s32(b + 2 * 8), c3 = vld1q_s32(b + 3 * 8);
+    transpose4x4(c0, c1, c2, c3);
+    int32x4_t c4 = vld1q_s32(b + 0 * 8 + 4), c5 = vld1q_s32(b + 1 * 8 + 4);
+    int32x4_t c6 = vld1q_s32(b + 2 * 8 + 4), c7 = vld1q_s32(b + 3 * 8 + 4);
+    transpose4x4(c4, c5, c6, c7);
+
+    const int32x4_t t0 = vaddq_s32(c0, c7);
+    const int32x4_t t7 = vsubq_s32(c0, c7);
+    const int32x4_t t1 = vaddq_s32(c1, c6);
+    const int32x4_t t6 = vsubq_s32(c1, c6);
+    const int32x4_t t2 = vaddq_s32(c2, c5);
+    const int32x4_t t5 = vsubq_s32(c2, c5);
+    const int32x4_t t3 = vaddq_s32(c3, c4);
+    const int32x4_t t4 = vsubq_s32(c3, c4);
+
+    const int32x4_t t10 = vaddq_s32(t0, t3);
+    const int32x4_t t13 = vsubq_s32(t0, t3);
+    const int32x4_t t11 = vaddq_s32(t1, t2);
+    const int32x4_t t12 = vsubq_s32(t1, t2);
+
+    int32x4_t d0 = vshlq_n_s32(vaddq_s32(t10, t11), 2);
+    int32x4_t d4 = vshlq_n_s32(vsubq_s32(t10, t11), 2);
+    const int32x4_t z1 = vshrq_n_s32(vmlaq_s32(v_half, vaddq_s32(t12, t13), v_c0707), 12);
+    int32x4_t d2 = vshlq_n_s32(vaddq_s32(t13, z1), 2);
+    int32x4_t d6 = vshlq_n_s32(vsubq_s32(t13, z1), 2);
+
+    const int32x4_t o10 = vaddq_s32(t4, t5);
+    const int32x4_t o11 = vaddq_s32(t5, t6);
+    const int32x4_t o12 = vaddq_s32(t6, t7);
+    const int32x4_t z5 = vshrq_n_s32(vmlaq_s32(v_half, vsubq_s32(o10, o12), v_c0382), 12);
+    const int32x4_t z2 = vaddq_s32(vshrq_n_s32(vmlaq_s32(v_half, v_c0541, o10), 12), z5);
+    const int32x4_t z4 = vaddq_s32(vshrq_n_s32(vmlaq_s32(v_half, v_c1306, o12), 12), z5);
+    const int32x4_t z3 = vshrq_n_s32(vmlaq_s32(v_half, o11, v_c0707), 12);
+    const int32x4_t z11 = vaddq_s32(t7, z3);
+    const int32x4_t z13 = vsubq_s32(t7, z3);
+
+    int32x4_t d5 = vshlq_n_s32(vaddq_s32(z13, z2), 2);
+    int32x4_t d3 = vshlq_n_s32(vsubq_s32(z13, z2), 2);
+    int32x4_t d1 = vshlq_n_s32(vaddq_s32(z11, z4), 2);
+    int32x4_t d7 = vshlq_n_s32(vsubq_s32(z11, z4), 2);
+
+    transpose4x4(d0, d1, d2, d3);
+    transpose4x4(d4, d5, d6, d7);
+    int32_t* o = ws + band * 8;
+    vst1q_s32(o + 0 * 8, d0);
+    vst1q_s32(o + 1 * 8, d1);
+    vst1q_s32(o + 2 * 8, d2);
+    vst1q_s32(o + 3 * 8, d3);
+    vst1q_s32(o + 0 * 8 + 4, d4);
+    vst1q_s32(o + 1 * 8 + 4, d5);
+    vst1q_s32(o + 2 * 8 + 4, d6);
+    vst1q_s32(o + 3 * 8 + 4, d7);
+  }
+  // Pass 2: columns.
   for (int col = 0; col < 8; col += 4) {
     const int32x4_t r0 = vld1q_s32(ws + 0 * 8 + col);
     const int32x4_t r1 = vld1q_s32(ws + 1 * 8 + col);
@@ -519,6 +545,47 @@ void fdct(const int in[64], const int64_t inv_q[64], int out[64]) {
     vst1q_s32(f + 7 * 8 + col, vsubq_s32(z11, z4));
   }
 #else
+  // Pass 1: rows (keep 2 extra fractional bits).
+  for (int row = 0; row < 8; ++row) {
+    const int* s = in + row * 8;
+    int32_t* d = ws + row * 8;
+    const int32_t t0 = s[0] + s[7];
+    const int32_t t7 = s[0] - s[7];
+    const int32_t t1 = s[1] + s[6];
+    const int32_t t6 = s[1] - s[6];
+    const int32_t t2 = s[2] + s[5];
+    const int32_t t5 = s[2] - s[5];
+    const int32_t t3 = s[3] + s[4];
+    const int32_t t4 = s[3] - s[4];
+
+    const int32_t t10 = t0 + t3;
+    const int32_t t13 = t0 - t3;
+    const int32_t t11 = t1 + t2;
+    const int32_t t12 = t1 - t2;
+
+    d[0] = (t10 + t11) << 2;
+    d[4] = (t10 - t11) << 2;
+
+    const int32_t z1 = ((t12 + t13) * kC0707 + kFixHalf) >> 12;
+    d[2] = (t13 + z1) << 2;
+    d[6] = (t13 - z1) << 2;
+
+    const int32_t o10 = t4 + t5;
+    const int32_t o11 = t5 + t6;
+    const int32_t o12 = t6 + t7;
+    const int32_t z5 = ((o10 - o12) * kC0382 + kFixHalf) >> 12;
+    const int32_t z2 = ((kC0541 * o10 + kFixHalf) >> 12) + z5;
+    const int32_t z4 = ((kC1306 * o12 + kFixHalf) >> 12) + z5;
+    const int32_t z3 = (o11 * kC0707 + kFixHalf) >> 12;
+    const int32_t z11 = t7 + z3;
+    const int32_t z13 = t7 - z3;
+
+    d[5] = (z13 + z2) << 2;
+    d[3] = (z13 - z2) << 2;
+    d[1] = (z11 + z4) << 2;
+    d[7] = (z11 - z4) << 2;
+  }
+  // Pass 2: columns.
   for (int col = 0; col < 8; ++col) {
     const int32_t t0 = ws[0 * 8 + col] + ws[7 * 8 + col];
     const int32_t t7 = ws[0 * 8 + col] - ws[7 * 8 + col];
@@ -728,7 +795,7 @@ size_t encode_jpeg(const Surface& src, const EncodeOptions& opt, uint8_t* out, s
   const uint32_t mcus_y = (h + mcu_h - 1) / mcu_h;
   uint32_t strip_rows = 0, actual_strips = 0;
   if (s.kind == Source::kYuv420_8 && (sub == 0 || sub == 3) && mcus_y >= 16 && uint64_t(w) * h >= 256 * 256) {
-    uint32_t num_strips = std::min<uint32_t>(mcus_y, 6);
+    uint32_t num_strips = std::min<uint32_t>(mcus_y, 10);
     strip_rows = (mcus_y + num_strips - 1) / num_strips;
     while (uint64_t(strip_rows) * mcus_x > 65535 && strip_rows > 1)
       strip_rows = std::max<uint32_t>(1, 65535u / mcus_x);

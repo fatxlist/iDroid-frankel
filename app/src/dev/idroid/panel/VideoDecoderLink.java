@@ -384,7 +384,7 @@ final class VideoDecoderLink implements Closeable {
             // MediaCodec may allocate its output buffers at the first IDR.
             // In decode order there is no later input to wake a slow first-picture reader.
             // 息屏调度曾让按解码顺序输出的 AVC 超过 250 ms。上限留在客体 4 秒超时之内。
-            long waitMs = decodeOrder ? 1000 : stream.submitted() == 1 ? 250 : 18;
+            long waitMs = decodeOrder ? 1000 : stream.submitted() == 1 ? 250 : delivered == 0 ? 120 : 18;
             deadline = SystemClock.elapsedRealtime() + (eos ? 3000 : waitMs);
             long before = delivered;
             while (!closed && !outputEos) {

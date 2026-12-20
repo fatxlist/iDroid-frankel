@@ -80,7 +80,9 @@ final class Gpu {
         File host = new File(libs, HOST);
         if (!host.exists() || new File(home, "no-gpu").exists()) return Collections.emptyList();
         File dir = new File(home, "gpu"), log = new File(home, "gpu-host.log");
+        File precompileDir = new File(dir, "precompile");
         new File(dir, "tmp").mkdirs();
+        precompileDir.mkdirs();
         try {
             File bundleDst = new File(home, "root/System/Library/Extensions/reims-graphics.bundle");
             if (!installBundle(c, BUNDLE, bundleDst)) return Collections.emptyList();
@@ -111,7 +113,13 @@ final class Gpu {
                 if (a.probe != Probe.SERVICES) Collections.addAll(cmd, "--display", libs + "/libidroidrelay.so");
                 cmd.add(SOCKET);
                 long from = log.length();
-                Process p = launch(cmd, dir, log, a.small);
+                File precompile = a.small ? null : precompileDir;
+                if (precompile != null && hasPrecompileEntries(precompile)) {
+                    try {
+                        new File(precompile, "force").createNewFile();
+                    } catch (IOException ignored) { }
+                }
+                Process p = launch(cmd, dir, log, a.small, precompile);
                 // It listens once it has its device: a moment where there is one.
                 if (listens(p, log, from, SOCKET)) {
                     if (a.probe == Probe.YES)
@@ -195,7 +203,7 @@ final class Gpu {
                 List<String> cmd = a.command(host);
                 Collections.addAll(cmd, "-v", SOCKET + "-probe");
                 long from = log.length();
-                Process p = launch(cmd, dir, log, a.small);
+                Process p = launch(cmd, dir, log, a.small, null);
                 boolean up = listens(p, log, from, SOCKET + "-probe");
                 boolean ended = end(p);
                 if (up) return a.probe;
@@ -257,8 +265,20 @@ final class Gpu {
         return p.waitFor(3, java.util.concurrent.TimeUnit.SECONDS);
     }
 
+    private static boolean hasPrecompileEntries(File dir) {
+        String[] names = dir.list();
+        if (names == null) return false;
+        for (String name : names) {
+            if (!"progress".equals(name) && !"force".equals(name)
+                    && !"stop".equals(name) && !"blobs".equals(name)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /** The host started in `dir`, its output added to `log`, its caches (compiled pipelines) under HOME. */
-    private static Process launch(List<String> cmd, File dir, File log, boolean small) throws IOException {
+    private static Process launch(List<String> cmd, File dir, File log, boolean small, File precompile) throws IOException {
         File mesaCache = new File(dir, ".cache/mesa");
         mesaCache.mkdirs();
         ProcessBuilder b = new ProcessBuilder(cmd)
@@ -270,6 +290,7 @@ final class Gpu {
         b.environment().put("MESA_SHADER_CACHE_DIR", mesaCache.getPath());
         b.environment().put("MESA_SHADER_CACHE_MAX_SIZE", "512M");
         if (small) b.environment().put("M2V_SMALL_FLOOR", "1");
+        if (precompile != null) b.environment().put("REIMS_VGPU_PRECOMPILE", precompile.getPath());
         b.environment().put("TMPDIR", new File(dir, "tmp").getPath());
         return b.start();
     }

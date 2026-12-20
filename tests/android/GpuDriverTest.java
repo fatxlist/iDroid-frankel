@@ -214,17 +214,18 @@ public class GpuDriverTest {
             Experiment.NOBATCH.set(home, true);
             Experiment.TRACE.set(home, true);
             Experiment.EARLY.set(home, true);
+            Experiment.HEVC.set(home, true);
             Experiment.applyPixelDefaults(home);
             if (!Experiment.DIRECT.enabled(home) || Experiment.EARLY.enabled(home)
                     || !Experiment.BLUR.enabled(home) || !Experiment.IPC.enabled(home)
-                    || !Experiment.AVC.enabled(home) || !Experiment.HEVC.enabled(home)
+                    || !Experiment.AVC.enabled(home) || Experiment.HEVC.enabled(home)
                     || Experiment.NOBATCH.enabled(home) || Experiment.TRACE.enabled(home))
                 throw new AssertionError("pixel perf defaults not applied");
             // Subsequent user changes after stamp must persist.
             Experiment.AVC.set(home, false);
             Experiment.applyPixelDefaults(home);
             if (Experiment.AVC.enabled(home)) throw new AssertionError("pixel perf defaults re-applied");
-            Files.delete(new File(home, "pixel-perf-v3").toPath());
+            Files.delete(new File(home, "pixel-perf-v4").toPath());
             for (Experiment option : Experiment.values()) option.set(home, false);
             checkCacheReset(home);
             checkDriverCache(home);
