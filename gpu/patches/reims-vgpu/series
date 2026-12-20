@@ -58,3 +58,6 @@ Vulkan-read-guest-words-only-where-GPU-writeback-cha.patch
 copied-skip-rescanning-read-only-chunks-across-split.patch
 Texture-descriptor-checks-name-the-texture-type-only.patch
 test-model-single-sample-2D-render-attachments-in-th.patch
+graphics-vulkan-parallel-precompile-decode-fast-path.patch
+graphics-keep-a-cleared-output-and-its-later-composi.patch
+Enable-RGB10_420_2P-543-over-two-plane-x420-xf20-sur.patch

@@ -93,3 +93,6 @@ Keep-the-ordered-input-variant-where-the-bare-one-ne.patch
 air-recognize-float3-mad-from-libmpv-s-OpenGL-ES-sha.patch
 Runtime-throttle-cold-boot-pipeline-cache-rewrites.patch
 Runtime-memoize-permanent-graphics-refusals-while-al.patch
+Enable-RGB10_420_2P-sampling-in-plane_formats.patch
+Convert-implicit-two-plane-samples-from-the-device-s.patch
+AIR-accept-disabled-native-type-options-in-older-Met.patch
