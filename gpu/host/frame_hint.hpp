@@ -194,10 +194,13 @@ class FrameHint {
     const bool resume = last_report_at_ >= 0 && now - last_report_at_ > kIdleGapNs;
     if (resume) reported_ns = std::max(actual_ns, effective_target * 2);
     last_report_at_ = now;
+    const bool refresh_drop_spike = spike && effective_target > target_ns_;
     for (void* session : {session_, guest_session_}) {
       if (!session) continue;
       if (resume && seams_.notify_workload_increase)
         seams_.notify_workload_increase(session, true, true, "idroid-resume");
+      else if (refresh_drop_spike && seams_.notify_workload_increase)
+        seams_.notify_workload_increase(session, true, true, "idroid-refresh-drop");
       seams_.report(session, reported_ns);
     }
     note(now, actual_ns, drawn);
@@ -424,7 +427,6 @@ class FrameHint {
           target_ns_ ? target_ns_ : (initial_target_ns_ ? initial_target_ns_ : kSecondNs / 60);
       session_ = seams_.create(manager_, want.data(), count, create_target);
       if (!session_) return false;
-      target_ns_ = create_target;
     }
     tids_.assign(want.begin(), want.begin() + count);
     std::sort(tids_.begin(), tids_.end());
@@ -580,7 +582,7 @@ class FrameHint {
       }
       std::sort(take.begin(), take.end());
       guest_tids_ = take;
-      guest_target_ns_ = target;
+      guest_target_ns_ = guest_target_ns_ ? guest_target_ns_ : target_ns_;
       guest_refused_ = false;
       say_("the frame hint: a session of iOS's %zu threads", take.size());
       return;

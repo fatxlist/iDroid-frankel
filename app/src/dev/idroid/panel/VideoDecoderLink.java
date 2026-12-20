@@ -339,7 +339,7 @@ final class VideoDecoderLink implements Closeable {
             try {
                 decodeOrder = startDecoder(codec, format);
                 semiPlanar = !stream.tenBit && isSemiPlanar(format);
-                if (!stream.tenBit) packer = new CameraYuv(stream.width, stream.height, 0);
+                if (!stream.tenBit) packer = new CameraYuv(stream.width, stream.height, 0, DisplayLink.LOADED);
                 pixels = new byte[stream.width * stream.height * 3 / (stream.tenBit ? 1 : 2)];
                 Log.i(TAG, name + " decoder=" + codec.getName());
                 out.writeInt(stream.tenBit ? 10 : 0);

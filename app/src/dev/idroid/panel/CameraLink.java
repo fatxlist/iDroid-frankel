@@ -60,8 +60,9 @@ final class CameraLink implements Closeable {
         return context.getSharedPreferences("panel", Context.MODE_PRIVATE)
                 .getBoolean(LIGHT_PREVIEW, false);
     }
+    private static volatile long previewFrames, photoFrames, droppedFrames;
     static String deliverySummary() {
-        return "multi-lens-60fps";
+        return "multi-lens-60fps preview=" + previewFrames + " still=" + photoFrames + " dropped=" + droppedFrames;
     }
     private static final String HIGH_RATE_REJECTED = "camera_high_rate_rejected";
     private static final String HIGH_RATE_CONFIRMED = "camera_high_rate_confirmed";
@@ -223,6 +224,13 @@ final class CameraLink implements Closeable {
             Size wanted = null;
             Control control = new Control();
             socket.setSoTimeout(0);
+            try {
+                android.system.Os.setsockoptTimeval(socket.getFileDescriptor(),
+                        android.system.OsConstants.SOL_SOCKET, android.system.OsConstants.SO_SNDTIMEO,
+                        android.system.StructTimeval.fromMillis(3000));
+            } catch (android.system.ErrnoException e) {
+                Log.w("iDroidCamera", "Cannot set frame send timeout", e);
+            }
             for (long wait = 1000; waitBytes(socket, wait); wait = 100) {
                 readControl(in, control);
                 if (control.kind == Control.RATE) initialFps = control.fps;
@@ -1591,7 +1599,7 @@ final class CameraLink implements Closeable {
     private ImageReader makeReader(Client client, OutputStream out, Size size, int tag) {
         int width = size.getWidth(), height = size.getHeight(), rotation = copyRotation;
         int payload = 1 + Long.BYTES;
-        CameraYuv yuv = new CameraYuv(width, height, rotation);
+        CameraYuv yuv = new CameraYuv(width, height, rotation, tag == 0 && DisplayLink.LOADED);
         // Still capture keeps one frame in flight, so 2 buffers suffice for the still reader;
         // 4 for the preview reader's queue.
         int maxImages = tag == 1 ? 2 : 4;
@@ -1621,7 +1629,10 @@ final class CameraLink implements Closeable {
                 try (Image image = tag == 1 ? source.acquireNextImage() : source.acquireLatestImage()) {
                     // Always drain preview buffers, even while every buffer is with the sender.
                     if (image == null || slot >= slots) {
-                        if (image != null && tag == 0) dropped++;
+                        if (image != null && tag == 0) {
+                            dropped++;
+                            droppedFrames++;
+                        }
                         return;
                     }
                     retries = errors = 0;
@@ -1651,7 +1662,11 @@ final class CameraLink implements Closeable {
                 byte[] frame = frames[slot];
                 sender.post(() -> {
                     long start = SystemClock.elapsedRealtimeNanos();
-                    try { out.write(frame); }
+                    try {
+                        out.write(frame);
+                        if (tag == 0) previewFrames++;
+                        else photoFrames++;
+                    }
                     catch (IOException e) { disconnect(client.socket); }
                     long took = SystemClock.elapsedRealtimeNanos() - start;
                     handler.post(() -> {
