@@ -68,7 +68,7 @@ final class CameraYuv {
     // at the final Cb, so read the last Cr from V even when the rows are packed.
     void copyNv12Direct(byte[] dst, int start, ByteBuffer y, int yRow,
                         ByteBuffer u, int uRow, ByteBuffer v, int vRow) {
-        if (!(DisplayLink.LOADED && y.isDirect()
+        if (!(nativePreview && y.isDirect()
                 && packLuma(dst, start, y, y.position(), yRow, width, height, 0))) {
             plane(y, yRow, 1, dst, start, width, height, 1);
         }
