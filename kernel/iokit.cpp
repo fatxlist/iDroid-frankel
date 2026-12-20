@@ -4068,8 +4068,10 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         }
       } else if (cls == "AppleJPEGDriver") {
         if (async) { out.ret = kIOReturnUnsupported; return true; }
-        out.ret = applejpeg::method(selector, std::string(inband), obytes);
+        std::vector<uint8_t> jout(obytes.size());
+        out.ret = applejpeg::method(selector, std::string(inband), jout);
         if (out.ret) return true;
+        obytes.assign(jout.data(), jout.size());
         inband_out = static_cast<uint32_t>(obytes.size());
       } else if (cls == "AppleM2ScalerCSCDriver" && !async) {
         // CPU scaler::transfer does not wait on or signal IOSurfaceSharedEvent ports carried in
