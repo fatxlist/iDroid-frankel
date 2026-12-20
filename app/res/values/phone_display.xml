@@ -11,6 +11,6 @@
     <string name="phone_points_iphone">390 pt · iPhone status bar at 3× · scaled to fit</string>
     <string name="phone_points_pixel">360 pt · native 1080×2424 at 3× · compact status bar</string>
     <string name="phone_next_boot">Saved. Force stop iDroid in Android app settings and reopen it to apply.</string>
-    <string name="phone_quality_auto">Auto · 2× with Battery Saver (no status bar clock), otherwise 3×</string>
-    <string name="phone_quality_balanced">Balanced · %1$s at 3× · larger interface (%2$d pt)</string>
+    <string name="phone_quality_auto">Auto · 2× with Battery Saver, otherwise 3× · keeps dp width</string>
+    <string name="phone_quality_balanced">Balanced · %1$s at 2× · keeps %2$d pt</string>
 </resources>

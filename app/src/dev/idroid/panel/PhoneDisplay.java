@@ -34,18 +34,12 @@ final class PhoneDisplay {
         int valid = 390;
         for (int w : WIDTHS) if (w == requested) valid = w;
         requestedPoints = valid;
-        // MobileGestalt accepts integral scales only. Pick the supported
-        // width nearest 2.5 pixels per requested point at 3x, keeping the
-        // original size for a return to manual or automatic quality.
-        boolean balanced = quality == BALANCED && valid > WIDTHS[0];
-        int draw = valid;
-        if (balanced) {
-            for (int w : WIDTHS)
-                if (Math.abs(6 * w - 5 * valid) < Math.abs(6 * draw - 5 * valid)) draw = w;
-        }
-        points = draw;
+        // Keep logical dp (points) completely independent from rendering resolution (scale).
+        // Legacy BALANCED (-2) now keeps the requested dp width and renders at 2×.
+        boolean balanced = quality == BALANCED;
+        points = valid;
         this.quality = balanced ? BALANCED : quality == AUTO || quality == 2 ? quality : 3;
-        scale = this.quality == 2 || (this.quality == AUTO && saving) ? 2 : 3;
+        scale = this.quality == 2 || balanced || (this.quality == AUTO && saving) ? 2 : 3;
         width = points * scale;
         // Round in points first so both backing scales have the same layout and even pixels.
         // Extend the iPhone layout on tall phones, up to 21:9. Keep the stock

@@ -1185,34 +1185,48 @@ void load() {
   if (product)
     if (const Value* v = product->props.get("island-notch-location"))
       native_island = v->s.find_first_not_of('\0') != std::string::npos;
-  if (product && identity::phone() && (g_dynamic_island || native_island)) {
-    // The screen's shape (UIKitServices' UISDisplayShape: the sensor region, the status bar
-    // around it, the corners) follows /product's artwork-device-subtype and
-    // display-corner-radius: the firmware's phone, or the iPhone 14's notch. Describe the island
-    // phone (kernel/gen/island_phones.inc) whose screen in points is nearest the panel's.
-    const unsigned scale = identity::display_scale();
-    const int w = static_cast<int>(kPanelWidth / scale), h = static_cast<int>(kPanelHeight / scale);
-    auto distance = [w, h](const gen::IslandPhone& m) {
-      const int dw = static_cast<int>(m.width) - w, dh = static_cast<int>(m.height) - h;
-      return dw * dw + dh * dh;
-    };
-    const gen::IslandPhone* model = &gen::kIslandPhones[0];
-    for (const auto& m : gen::kIslandPhones)
-      if (distance(m) < distance(*model)) model = &m;
+  if (product) {
     auto u32 = [](uint32_t v) {
       Value d;
       d.t = Value::kData;
       d.s.assign(reinterpret_cast<const char*>(&v), 4);
       return d;
     };
-    if (!native_island) set_prop(product->props, "island-notch-location", u32(1));
-    set_prop(product->props, "artwork-device-subtype", u32(model->subtype));
-    if (g_dynamic_island && std::string_view(g_exe_path).ends_with("/SpringBoard"))
-      logf("island: %dx%d pt, scale %u, subtype %u", w, h, scale, model->subtype);
-    // The radius in pixels, then the scale it is at.
-    Value corner = u32(model->corner * scale);
-    corner.s += u32(scale).s;
-    set_prop(product->props, "display-corner-radius", std::move(corner));
+    const unsigned scale = identity::display_scale();
+    if (scale != 3 && product->props.get("artwork-scale-factor"))
+      set_prop(product->props, "artwork-scale-factor", u32(scale));
+    if (identity::phone() && scale == 2) {
+      // At @2x on D27 firmware, expose Apple's native @2x notched subtype (iPhone XR/11: 1792,
+      // 41 pt corner radius) so SpringBoard loads a valid @2x status bar with clock.
+      set_prop(product->props, "island-notch-location", u32(0));
+      set_prop(product->props, "artwork-device-subtype", u32(1792));
+      Value corner = u32(41 * scale);
+      corner.s += u32(scale).s;
+      set_prop(product->props, "display-corner-radius", std::move(corner));
+      if (std::string_view(g_exe_path).ends_with("/SpringBoard"))
+        logf("display: @2x status-bar subtype 1792 (%ux%u pt)", kPanelWidth / scale, kPanelHeight / scale);
+    } else if (identity::phone() && (g_dynamic_island || native_island)) {
+      // The screen's shape (UIKitServices' UISDisplayShape: the sensor region, the status bar
+      // around it, the corners) follows /product's artwork-device-subtype and
+      // display-corner-radius: the firmware's phone, or the iPhone 14's notch. Describe the island
+      // phone (kernel/gen/island_phones.inc) whose screen in points is nearest the panel's.
+      const int w = static_cast<int>(kPanelWidth / scale), h = static_cast<int>(kPanelHeight / scale);
+      auto distance = [w, h](const gen::IslandPhone& m) {
+        const int dw = static_cast<int>(m.width) - w, dh = static_cast<int>(m.height) - h;
+        return dw * dw + dh * dh;
+      };
+      const gen::IslandPhone* model = &gen::kIslandPhones[0];
+      for (const auto& m : gen::kIslandPhones)
+        if (distance(m) < distance(*model)) model = &m;
+      if (!native_island) set_prop(product->props, "island-notch-location", u32(1));
+      set_prop(product->props, "artwork-device-subtype", u32(model->subtype));
+      if (g_dynamic_island && std::string_view(g_exe_path).ends_with("/SpringBoard"))
+        logf("island: %dx%d pt, scale %u, subtype %u", w, h, scale, model->subtype);
+      // The radius in pixels, then the scale it is at.
+      Value corner = u32(model->corner * scale);
+      corner.s += u32(scale).s;
+      set_prop(product->props, "display-corner-radius", std::move(corner));
+    }
   }
   sync_display_timing();
   configure_platform();
