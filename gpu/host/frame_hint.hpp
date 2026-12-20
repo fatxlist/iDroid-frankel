@@ -167,13 +167,16 @@ class FrameHint {
     std::lock_guard<std::mutex> hold(lock_);
     if (unsupported_ || !load()) return;
     const int64_t now = seams_.now();
+    const int64_t effective_target = (period_ns * 3) / 4;
+    // Start ADPF sessions at the real panel refresh target (e.g. 6.25 ms at 120 Hz)
+    // instead of anchoring PowerHAL to 16.67 ms on createSession.
+    initial_target_ns_ = effective_target;
     const bool rescan = threads_at_ < 0 || now - threads_at_ >= kThreadRefreshNs;
     if (rescan) update_threads(now);
     if (unsupported_) return;
     const bool new_guest = !guest_session_;
     if (rescan || guests_changed_) update_guests();
     if (!session_ && !guest_session_) return;
-    const int64_t effective_target = (period_ns * 3) / 4;
     // Avoid relaxing ADPF in the middle of a refresh-rate drop and a slow
     // frame. Bound the boost so a sustained overload cannot pin it forever.
     const bool spike = actual_ns > period_ns && last_report_at_ >= 0 && now - last_report_at_ <= kIdleGapNs;
@@ -417,8 +420,11 @@ class FrameHint {
           })) return true;
       if (seams_.set_threads(session_, want.data(), count) != 0) return false;
     } else {
-      session_ = seams_.create(manager_, want.data(), count, target_ns_ ? target_ns_ : kSecondNs / 60);
+      const int64_t create_target =
+          target_ns_ ? target_ns_ : (initial_target_ns_ ? initial_target_ns_ : kSecondNs / 60);
+      session_ = seams_.create(manager_, want.data(), count, create_target);
       if (!session_) return false;
+      target_ns_ = create_target;
     }
     tids_.assign(want.begin(), want.begin() + count);
     std::sort(tids_.begin(), tids_.end());
@@ -558,9 +564,13 @@ class FrameHint {
     if (guest_session_) {
       seams_.close(guest_session_);
       guest_session_ = nullptr;
+      guest_target_ns_ = 0;
       guest_tids_.clear();
     }
-    const int64_t target = guest_target_ns_ ? guest_target_ns_ : target_ns_ ? target_ns_ : kSecondNs / 60;
+    const int64_t target = guest_target_ns_     ? guest_target_ns_
+                           : target_ns_         ? target_ns_
+                           : initial_target_ns_ ? initial_target_ns_
+                                                : kSecondNs / 60;
     for (size_t n = named.size(); n > 0; n = n > 1 ? (n + 1) / 2 : 0) {
       std::vector<int32_t> take(named.end() - static_cast<std::ptrdiff_t>(n), named.end());
       guest_session_ = seams_.create(manager_, take.data(), take.size(), target);
@@ -638,6 +648,7 @@ class FrameHint {
   int64_t threads_at_ = -1;     // when they were last read
   int64_t last_report_at_ = -1;
   int64_t hold_since_ = -1;
+  int64_t initial_target_ns_ = 0;
   int64_t target_ns_ = 0;
   int64_t since_ = 0;
   std::vector<int64_t> times_;

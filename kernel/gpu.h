@@ -71,6 +71,8 @@ int32_t method(uint32_t type, uint32_t selector, const std::vector<uint64_t>& in
 int32_t method_view(uint32_t type, uint32_t selector, std::span<const uint64_t> in,
                     std::string_view struct_in, uint64_t struct_out_max, std::span<uint64_t> out,
                     std::vector<uint8_t>& struct_out);
+// iokit_user_client_trap on a connection of `type`: index and its arguments. Returns an IOReturn.
+int32_t trap(uint32_t type, uint32_t index, const uint64_t* args);
 
 // ---- shared events across processes (with a host) ------------------------------------------------
 //

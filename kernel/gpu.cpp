@@ -54,6 +54,8 @@ constexpr uint32_t kIOGPUDeviceClient = 1;
 constexpr uint32_t kIOGPUSelConfig = 0, kIOGPUSelDeviceInfo = 2;
 constexpr uint32_t kIOGPUConfigSize = 0x40, kIOGPUDeviceInfoSize = 0x218;
 constexpr uint32_t kIOGPUConfigSharedMemory = 0x20;  // u64: the shared memory's size
+// IOGPU.framework trap 13 (supportsBackgroundAppRole): 0 when GPU submission is permitted.
+constexpr uint32_t kIOGPUTrapBackgroundAppRole = 13;
 
 // reims-vgpu's own client (its guest/kext/src/RgfxUserClientABI.hpp, selector map 1, and the
 // wire's version 3 in crates/reims-vgpu-graphics/include/reims_graphics_wire.h).
@@ -1061,6 +1063,12 @@ int32_t method_view(uint32_t type, uint32_t selector, std::span<const uint64_t> 
     default:
       return kIOReturnUnsupported;
   }
+}
+
+int32_t trap(uint32_t type, uint32_t index, const uint64_t*) {
+  if (!g_present) return kIOReturnUnsupported;
+  if ((type & 0xffff) == kIOGPUDeviceClient && index == kIOGPUTrapBackgroundAppRole) return 0;
+  return kIOReturnUnsupported;
 }
 
 // ---- shared events' ports ------------------------------------------------------------------------
