@@ -649,8 +649,8 @@ struct WakeBatch {
   int count = 0;
 
   static void wake_one(Worker* w) {
-    w->wake.store(1, std::memory_order_release);
-    futex(&w->wake, FUTEX_WAKE_PRIVATE, 1);
+    if (w->wake.exchange(1, std::memory_order_acq_rel) == 2)
+      futex(&w->wake, FUTEX_WAKE_PRIVATE, 1);
   }
 
   void push(Worker* w) {
@@ -960,9 +960,14 @@ void park_until_request(Worker* w) {
   }
   // A request often follows soon after the last (a workloop's next message): watched for, it
   // costs start_worker no wake of this thread on another CPU.
-  while (!w->wake.load(std::memory_order_acquire))
-    if (!shm::spin_for_change(shm::SpinSite::kWorker, 0, &w->wake, 0, nullptr))
-      futex(&w->wake, FUTEX_WAIT_PRIVATE, 0);
+  for (;;) {
+    uint32_t cur = w->wake.load(std::memory_order_acquire);
+    if (cur == 1) break;
+    if (cur == 0 && shm::spin_for_change(shm::SpinSite::kWorker, 0, &w->wake, 0, nullptr)) continue;
+    uint32_t expected = 0;
+    if (cur == 2 || w->wake.compare_exchange_strong(expected, 2, std::memory_order_acq_rel, std::memory_order_acquire))
+      futex(&w->wake, FUTEX_WAIT_PRIVATE, 2);
+  }
   t_constrained_worker = w->constrained;
 }
 

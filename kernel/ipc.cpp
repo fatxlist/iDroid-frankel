@@ -649,8 +649,8 @@ void hook_on_arrival(Port& p, uint32_t id, int t, uint32_t name) {
 // Threads blocked receiving on port `id` look again (its hook is not told).
 void wake_receivers(uint32_t id, bool all = true) {
   Port& p = g->ports[id];
-  p.seq.fetch_add(1, std::memory_order_release);
-  if (p.waiters.load(std::memory_order_relaxed) > 0) {
+  p.seq.fetch_add(1, std::memory_order_seq_cst);
+  if (p.waiters.load(std::memory_order_seq_cst) > 0) {
     if (g_wakes) g_wakes->push(&p.seq, all);
     else if (all) shm::futex_wake_all(&p.seq);
     else shm::futex_wake_one(&p.seq);
@@ -1917,7 +1917,6 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
         slept_gen = waitp.gen;
         slept_moves = waitp.recv_moves;
         seq = waitp.seq.load(std::memory_order_relaxed);
-        waitp.waiters.fetch_add(1, std::memory_order_relaxed);
       }
     }
     if (got) {
@@ -1934,14 +1933,16 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
       clock_gettime(CLOCK_MONOTONIC, &now);
       left = (deadline.tv_sec - now.tv_sec) * 1000000000ll + (deadline.tv_nsec - now.tv_nsec);
       if (left <= 0) {
-        waitp_ptr->waiters.fetch_sub(1, std::memory_order_relaxed);
         if (out_more) *out_more = false;
         return MACH_RCV_TIMED_OUT;
       }
     }
-    if (!shm::spin_for_change(shm::SpinSite::kMachRcv, slept_on, &waitp_ptr->seq, seq, &left))
-      shm::wait(&waitp_ptr->seq, seq, left);
-    waitp_ptr->waiters.fetch_sub(1, std::memory_order_relaxed);
+    if (!shm::spin_for_change(shm::SpinSite::kMachRcv, slept_on, &waitp_ptr->seq, seq, &left)) {
+      waitp_ptr->waiters.fetch_add(1, std::memory_order_seq_cst);
+      if (waitp_ptr->seq.load(std::memory_order_seq_cst) == seq)
+        shm::wait(&waitp_ptr->seq, seq, left);
+      waitp_ptr->waiters.fetch_sub(1, std::memory_order_relaxed);
+    }
   }
 }
 

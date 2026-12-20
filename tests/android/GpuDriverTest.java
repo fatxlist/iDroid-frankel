@@ -175,7 +175,7 @@ public class GpuDriverTest {
             Experiment.kernel(home, options, decoders);
             Experiment.gpu(home, options);
             if (!options.containsAll(Arrays.asList("--dynamic-island", "always", "--no-frame-pace",
-                    "--rcv-spin", "100", "--no-batch", "--surface-ram", "0", "-v", "--log", "frames",
+                    "--rcv-spin", "25", "--no-batch", "--surface-ram", "0", "-v", "--log", "frames",
                     "IDROID_DISPLAY_DIRECT=1")) ||
                     !decoders.equals(Arrays.asList("--avc-decoder", "--hevc-decoder")))
                 throw new AssertionError(options);

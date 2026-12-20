@@ -87,7 +87,7 @@ enum Experiment {
     }
 
     static void kernel(File home, List<String> cmd, List<String> decoders) {
-        if (IPC.enabled(home)) Collections.addAll(cmd, "--rcv-spin", "100");
+        if (IPC.enabled(home)) Collections.addAll(cmd, "--rcv-spin", "25");
         if (UNPACED.enabled(home)) cmd.add("--no-frame-pace");
         if (TRACE.enabled(home)) Collections.addAll(cmd, "--log", "frames");
         if (ISLAND.enabled(home)) Collections.addAll(cmd, "--dynamic-island",
