@@ -158,3 +158,34 @@ func TestIslandPreference(t *testing.T) {
 		t.Fatal("invalid policy overwritten")
 	}
 }
+
+func TestSpringBoardPolicyWriters(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, springBoardManagedRelPath)
+	if err := mergePlist(path, map[string]any{"Other": true, "SBDisallowGlassTime": true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := islandPreference(root, true); err != nil {
+		t.Fatal(err)
+	}
+	for _, lock := range []bool{false, true} {
+		if err := syncSpringBoardManagedPrefs(root, &lock, nil); err != nil {
+			t.Fatal(err)
+		}
+		doc := readDict(t, path)
+		_, set := doc["SBDontLockEver"]
+		if set == lock || doc["Other"] != true || doc[islandFillKey] != true || doc["SBDisallowGlassTime"] != nil {
+			t.Fatal(doc)
+		}
+	}
+	link := path + ".original"
+	if err := os.Rename(path, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(link, path); err != nil {
+		t.Fatal(err)
+	}
+	if islandPreference(root, false) == nil {
+		t.Fatal("followed symlink")
+	}
+}

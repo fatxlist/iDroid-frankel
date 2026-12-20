@@ -915,6 +915,21 @@ void sync_display_timing() {
   const uint32_t hz = hostlink::g_refresh_hz > 0 ? static_cast<uint32_t>(hostlink::g_refresh_hz) : 0;
   for (auto& n : g_nodes) {
     if (n.cls != "IOMobileFramebufferShim") continue;
+    if (hz) {
+      // Refresh attributes are intervals, not Hz: 32.32 seconds and guest Mach ticks.
+      // Publish them even on the phone, whose shim has no TimingElements. The virtual
+      // panel has one boot-time beat; do not advertise an adaptive refresh range.
+      Value refresh;
+      const uint64_t fixed = (uint64_t{1} << 32) / hz;
+      const uint64_t ticks = commpage::kFrequency / hz;
+      set_prop(refresh, "displayMinRefreshInterval", make_num(fixed));
+      set_prop(refresh, "displayMaxRefreshInterval", make_num(fixed));
+      set_prop(refresh, "displayMinRefreshIntervalMachTime", make_num(ticks));
+      set_prop(refresh, "displayMaxRefreshIntervalMachTime", make_num(ticks));
+      set_prop(refresh, "displayRefreshStep", make_num(0));
+      set_prop(refresh, "displayRefreshStepMachTime", make_num(0));
+      set_prop(n.props, "IOMFBDisplayRefresh", std::move(refresh));
+    }
     Value* timings = find_mut(n.props, "TimingElements");
     if (!timings || timings->t != Value::kArray || timings->arr.empty()) continue;
     Value& elem = timings->arr[0];
@@ -947,7 +962,6 @@ void sync_display_timing() {
         set_prop(*va, "SyncRate", make_num(rate16, 32));
         set_prop(*va, "PreciseSyncRate", make_num(rate16, 32));
       }
-      set_prop(n.props, "IOMFBDisplayRefresh", make_num(hz, 32));
     }
   }
 }
@@ -3905,14 +3919,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       uint64_t ool_out = rd.u64();
       uint64_t ool_written = 0;
       auto method_reply = [&](const void* data, uint32_t size, std::span<const uint64_t> values) {
-        // Swaps and GPU calls take this path every frame. Reserve both counts, the padded
-        // in-band result, the scalars and the OOL size once, after the method sized its reply.
-        const size_t padded = (size_t{size} + 3) & ~size_t{3};
-        out.payload.reserve(4 + padded + 4 + 8 * scalar_out + 8);
-        out.inband(data, size);
-        out.u32(scalar_out);
-        if (scalar_out) out.append(values.data(), 8 * scalar_out);
-        out.u64(ool_written);
+        out.method_output(data, size, values.data(), scalar_out, ool_written);
       };
       if (event_port) {
         if (scalar_out > 16) scalar_out = 16;

@@ -188,6 +188,11 @@ int port_request_notification(uint32_t name, int32_t msgid, uint32_t sync, uint3
 int port_get_attributes(uint32_t name, int32_t flavor, uint64_t info, uint64_t count_ptr);
 int port_set_attributes(uint32_t name, int32_t flavor, const int32_t* info, uint32_t count);
 int port_get_context(uint32_t name, uint64_t* context);
+// mach_port_peek: the queued message at *seqno (0: the head) of `name`'s receive right in
+// task's space, if task is still expected_pid's (-1: any). 0, or KERN_FAILURE when there is
+// none there, or the error XNU returns.
+int port_peek(int task, int32_t expected_pid, uint32_t name, uint32_t trailer_type, uint32_t* seqno,
+              uint32_t* size, int32_t* id, uint8_t trailer[68], uint32_t* trailer_bytes);
 int port_set_context(uint32_t name, uint64_t context);
 bool port_is_receive(uint32_t name);
 // Threads blocked receiving on the port or port set `name` is in task's space (-1: neither

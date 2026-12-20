@@ -37,6 +37,9 @@ PREBUILT_TESTS="
 HOST_TESTS="
   machotest
   loaderheadertest
+  stacklayouttest
+  methodreplytest
+  knownfiletest
   pathtest
   credtest
   proccredtest
@@ -54,6 +57,7 @@ HOST_TESTS="
   fileporttest
   sensorstest
   msgtest
+  psettest
   memobjtest
   iokittest
   scalertest
@@ -189,7 +193,11 @@ if [ -x "$CXX" ]; then
   link_test sensorstest    tests/host/sensorstest.cpp "$OBJ/sensors.o" "$OBJ/shm.o" "$OBJ/counter.o"
   link_test machotest      tests/host/machotest.cpp
   link_test loaderheadertest tests/host/loaderheadertest.cpp
+  link_test stacklayouttest tests/host/stacklayouttest.cpp
+  link_test methodreplytest tests/host/methodreplytest.cpp
+  link_test knownfiletest tests/host/knownfiletest.cpp
   link_test msgtest        tests/host/msgtest.cpp "$OBJ/ipc.o" "$OBJ/shm.o" "$OBJ/counter.o"
+  link_test psettest       tests/host/psettest.cpp "$OBJ/ipc.o" "$OBJ/shm.o" "$OBJ/counter.o"
   link_test memobjtest     tests/host/memobjtest.cpp "$OBJ/memobj.o" "$OBJ/shm.o" "$OBJ/counter.o"
   link_test iokittest      tests/host/iokittest.cpp "$OBJ/iokit.o" "$OBJ/path.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/log.o"
   link_test scalertest     tests/host/scalertest.cpp "$OBJ/scaler.o" "$OBJ/log.o"
@@ -277,6 +285,21 @@ if [ "$TARGET" = local ] && [ ! -x build/host/loaderheadertest ]; then
     -ffunction-sections -fdata-sections -Wl,--gc-sections \
     tests/host/loaderheadertest.cpp -o build/host/loaderheadertest
 fi
+if [ "$TARGET" = local ] && [ ! -x build/host/stacklayouttest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
+    -ffunction-sections -fdata-sections -Wl,--gc-sections \
+    tests/host/stacklayouttest.cpp -o build/host/stacklayouttest
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/methodreplytest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
+    -ffunction-sections -fdata-sections -Wl,--gc-sections \
+    tests/host/methodreplytest.cpp -o build/host/methodreplytest
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/knownfiletest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
+    -ffunction-sections -fdata-sections -Wl,--gc-sections \
+    tests/host/knownfiletest.cpp -o build/host/knownfiletest
+fi
 if [ "$TARGET" = local ] && [ ! -x build/host/machotest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
     tests/host/machotest.cpp -o build/host/machotest
@@ -292,6 +315,10 @@ fi
 if [ "$TARGET" = local ] && [ ! -x build/host/msgtest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
     tests/host/msgtest.cpp kernel/ipc.cpp kernel/shm.cpp kernel/counter.cpp -o build/host/msgtest
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/psettest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
+    tests/host/psettest.cpp kernel/ipc.cpp kernel/shm.cpp kernel/counter.cpp -o build/host/psettest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/proccredtest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \

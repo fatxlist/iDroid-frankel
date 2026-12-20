@@ -99,6 +99,21 @@ struct SoDnRef {
   uint32_t idx;
 };
 
+// One port-set membership edge connecting a receive port and a port set.
+// Hot fields sit in the first 48 bytes so enqueue and receive stay in one cache line.
+struct SetLink {
+  uint32_t port;
+  uint32_t set;
+  SetLink* ready_next;
+  SetLink* ready_prev;
+  SetLink* port_next;
+  bool in_ready;
+  SetLink* port_prev;
+  SetLink* set_prev;
+  SetLink* set_next;
+};
+static_assert(sizeof(SetLink) <= 64);
+
 struct Port {
   // Preserved atomically across port slot reuse: a thread waking from shm::wait(&seq)
   // may still touch seq/waiters after this slot is recycled; gen distinguishes slot reuse.
@@ -116,17 +131,19 @@ struct Port {
   bool interest_queued;       // a callback waits unread at the wake port: it says it all
   int32_t recv_task;    // task holding the receive right (-1: none, in transit or kernel)
   uint32_t recv_moves;  // bumped each time the receive right leaves its holder (or dies)
+  uint32_t nsets;       // number of port sets containing this port
   Msg* head;
   Msg* tail;
   uint32_t count;
   uint32_t seqno;
   // Port sets. A port can be a member of several (CFRunLoop puts its wake-up port into
-  // the set of every mode): `sets` lists them, and a set lists its `members`. Both lists
-  // live in the shared arena and grow as needed.
-  uint32_t* sets;
-  uint32_t nsets, cap_sets;
-  uint32_t* members;
-  uint32_t nmembers, cap_members;
+  // the set of every mode): `sets` links the sets containing this port, `members` links
+  // a set's members, and `ready_head`/`ready_tail` keep a FIFO ready queue of members
+  // with queued messages for O(1) receive, peek, and out_more checks.
+  SetLink* sets;
+  SetLink* members;
+  SetLink* ready_head;
+  SetLink* ready_tail;
   // Send-once names (not in rev(t)[id]) that have an armed dn_notify on this port.
   SoDnRef* so_dn;
   uint32_t nso_dn, cap_so_dn;
@@ -645,56 +662,82 @@ void wake(uint32_t id, bool all = true) {
   post_hook(g->ports[id], id);
 }
 
-// Lists of port ids in the shared arena (a port's sets, a set's members).
-void list_add(uint32_t*& list, uint32_t& n, uint32_t& cap, uint32_t v) {
-  if (n == cap) {
-    uint32_t grown_cap = cap ? cap * 2 : 4;
-    uint32_t* grown = shm::make<uint32_t>(grown_cap);
-    if (n) memcpy(grown, list, n * sizeof(uint32_t));
-    if (list) shm::free(list);
-    list = grown;
-    cap = grown_cap;
+SetLink* find_set_link(const Port& p, uint32_t set_id) {
+  for (SetLink* l = p.sets; l; l = l->port_next)
+    if (l->set == set_id) return l;
+  return nullptr;
+}
+
+void set_ready_push(Port& s, SetLink* l) {
+  if (l->in_ready) return;
+  l->in_ready = true;
+  l->ready_prev = s.ready_tail;
+  l->ready_next = nullptr;
+  if (s.ready_tail) s.ready_tail->ready_next = l;
+  else s.ready_head = l;
+  s.ready_tail = l;
+}
+
+void set_ready_remove(Port& s, SetLink* l) {
+  if (!l->in_ready) return;
+  l->in_ready = false;
+  if (l->ready_prev) l->ready_prev->ready_next = l->ready_next;
+  else s.ready_head = l->ready_next;
+  if (l->ready_next) l->ready_next->ready_prev = l->ready_prev;
+  else s.ready_tail = l->ready_prev;
+  l->ready_prev = nullptr;
+  l->ready_next = nullptr;
+}
+
+void port_clear_ready(Port& p) {
+  for (SetLink* l = p.sets; l; l = l->port_next)
+    if (l->in_ready) set_ready_remove(g->ports[l->set], l);
+}
+
+void set_link(uint32_t port_id, uint32_t set_id) {
+  Port& p = g->ports[port_id];
+  Port& s = g->ports[set_id];
+  SetLink* l = shm::make<SetLink>();
+  l->port = port_id;
+  l->set = set_id;
+  l->port_next = p.sets;
+  if (p.sets) p.sets->port_prev = l;
+  p.sets = l;
+  ++p.nsets;
+  l->set_next = s.members;
+  if (s.members) s.members->set_prev = l;
+  s.members = l;
+  if (p.head) {
+    set_ready_push(s, l);
+    wake(set_id);
   }
-  list[n++] = v;
 }
 
-bool list_remove(uint32_t* list, uint32_t& n, uint32_t v) {
-  for (uint32_t i = 0; i < n; ++i)
-    if (list[i] == v) { list[i] = list[--n]; return true; }
-  return false;
-}
-
-void list_free(uint32_t*& list, uint32_t& n, uint32_t& cap) {
-  if (list) shm::free(list);
-  list = nullptr;
-  n = cap = 0;
-}
-
-bool in_set(const Port& p, uint32_t set_id) {
-  for (uint32_t i = 0; i < p.nsets; ++i)
-    if (p.sets[i] == set_id) return true;
-  return false;
+void set_unlink(SetLink* l) {
+  Port& p = g->ports[l->port];
+  Port& s = g->ports[l->set];
+  if (l->in_ready) set_ready_remove(s, l);
+  if (l->set_prev) l->set_prev->set_next = l->set_next;
+  else s.members = l->set_next;
+  if (l->set_next) l->set_next->set_prev = l->set_prev;
+  if (l->port_prev) l->port_prev->port_next = l->port_next;
+  else p.sets = l->port_next;
+  if (l->port_next) l->port_next->port_prev = l->port_prev;
+  if (p.nsets) --p.nsets;
+  shm::free(l);
 }
 
 // Port `id` leaves every set it is a member of.
 void leave_sets(uint32_t id) {
   Port& p = g->ports[id];
-  for (uint32_t i = 0; i < p.nsets; ++i) {
-    Port& s = g->ports[p.sets[i]];
-    list_remove(s.members, s.nmembers, id);
-  }
-  list_free(p.sets, p.nsets, p.cap_sets);
+  while (SetLink* l = p.sets) set_unlink(l);
 }
 
 // A port set ends: its members are members of it no longer, its slot is free.
 void destroy_set(uint32_t set_id, bool wake_self = true) {
   Port& s = g->ports[set_id];
   if (!s.used) return;
-  for (uint32_t i = 0; i < s.nmembers; ++i) {
-    Port& m = g->ports[s.members[i]];
-    list_remove(m.sets, m.nsets, set_id);
-  }
-  list_free(s.members, s.nmembers, s.cap_members);
+  while (SetLink* l = s.members) set_unlink(l);
   s.alive = false;
   set_recv_task(s, -1);
   s.hook_task = -1;
@@ -728,6 +771,8 @@ void destroy_msg(Msg* m);
 void drop_io_callbacks(uint32_t wake, uint64_t key) {
   if (!wake) return;
   Port& p = g->ports[wake];
+  const bool had_msgs = p.head != nullptr;
+  Msg* dropped = nullptr;
   Msg* prev = nullptr;
   for (Msg* m = p.head; m;) {
     Msg* next = m->next;
@@ -735,11 +780,18 @@ void drop_io_callbacks(uint32_t wake, uint64_t key) {
       (prev ? prev->next : p.head) = next;
       if (p.tail == m) p.tail = prev;
       --p.count;
-      destroy_msg(m);
+      m->next = dropped;
+      dropped = m;
     } else {
       prev = m;
     }
     m = next;
+  }
+  if (had_msgs && !p.head) port_clear_ready(p);
+  while (Msg* m = dropped) {
+    dropped = m->next;
+    m->next = nullptr;
+    destroy_msg(m);
   }
 }
 
@@ -923,6 +975,7 @@ void enqueue(uint32_t id, Msg* m) {
         logf("ipc: msg id %#x from pid %d carries receive right of port %u to port %u (recv task %d, kind %d)",
              m->id, m->sender_pid, m->descs[i].port, id, p.recv_task, static_cast<int>(p.kind));
   }
+  const bool was_empty = p.head == nullptr;
   m->next = nullptr;
   if (p.tail) p.tail->next = m;
   else p.head = m;
@@ -934,7 +987,10 @@ void enqueue(uint32_t id, Msg* m) {
          p.recv_task, p.hook_task, p.nsets, m->id);
   }
   wake(id);
-  for (uint32_t i = 0; i < p.nsets; ++i) wake(p.sets[i]);
+  for (SetLink* l = p.sets; l; l = l->port_next) {
+    if (was_empty) set_ready_push(g->ports[l->set], l);
+    wake(l->set);
+  }
 }
 
 // The receive right is gone: queued messages are destroyed, names holding send rights
@@ -987,18 +1043,20 @@ void kill_port(uint32_t id, bool wake_self) {
   p.alive = false;
   set_recv_task(p, -1);
   p.recv_moves++;
+  leave_sets(id);
   // XNU's ipc_port_destroy turns a pending no-senders request into a send-once
   // notification; take it before draining so queued send rights cannot fire it.
   NotifyRef ns = p.ns_notify;
   p.ns_notify = {};
-  while (Msg* m = p.head) {
-    p.head = m->next;
-    destroy_msg(m);
-  }
+  Msg* msgs = p.head;
+  p.head = nullptr;
   p.tail = nullptr;
   p.count = 0;
+  while (Msg* m = msgs) {
+    msgs = m->next;
+    destroy_msg(m);
+  }
   if (notify_alive(ns)) notify_send_once(ns.port);
-  leave_sets(id);
   auto kill_entry = [&](uint32_t t, uint32_t idx, bool clear_reverse) {
     if (!g->tasks[t].used) return;
     Entry& e = names(t)[idx];
@@ -1171,7 +1229,16 @@ bool copyin_in(int t, uint32_t name, uint32_t disposition, uint32_t* id_out, uin
       break;
     case 17:  // MOVE_SEND
       if (!e->send_urefs) return false;
-      if (--e->send_urefs == 0 && !e->recv && !e->sonce) free_name_in(t, name);
+      if (e->send_urefs == 1 && p.kind == Kind::kKobj && p.kobj == mig::Kobj::kTask &&
+          p.kobj_data == static_cast<uint64_t>(t)) {
+        // The task's own port is pinned, as XNU pins task self: its last reference moves as
+        // a copy, and the name stays (tests/abi/taskselfrefs.c). Chromium's helpers
+        // send mach_task_self() with MOVE_SEND; losing the name, every later MIG call to it
+        // failed with MACH_SEND_INVALID_DEST and they ended at their first shared memory.
+        p.srights++;
+      } else if (--e->send_urefs == 0 && !e->recv && !e->sonce) {
+        free_name_in(t, name);
+      }
       *right_out = R_SEND;
       break;
     case 18:  // MOVE_SEND_ONCE
@@ -1637,6 +1704,21 @@ CopyoutMeta prepare_copyout_msg(Msg* m, uint32_t dest_id) {
   return meta;
 }
 
+// A message's mach_msg_max_trailer_t (format 0): its size field says `tsize`, then the
+// sequence number, the sender's security token (euid, egid) and audit token, and `context`.
+void fill_trailer(uint8_t tr[68], const Msg* m, uint32_t tsize, uint32_t seqno, uint64_t context) {
+  memset(tr, 0, 68);
+  memcpy(tr + 4, &tsize, 4);
+  memcpy(tr + 8, &seqno, 4);
+  int32_t euid = static_cast<int32_t>(m->sender_uid), egid = static_cast<int32_t>(m->sender_gid);
+  int32_t ruid = static_cast<int32_t>(m->sender_ruid), rgid = static_cast<int32_t>(m->sender_rgid);
+  int32_t asid = m->sender_asid ? m->sender_asid : 100000;
+  int32_t audit[8] = {m->sender_auid, euid, egid, ruid, rgid, m->sender_pid, asid, 1};
+  memcpy(tr + 12, audit + 1, 8);  // msgh_sender: the security token
+  memcpy(tr + 20, audit, 32);
+  memcpy(tr + 52, &context, 8);
+}
+
 // Phase 2 of copyout (outside g->lock): write header/descriptors/body/trailer into guest
 // buffer, map/copy OOL buffers, and free arena storage.
 void finish_copyout_msg(Msg* m, const CopyoutMeta& meta, uint8_t* out, uint64_t options) {
@@ -1691,16 +1773,9 @@ void finish_copyout_msg(Msg* m, const CopyoutMeta& meta, uint8_t* out, uint64_t 
     }
   }
   if (m->body_len) memcpy(p, m->body, m->body_len);
-  uint8_t tr[68] = {};
+  uint8_t tr[68];
   uint32_t tsize = trailer_size(options);
-  memcpy(tr + 4, &tsize, 4);
-  memcpy(tr + 8, &meta.seqno, 4);
-  int32_t euid = static_cast<int32_t>(m->sender_uid), egid = static_cast<int32_t>(m->sender_gid);
-  int32_t ruid = static_cast<int32_t>(m->sender_ruid), rgid = static_cast<int32_t>(m->sender_rgid);
-  int32_t asid = m->sender_asid ? m->sender_asid : 100000;
-  int32_t audit[8] = {m->sender_auid, euid, egid, ruid, rgid, m->sender_pid, asid, 1};
-  memcpy(tr + 20, audit, 32);
-  memcpy(tr + 52, &meta.context, 8);
+  fill_trailer(tr, m, tsize, meta.seqno, meta.context);
   memcpy(out + meta.size, tr, tsize);
   if (log_on(Log::kTrap)) {
     char hex[3 * 96 + 1] = {};
@@ -1738,9 +1813,9 @@ uint32_t ready_port(uint32_t name, bool* bad) {
     // Only a member whose receive right is in the set's own space: a receive right that has
     // left takes its set membership with it (copyin), this is the guard behind that.
     Port& s = g->ports[e->port];
-    for (uint32_t i = 0; i < s.nmembers; ++i) {
-      const Port& m = g->ports[s.members[i]];
-      if (m.head && m.recv_task == s.recv_task) return s.members[i];
+    for (SetLink* l = s.ready_head; l; l = l->ready_next) {
+      const Port& m = g->ports[l->port];
+      if (m.head && m.recv_task == s.recv_task) return l->port;
     }
     return 0;
   }
@@ -1819,34 +1894,20 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
           p.head = m->next;
           if (!p.head) p.tail = nullptr;
           --p.count;
+          if (!p.head) port_clear_ready(p);
           destroy_msg(m);
-          if (out_more) {
-            bool more = p.head != nullptr;
-            if (!more && e->pset) {
-              const Port& s = g->ports[e->port];
-              for (uint32_t i = 0; i < s.nmembers; ++i)
-                if (g->ports[s.members[i]].head) { more = true; break; }
-            }
-            *out_more = more;
-          }
+          if (out_more) *out_more = e->pset ? (waitp.ready_head != nullptr) : (p.head != nullptr);
           return MACH_RCV_TOO_LARGE;
         }
         p.head = m->next;
         if (!p.head) p.tail = nullptr;
         --p.count;
+        if (!p.head) port_clear_ready(p);
         meta = prepare_copyout_msg(m, id);
         meta.size = msg_bytes;
         *out_size = meta.size;
         got = m;
-        if (out_more) {
-          bool more = p.head != nullptr;
-          if (!more && e->pset) {
-            const Port& s = g->ports[e->port];
-            for (uint32_t i = 0; i < s.nmembers; ++i)
-              if (g->ports[s.members[i]].head) { more = true; break; }
-          }
-          *out_more = more;
-        }
+        if (out_more) *out_more = e->pset ? (waitp.ready_head != nullptr) : (p.head != nullptr);
       } else {
         if (out_more) *out_more = false;
         if (!waitp.alive && !e->pset) return MACH_RCV_PORT_DIED;
@@ -3294,12 +3355,9 @@ int port_insert_member(uint32_t name, uint32_t pset) {
   Entry* s = entry(pset);
   if (!e || !s) return 15;                // KERN_INVALID_NAME
   if (!s->pset || !e->recv) return 17;    // KERN_INVALID_RIGHT
-  Port& set = g->ports[s->port];
   Port& p = g->ports[e->port];
-  if (in_set(p, s->port)) return 11;      // KERN_ALREADY_IN_SET
-  list_add(set.members, set.nmembers, set.cap_members, e->port);
-  list_add(p.sets, p.nsets, p.cap_sets, s->port);
-  if (p.head) wake(s->port);
+  if (find_set_link(p, s->port)) return 11;  // KERN_ALREADY_IN_SET
+  set_link(e->port, s->port);
   return 0;
 }
 
@@ -3308,10 +3366,10 @@ int port_extract_member(uint32_t name, uint32_t pset) {
   Entry* e = entry(name);
   Entry* s = entry(pset);
   if (!e || !s || !s->pset || !e->recv) return 15;
-  Port& set = g->ports[s->port];
   Port& p = g->ports[e->port];
-  if (!list_remove(p.sets, p.nsets, s->port)) return 12;  // KERN_NOT_IN_SET
-  list_remove(set.members, set.nmembers, e->port);
+  SetLink* l = find_set_link(p, s->port);
+  if (!l) return 12;  // KERN_NOT_IN_SET
+  set_unlink(l);
   return 0;
 }
 
@@ -3328,13 +3386,7 @@ int port_move_member(uint32_t member, uint32_t after) {
   if (!after && !g->ports[e->port].nsets) return 12;  // KERN_NOT_IN_SET
   leave_sets(e->port);
   if (!after) return 0;
-  Port& set = g->ports[s->port];
-  Port& p = g->ports[e->port];
-  if (!in_set(p, s->port)) {
-    list_add(set.members, set.nmembers, set.cap_members, e->port);
-    list_add(p.sets, p.nsets, p.cap_sets, s->port);
-    if (p.head) wake(s->port);
-  }
+  set_link(e->port, s->port);
   return 0;
 }
 
@@ -3509,6 +3561,46 @@ int port_get_attributes(uint32_t name, int32_t flavor, uint64_t info, uint64_t c
 }
 
 int port_set_attributes(uint32_t, int32_t, const int32_t*, uint32_t) { return 0; }
+
+// XNU osfmk/ipc/mach_port.c mach_port_peek and ipc_mqueue_peek_locked: the message at
+// `*seqno` in the queue of `name`'s receive right (0: the head), without taking it. Its size
+// is the kernel's: the user's with the header's 8 more bytes and each port descriptor's 4.
+// The trailer is the one the message was queued with (trailer size 8, no context), with the
+// sequence number; only up to the audit trailer, and only into a buffer that holds it.
+int port_peek(int task, int32_t expected_pid, uint32_t name, uint32_t trailer_type, uint32_t* seqno,
+              uint32_t* size, int32_t* id, uint8_t trailer[68], uint32_t* trailer_bytes) {
+  IpcHold h;
+  // The task the request was sent to, not another that took its slot since (expected_pid -1:
+  // any).
+  if (task < 0 || task >= kMaxTasks || !g->tasks[task].used ||
+      (expected_pid >= 0 && !task_matches(task, expected_pid)))
+    return 16;  // KERN_INVALID_TASK
+  if (!name || name == kDead) return 17;  // KERN_INVALID_RIGHT
+  const uint32_t elements = (trailer_type >> 24) & 0xF;
+  if (elements > 3 /*MACH_RCV_TRAILER_AUDIT*/ || trailer_size(trailer_type) > *trailer_bytes)
+    return 18;  // KERN_INVALID_VALUE
+  *trailer_bytes = trailer_size(trailer_type);
+  Entry* e = entry_in(task, name);
+  // XNU looks the name up to its object first: a dead name has none (KERN_INVALID_NAME).
+  if (!e || (!e->pset && (e->dead_urefs || !port_alive(e->port, e->port_gen)))) return 15;
+  if (!e->recv) return 17;  // KERN_INVALID_RIGHT
+  const Port& p = g->ports[e->port];
+  uint32_t want = *seqno, skip = 0;
+  if (want == 0) want = p.seqno;
+  else if (want - p.seqno < p.count) skip = want - p.seqno;  // unsigned: below p.seqno wraps past count
+  else return 5;  // KERN_FAILURE
+  const Msg* m = p.head;
+  while (m && skip--) m = m->next;
+  if (!m) return 5;  // KERN_FAILURE: nothing queued there
+  uint32_t ksize = msg_size(m) + 8;
+  if (m->bits & 0x80000000u)
+    for (uint32_t i = 0; i < m->ndesc; ++i) ksize += 16 - desc_size(m->descs[i].type);
+  *seqno = want;
+  *size = ksize;
+  *id = static_cast<int32_t>(m->id);
+  fill_trailer(trailer, m, 8 /*MACH_MSG_TRAILER_MINIMUM_SIZE*/, want, 0);
+  return 0;
+}
 
 int port_get_context(uint32_t name, uint64_t* context) {
   IpcHold h;
@@ -3785,9 +3877,7 @@ void set_ready_hook(uint32_t name, ReadyHook hook, uint64_t cookie) {
     p.hook_name = name;
     p.hook_cookie = cookie;
     p.hook_posted = false;
-    ready = p.head != nullptr;
-    if (p.kind == Kind::kSet)
-      for (uint32_t i = 0; i < p.nmembers; ++i) ready |= g->ports[p.members[i]].head != nullptr;
+    ready = p.kind == Kind::kSet ? (p.ready_head != nullptr) : (p.head != nullptr);
   }
   start_watch();
   if (ready) hook(cookie);

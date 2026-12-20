@@ -1171,6 +1171,10 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       // RENAME_NOFOLLOW_ANY 0x10, as FSOPT_NOFOLLOW_ANY answers above: the resolver stops at
       // the first link in the middle of either path.
       const bool no_links = (fl & 0x10) != 0;
+      // A flag renameatx_np does not have is EINVAL before either path is looked at:
+      // RENAME_SECLUDE 0x1, RENAME_SWAP 0x2, RENAME_EXCL 0x4, RENAME_NOFOLLOW_ANY 0x10 and
+      // RENAME_RESOLVE_BENEATH 0x20 are all there are (0x8 is reserved, and refused).
+      if (fl & ~0x37u) { *out = Sys::fail(d::EINVAL_); return true; }
       if ((e = at(fd1, a[isat ? 1 : 0], false, hp, nullptr, no_links)) ||
           (e = at(fd2, a[isat ? 3 : 1], false, hp2, nullptr, no_links))) { *out = Sys::fail(e); return true; }
       if ((e = d::app_bundle_denies_rename(hp, hp2, proc::cred().euid, proc::cred().egid))) { *out = Sys::fail(e); return true; }
@@ -1209,6 +1213,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     }
     case B_chmod: case B_fchmodat: {
       bool isat = n == B_fchmodat;
+      if (isat && (static_cast<uint32_t>(a[3]) & ~d::AT_ATTR_FLAGS_)) { *out = Sys::fail(d::EINVAL_); return true; }
       if ((e = at(isat ? static_cast<int64_t>(a[0]) : d::AT_FDCWD_, a[isat ? 1 : 0], true, hp))) { *out = Sys::fail(e); return true; }
       int r = d::set_guest_mode(hp, -1, static_cast<uint32_t>(a[isat ? 2 : 1]));
       *out = r ? Sys::fail(r) : Sys::ok();
@@ -1229,6 +1234,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     case B_chown: case B_lchown: case B_fchown: case B_fchownat: {
       // (path|fd, uid, gid) / fchownat(dirfd, path, uid, gid, flag); -1 keeps a value
       struct stat st;
+      if (n == B_fchownat && (static_cast<uint32_t>(a[4]) & ~d::AT_ATTR_FLAGS_)) { *out = Sys::fail(d::EINVAL_); return true; }
       bool follow = n != B_lchown && !(n == B_fchownat && (a[4] & 0x20 /*AT_SYMLINK_NOFOLLOW*/));
       int fd = n == B_fchown ? static_cast<int>(a[0]) : -1;
       if (fd < 0) {
@@ -1293,9 +1299,14 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       return true;
     // Same strategy as F_FULLFSYNC / F_BARRIERFSYNC in do_fcntl: keep SQLite and app
     // installs from stalling on host block-device flushes during boot.
-    case B_fsync: case B_fsync_nocancel:
-      *out = fcntl(static_cast<int>(a[0]), F_GETFD) < 0 ? Sys::fail(d::EBADF_) : Sys::ok();
+    // A descriptor that is no file's (a pipe, a socket) has nothing to write out: EINVAL.
+    case B_fsync: case B_fsync_nocancel: {
+      struct stat st;
+      if (fstat(static_cast<int>(a[0]), &st)) *out = Sys::fail(d::EBADF_);
+      else if (S_ISSOCK(st.st_mode) || (S_ISFIFO(st.st_mode) && is_anonymous_pipe(static_cast<int>(a[0])))) *out = Sys::fail(d::EINVAL_);
+      else *out = Sys::ok();
       return true;
+    }
     case B_sync: *out = Sys::ok(); return true;
     case B_chdir:
       e = path::chdir(gstr(a[0]));
@@ -1343,13 +1354,22 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       uint32_t nfds = static_cast<uint32_t>(a[1]);
       if (nfds > 4096) { *out = Sys::fail(d::EINVAL_); return true; }
       struct pollfd* gfds = gp<struct pollfd>(a[0]);
-      std::vector<struct pollfd> fds(gfds, gfds + nfds);
-      for (auto& f : fds) f.events = static_cast<short>((f.events & 0x3f) | ((f.events & 0xc0) ? POLLIN : 0));
+      struct pollfd stack_fds[64];
+      std::vector<struct pollfd> heap_fds;
+      struct pollfd* fds = stack_fds;
+      if (nfds > 64) {
+        heap_fds.resize(nfds);
+        fds = heap_fds.data();
+      }
+      for (uint32_t i = 0; i < nfds; ++i) {
+        fds[i] = gfds[i];
+        fds[i].events = static_cast<short>((fds[i].events & 0x3f) | ((fds[i].events & 0xc0) ? POLLIN : 0));
+      }
       const int timeout = static_cast<int>(a[2]);
       int r;
       {
         threads::BlockingGuard bg(timeout != 0);
-        r = poll(fds.data(), nfds, timeout);
+        r = poll(fds, nfds, timeout);
       }
       if (r < 0) { *out = Sys::fail(d::err(errno)); return true; }
       for (uint32_t i = 0; i < nfds; ++i) {
@@ -1371,14 +1391,6 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       bool ps = n == B_pselect || n == B_pselect_nocancel;
       uint8_t* sets[3] = {a[1] ? gp<uint8_t>(a[1]) : nullptr, a[2] ? gp<uint8_t>(a[2]) : nullptr,
                           a[3] ? gp<uint8_t>(a[3]) : nullptr};
-      static const short kEv[3] = {POLLIN, POLLOUT, POLLPRI};
-      std::vector<struct pollfd> fds;
-      for (int fd = 0; fd < nd; ++fd) {
-        short ev = 0;
-        for (int k = 0; k < 3; ++k)
-          if (sets[k] && (sets[k][fd / 8] >> (fd % 8) & 1)) ev |= kEv[k];
-        if (ev) fds.push_back({fd, ev, 0});
-      }
       int timeout = -1;
       if (a[4]) {
         int64_t sec;
@@ -1386,19 +1398,45 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         int64_t sub = 0;
         if (ps) memcpy(&sub, gp<uint8_t>(a[4]) + 8, 8);
         else { int32_t us; memcpy(&us, gp<uint8_t>(a[4]) + 8, 4); sub = int64_t{us} * 1000; }
-        int64_t ms = sec * 1000 + (sub + 999999) / 1000000;
-        timeout = ms > INT32_MAX ? INT32_MAX : static_cast<int>(ms);
+        if (sec < 0 || sub < 0 || sub >= 1000000000ll) { *out = Sys::fail(d::EINVAL_); return true; }
+        if (sec > INT32_MAX / 1000) {
+          timeout = INT32_MAX;
+        } else {
+          int64_t ms = sec * 1000 + (sub + 999999) / 1000000;
+          timeout = ms > INT32_MAX ? INT32_MAX : static_cast<int>(ms);
+        }
       }
+      static const short kEv[3] = {POLLIN, POLLOUT, POLLPRI};
+      struct pollfd stack_fds[64];
+      std::vector<struct pollfd> heap_fds;
+      uint32_t nfds = 0;
+      auto push_fd = [&](int fd, short ev) {
+        if (nfds < 64 && heap_fds.empty()) {
+          stack_fds[nfds++] = {fd, ev, 0};
+        } else {
+          if (heap_fds.empty()) heap_fds.assign(stack_fds, stack_fds + nfds);
+          heap_fds.push_back({fd, ev, 0});
+          ++nfds;
+        }
+      };
+      for (int fd = 0; fd < nd; ++fd) {
+        short ev = 0;
+        for (int k = 0; k < 3; ++k)
+          if (sets[k] && (sets[k][fd / 8] >> (fd % 8) & 1)) ev |= kEv[k];
+        if (ev) push_fd(fd, ev);
+      }
+      struct pollfd* fds = heap_fds.empty() ? stack_fds : heap_fds.data();
       int r;
       {
         threads::BlockingGuard bg(timeout != 0);
-        r = poll(fds.data(), fds.size(), timeout);
+        r = poll(fds, nfds, timeout);
       }
       if (r < 0) { *out = Sys::fail(d::err(errno)); return true; }
       for (int k = 0; k < 3; ++k)
         if (sets[k]) memset(sets[k], 0, (static_cast<size_t>(nd) + 31) / 32 * 4);
       int ready = 0;
-      for (auto& f : fds) {
+      for (uint32_t i = 0; i < nfds; ++i) {
+        auto& f = fds[i];
         if (f.revents & POLLNVAL) { *out = Sys::fail(d::EBADF_); return true; }
         for (int k = 0; k < 3; ++k) {
           // An error or hangup makes the descriptor readable and writable, as select reports it.
@@ -1413,9 +1451,20 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       return true;
     }
     case B_flock: {
-      const int op = static_cast<int>(a[1]);
-      threads::BlockingGuard bg(!(op & LOCK_NB));
-      *out = host(flock(static_cast<int>(a[0]), op));
+      // XNU reads the operation a bit at a time where Linux wants exactly one of them:
+      // LOCK_UN wins over the locks, LOCK_EX over LOCK_SH, other bits are ignored, and an
+      // operation that names none of the three is EBADF. Only a file can be locked: a pipe
+      // or a socket is ENOTSUP. (A named pipe is left to the host, which locks it: open's
+      // O_SHLOCK and O_EXLOCK take the same lock of one here.) The bits themselves are the
+      // same on both.
+      const int fd = static_cast<int>(a[0]), op = static_cast<int>(a[1]);
+      const int lock = (op & LOCK_UN) ? LOCK_UN : (op & LOCK_EX) ? LOCK_EX : (op & LOCK_SH) ? LOCK_SH : 0;
+      struct stat st;
+      if (fstat(fd, &st)) { *out = Sys::fail(d::EBADF_); return true; }
+      if (S_ISSOCK(st.st_mode) || (S_ISFIFO(st.st_mode) && is_anonymous_pipe(fd))) { *out = Sys::fail(d::ENOTSUP_); return true; }
+      if (!lock) { *out = Sys::fail(d::EBADF_); return true; }
+      threads::BlockingGuard bg(lock != LOCK_UN && !(op & LOCK_NB));
+      *out = host(flock(fd, lock | (op & LOCK_NB)));
       return true;
     }
     case B_getdtablesize: *out = Sys::ok(1000); return true;
@@ -1590,7 +1639,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       *out = host(fd);
       return true;
     }
-    case B_sem_close: *out = host(close(static_cast<int>(a[0]))); return true;
+    case B_sem_close: *out = host(close_guest_slot(static_cast<int>(a[0]))); return true;
     case B_sem_wait: case B_sem_wait_nocancel: case B_sem_trywait: case B_sem_post: {
       void* m = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, static_cast<int>(a[0]), 0);
       if (m == MAP_FAILED) { *out = Sys::fail(d::EINVAL_); return true; }

@@ -213,26 +213,8 @@ func mergePlist(path string, keys map[string]any) error {
 	return os.Rename(tmp, path)
 }
 
-// This fork already keeps the clock and lock-screen policies here. Merge
-// the idle aperture setting in the same user domain, even on an unchanged locale.
 func islandPreference(root string, on bool) error {
-	path := filepath.Join(root, "private/var/Managed Preferences/mobile/com.apple.springboard.plist")
-	const key = "SBAlwaysRenderSystemApertureFillOnGPU"
-	if raw, err := os.ReadFile(path); err == nil {
-		var doc map[string]any
-		if _, err := plist.Unmarshal(raw, &doc); err != nil || doc == nil {
-			return fmt.Errorf("unreadable SpringBoard policy at %s", path)
-		}
-		if value, ok := doc[key].(bool); (ok && value == on) || (!ok && !on) {
-			return nil
-		}
-	} else if !os.IsNotExist(err) || !on {
-		if os.IsNotExist(err) {
-			return nil
-		}
-		return err
-	}
-	return mergePlist(path, map[string]any{key: on})
+	return syncSpringBoardManagedPrefs(root, nil, &on)
 }
 
 func localeCmd(args []string) error {

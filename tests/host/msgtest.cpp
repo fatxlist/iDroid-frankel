@@ -2427,6 +2427,14 @@ int main(int argc, char** argv) {
     check(ipc::port_extract_right(next, cpid, nr, 16, &out, &disp) == 16 &&
               ipc::port_get_refs(next, nr, 1, &refs) == 0 && refs == 1,
           "xtask: extraction with the ended child's pid takes nothing from the slot's new task");
+    {
+      uint32_t seqno = 0, size = 0, cnt = 68;
+      int32_t id = 0;
+      uint8_t trailer[68];
+      check(ipc::port_peek(next, cpid, nr, 0, &seqno, &size, &id, trailer, &cnt) == 16 &&
+                ipc::port_peek(next, npid, nr, 0, &seqno, &size, &id, trailer, &cnt) == 5,
+            "xtask: a peek with the ended child's pid looks into nothing of the slot's new task");
+    }
     ipc::task_destroy(next, npid);
     ipc::port_deallocate(ntp);
     ipc::port_deallocate(tp);

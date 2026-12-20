@@ -413,11 +413,13 @@ final class Gpu {
 
     /**
      * ikernel's --refresh for a boot that draws on the CPU, where options() is not used: the
-     * limit where it is under what the screen allows, otherwise 0, nothing to pass.
+     * selected ceiling bounded by the screen, including equality; Auto remains 0.
      */
     static int limitedRate(Context c) {
         int limit = RefreshMode.current(c).hz;
-        return limit > 0 && allowedRate(c, false) > limit ? limit : 0;
+        if (limit <= 0) return 0;
+        float rate = Math.min(limit, allowedRate(c, false));
+        return rate >= 10 ? Math.round(rate) : 0;
     }
 
     /**
@@ -479,7 +481,8 @@ final class Gpu {
         if (key == null || prev.size() != 2 || !key.equals(prev.get(1))) {
             // A failed cleanup must never leave a reusable key for a later rollback.
             Files.deleteIfExists(marker.toPath());
-            resetCaches(dir);
+            resetCaches(dir, key != null && prev.size() == 2 && prev.get(1).matches("[A-Za-z0-9+/]{43}=")
+                    && sameSystem(prev.get(0), fp));
             if (key == null) return;
         }
         try (FileOutputStream out = new FileOutputStream(marker)) {
@@ -487,20 +490,37 @@ final class Gpu {
         }
     }
 
-    private static void resetCaches(File dir) throws IOException {
+    // v2 records the Android build after the APK, host and bundle stamps.
+    // A system update or an unrecognised marker still gets a full reset.
+    private static boolean sameSystem(String old, String now) {
+        String[] a = old.split("\\|", -1), b = now.split("\\|", -1);
+        return a.length == 6 && b.length == 6 && a[0].equals("v2") && b[0].equals("v2")
+                && !a[5].isEmpty() && a[5].equals(b[5]);
+    }
+
+    private static void resetCaches(File dir, boolean keepDriver) throws IOException {
         File cacheDir = new File(dir, ".cache");
         if (!Files.notExists(cacheDir.toPath(), LinkOption.NOFOLLOW_LINKS)
                 && !Files.isDirectory(cacheDir.toPath(), LinkOption.NOFOLLOW_LINKS))
             throw new IOException("invalid GPU cache directory " + cacheDir);
-        deleteTree(new File(cacheDir, "reims-vgpu-rt"));
-        deleteTree(new File(cacheDir, "mesa"));
+        deleteTree(new File(cacheDir, "reims-vgpu-rt"), keepDriver);
+        deleteTree(new File(cacheDir, "mesa"), false);
     }
 
-    private static void deleteTree(File f) throws IOException {
+    private static void deleteTree(File f, boolean keepDriver) throws IOException {
         if (Files.isDirectory(f.toPath(), LinkOption.NOFOLLOW_LINKS)) {
             File[] children = f.listFiles();
             if (children == null) throw new IOException("cannot enumerate " + f);
-            for (File child : children) deleteTree(child);
+            boolean kept = false;
+            for (File child : children) {
+                // The runtime validates the Vulkan header and checksum before loading.
+                if (keepDriver && child.getName().matches("pipelines-[0-9a-f]{64}")
+                        && Files.isRegularFile(child.toPath(), LinkOption.NOFOLLOW_LINKS))
+                    kept = true;
+                else
+                    deleteTree(child, false);
+            }
+            if (kept) return;
         }
         Files.deleteIfExists(f.toPath());
     }

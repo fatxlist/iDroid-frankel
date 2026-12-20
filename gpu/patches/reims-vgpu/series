@@ -55,3 +55,6 @@ Vulkan-compare-unmodified-guest-pages-directly-with-.patch
 Graphics-reuse-sorted-pipeline-keys-across-startup-p.patch
 Vulkan-identify-compatible-pipeline-answers-across-b.patch
 Vulkan-read-guest-words-only-where-GPU-writeback-cha.patch
+copied-skip-rescanning-read-only-chunks-across-split.patch
+Texture-descriptor-checks-name-the-texture-type-only.patch
+test-model-single-sample-2D-render-attachments-in-th.patch

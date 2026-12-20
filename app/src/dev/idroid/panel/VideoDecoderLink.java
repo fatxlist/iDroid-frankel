@@ -230,6 +230,16 @@ final class VideoDecoderLink implements Closeable {
 
     static MediaCodec decoder(MediaFormat format, String mime, boolean tenBit) throws IOException {
         String name = select(format, mime, tenBit);
+        // AVC can crop its last 16-line macroblock row. Probe the coded height
+        // only if the visible size was refused, then still require an exact crop.
+        if (name == null && MediaFormat.MIMETYPE_VIDEO_AVC.equals(mime)) {
+            int height = format.getInteger(MediaFormat.KEY_HEIGHT);
+            int codedHeight = (height + 15) & ~15;
+            if (height != codedHeight) {
+                format.setInteger(MediaFormat.KEY_HEIGHT, codedHeight);
+                name = select(format, mime, tenBit);
+            }
+        }
         if (name != null) return MediaCodec.createByCodecName(name);
         if (tenBit) Log.w(TAG, "No hardware HEVC decoder with advertised P010 output");
         throw new IOException("No compatible hardware decoder");
@@ -307,7 +317,7 @@ final class VideoDecoderLink implements Closeable {
         private boolean outputEos, fullRange, semiPlanar;
 
         void run(LocalSocket socket) throws IOException, ErrnoException {
-            stream = new AvcProtocol(new DataInputStream(socket.getInputStream()));
+            stream = new AvcProtocol(new DataInputStream(new LocalSocketInput(socket.getInputStream())));
             DataOutputStream out = new DataOutputStream(socket.getOutputStream());
             StructPollfd input = new StructPollfd();
             input.fd = socket.getFileDescriptor();
@@ -437,7 +447,7 @@ final class VideoDecoderLink implements Closeable {
             }
             if (semiPlanar && p[0].getPixelStride() == 1
                     && CameraYuv.isInterleavedNv12(u, p[1].getRowStride(), p[1].getPixelStride(),
-                            v, p[2].getRowStride(), p[2].getPixelStride(), stream.width, stream.height)) {
+                            v, p[2].getRowStride(), p[2].getPixelStride(), stream.width, stream.height, DisplayLink.LOADED)) {
                 packer.copyNv12Direct(pixels, 0, y, p[0].getRowStride(),
                         u, p[1].getRowStride(), v, p[2].getRowStride());
                 return;

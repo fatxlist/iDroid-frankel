@@ -80,11 +80,15 @@ class Reply {
  public:
   Reply(const Request& rq, uint8_t* out, uint32_t cap) : rq_(rq), out_(out), cap_(cap) {}
 
+  MethodReply method_buffer() const {
+    constexpr uint32_t prefix = 24 + 8 + 4;  // header, NDR, RetCode
+    if (cap_ < prefix) return {};
+    return {out_ + prefix, cap_ - prefix};
+  }
+
   // Simple reply carrying ret and the given payload.
   uint32_t simple(int32_t ret, const void* data = nullptr, uint32_t len = 0) {
-    header(false);
-    put_ndr();
-    put(&ret, 4);
+    begin_simple(ret);
     if (len) put(data, len);
     return finish();
   }
@@ -112,6 +116,12 @@ class Reply {
 
   uint32_t spec(const ReplySpec& sp) {
     bool complex = sp.ret == 0 && (!sp.ports.empty() || sp.has_ool);
+    if (!complex && sp.ret == 0 && sp.method.written) {
+      // The method already serialized its final result after this prefix.
+      begin_simple(sp.ret);
+      size_ += sp.method.written;
+      return finish();
+    }
     if (!complex) return simple(sp.ret, sp.payload.data(), static_cast<uint32_t>(sp.payload.size()));
     header(true);
     uint32_t count = static_cast<uint32_t>(sp.ports.size()) + (sp.has_ool ? 1 : 0);
@@ -159,6 +169,11 @@ class Reply {
   }
 
  private:
+  void begin_simple(int32_t ret) {
+    header(false);
+    put_ndr();
+    put(&ret, 4);
+  }
   void header(bool complex) {
     size_ = 24;
     complex_ = complex;
@@ -1122,6 +1137,7 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
   }
   if (rq.id >= 2800 && rq.id < 2900) {
     ReplySpec sp;
+    if (rq.id == 2865 || rq.id == 2866) sp.method = r.method_buffer();
     if (iokit::serve(kind, rq, sp)) {
       *reply_notifier = sp.reply_notifier;
       n = r.spec(sp);
@@ -1515,6 +1531,31 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       uint32_t cnt = static_cast<uint32_t>(size);
       sp.payload.assign(reinterpret_cast<uint8_t*>(&cnt), reinterpret_cast<uint8_t*>(&cnt) + 4);
       n = r.spec(sp);
+      return 0;
+    }
+    case gen::MIG_mach_port_peek: {
+      // (name, trailer_type, request_seqnop, trailer_infopCnt) -> request_seqnop, msg_sizep,
+      // msg_idp, trailer_infopCnt, trailer_infop[cnt]: what a receive would get, left queued.
+      // Chromium's WaitableEvent asks whether its port has a message this way.
+      if ((rq.bits & MACH_MSGH_BITS_COMPLEX) || rq.data_size != 16) {
+        n = r.simple(-304 /*MIG_BAD_ARGUMENTS*/);
+        return 0;
+      }
+      if (kind != Kobj::kTask) {
+        n = r.simple(16 /*KERN_INVALID_TASK*/);
+        return 0;
+      }
+      struct {
+        uint32_t seqno, size;
+        int32_t id;
+        uint32_t cnt;
+        uint8_t trailer[68];
+      } out{};
+      out.seqno = arg<uint32_t>(rq, 8);
+      out.cnt = std::min<uint32_t>(arg<uint32_t>(rq, 12), sizeof out.trailer);  // MIG's CountInOut
+      int kr = ipc::port_peek(static_cast<int>(rq.kobj_data), rq.kobj_pid, arg<uint32_t>(rq, 0),
+                              arg<uint32_t>(rq, 4), &out.seqno, &out.size, &out.id, out.trailer, &out.cnt);
+      n = kr ? r.simple(kr) : r.simple(KERN_SUCCESS, &out, 16 + ((out.cnt + 3) & ~3u));
       return 0;
     }
     case gen::MIG_mach_port_get_context_from_user: {

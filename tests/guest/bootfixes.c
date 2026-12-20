@@ -886,6 +886,29 @@ int main(void) {
     bad += !ok;
   }
 
+  // mprotect with an address unaligned to the 16 KiB guest page must fail with EINVAL
+  // instead of rounding down and hiding adjacent 4 KiB sub-pages inside a PROT_NONE guard.
+  {
+    const size_t total = 0x8e000;
+    uint8_t* base = mmap(NULL, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    int ok = base != MAP_FAILED;
+    if (ok) {
+      errno = 0;
+      ok &= mprotect(base + 0x1000, 0x1000, PROT_NONE) == -1 && errno == EINVAL;
+      base[0x1000] = 0x42;
+      ok &= base[0x1000] == 0x42;
+
+      ok &= mprotect(base, 0x1000, PROT_NONE) == 0;
+      errno = 0;
+      ok &= mprotect(base + 0x87000, 0x1000, PROT_NONE) == -1 && errno == EINVAL;
+      errno = 0;
+      ok &= mprotect(base + 0x8d000, 0x1000, PROT_NONE) == -1 && errno == EINVAL;
+      ok &= munmap(base, total) == 0;
+    }
+    printf("mprotect-unaligned-einval: %s\n", ok ? "ok" : "FAIL");
+    bad += !ok;
+  }
+
   printf(bad ? "FAILED\n" : "done\n");
   return bad ? 1 : 0;
 }

@@ -25,6 +25,41 @@ public class GpuDriverTest {
             if (a.probe.cpuRendering()) throw new AssertionError(a.name() + " draws on the CPU");
     }
 
+    private static void checkDriverCache(File home) throws Exception {
+        File cache = new File(home, ".cache"), marker = new File(home, ".cache-version");
+        File rt = new File(cache, "reims-vgpu-rt"), mesa = new File(cache, "mesa");
+        String name = String.format("pipelines-%064x", 1);
+        String old = "v2|old.apk|1:2|3:4|5:6|system", now = "v2|new.apk|7:8|9:0|5:6|system";
+        String key = java.util.Base64.getEncoder().encodeToString(new byte[32]);
+        File blob = new File(rt, name);
+        Files.createDirectories(new File(rt, "g1").toPath());
+        Files.createDirectories(mesa.toPath());
+        Files.write(blob.toPath(), new byte[] { 42 });
+        Files.createFile(new File(rt, name + ".tmp").toPath());
+        Files.createFile(new File(rt, "g1/" + name).toPath());
+        Files.createFile(new File(mesa, name).toPath());
+        Files.createDirectory(new File(rt, name.replace('1', '2')).toPath());
+        if (File.separatorChar == '/')
+            Files.createSymbolicLink(new File(rt, name.replace('1', '3')).toPath(), blob.toPath());
+        Gpu.updateCaches(home, marker, Arrays.asList(old, key), now, "changed");
+        if (!Arrays.equals(Files.readAllBytes(blob.toPath()), new byte[] { 42 })
+                || rt.list().length != 1 || mesa.exists())
+            throw new AssertionError("only regular top-level driver blobs survive a GPU update");
+        for (List<String> previous : Arrays.asList(Arrays.asList(old + "-ota", key),
+                Arrays.asList("v1|old.apk|1:2|3:4|5:6|system", key), Arrays.asList("broken", key),
+                Arrays.asList(old, "truncated"))) {
+            Files.createDirectories(rt.toPath());
+            Files.write(blob.toPath(), new byte[] { 42 });
+            Gpu.updateCaches(home, marker, previous, now, "changed");
+            if (rt.exists()) throw new AssertionError("driver blob survived a full reset");
+        }
+        Files.createDirectories(rt.toPath());
+        Files.createFile(blob.toPath());
+        Gpu.updateCaches(home, marker, Arrays.asList(old, key), now, null);
+        if (rt.exists()) throw new AssertionError("driver blob survived an unknown GPU key");
+        Files.delete(cache.toPath());
+    }
+
     private static void checkCacheReset(File home) throws Exception {
         File cache = new File(home, ".cache"), marker = new File(home, ".cache-version");
         Files.write(marker.toPath(), Arrays.asList("old"));
@@ -168,6 +203,7 @@ public class GpuDriverTest {
             Files.delete(old.toPath());
             Files.delete(stamp.toPath());
             checkCacheReset(home);
+            checkDriverCache(home);
             List<String> blur = new java.util.ArrayList<>();
             Gpu.variableBlurOptions(home, blur);
             if (!blur.isEmpty()) throw new AssertionError("variable blur enabled by default");

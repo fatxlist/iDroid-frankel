@@ -8,6 +8,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"github.com/blacktop/go-plist"
+	"golang.org/x/sys/unix"
 )
 
 // prepareData makes what the restore process makes on a device and the firmware image does
@@ -93,13 +95,7 @@ func prepareData(root, ikernel string, lockscreen bool) error {
 	if err := os.MkdirAll(managed, 0o755); err != nil {
 		return err
 	}
-	// The glass clock can disappear when Notification Centre settles, even with
-	// software rendering. Use SpringBoard's plain time style on both surfaces.
-	prefs := map[string]any{"SBDisallowGlassTime": true}
-	if !lockscreen {
-		prefs["SBDontLockEver"] = true
-	}
-	if err := writePlist(filepath.Join(managed, "com.apple.springboard.plist"), prefs); err != nil {
+	if err := syncSpringBoardManagedPrefs(root, &lockscreen, nil); err != nil {
 		return err
 	}
 	// An 8-bit framebuffer (BGRA). The firmware's display has extended colour
@@ -546,6 +542,133 @@ func clearSetAside(root string) {
 	if err := errors.Join(errs...); err != nil {
 		fmt.Fprintln(os.Stderr, "fwprep: dirs_cleaner not emptied:", err)
 	}
+}
+
+const (
+	springBoardManagedRelPath = "private/var/Managed Preferences/mobile/com.apple.springboard.plist"
+	islandFillKey             = "SBAlwaysRenderSystemApertureFillOnGPU"
+)
+
+var guestMetaXattrs = [...]string{"user.idroid.mode", "user.idroid.owner"}
+
+func readGuestMetaXattrs(fd int) map[string][]byte {
+	var saved map[string][]byte
+	var buf [64]byte
+	for _, name := range guestMetaXattrs {
+		n, err := unix.Fgetxattr(fd, name, buf[:])
+		if err != nil || n <= 0 {
+			continue
+		}
+		if saved == nil {
+			saved = make(map[string][]byte, len(guestMetaXattrs))
+		}
+		saved[name] = append([]byte(nil), buf[:n]...)
+	}
+	return saved
+}
+
+// The fork sets lock-screen policy during preparation and Dynamic Island
+// during locale sync. A nil flag leaves the other writer's key untouched.
+func syncSpringBoardManagedPrefs(root string, lockscreen, fill *bool) error {
+	path := filepath.Join(root, springBoardManagedRelPath)
+	info, err := os.Lstat(path)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			return err
+		}
+		doc := map[string]any{}
+		if lockscreen != nil && !*lockscreen {
+			doc["SBDontLockEver"] = true
+		}
+		if fill != nil && *fill {
+			doc[islandFillKey] = true
+		}
+		if len(doc) == 0 {
+			return nil
+		}
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			return err
+		}
+		data, err := plist.Marshal(doc, plist.BinaryFormat)
+		if err != nil {
+			return err
+		}
+		return writeFileAtomicMode(path, data, 0o644)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("%s: not a regular file", springBoardManagedRelPath)
+	}
+	f, err := os.OpenFile(path, os.O_RDONLY|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		return err
+	}
+	finfo, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return err
+	}
+	if !finfo.Mode().IsRegular() {
+		f.Close()
+		return fmt.Errorf("%s: not a regular file", springBoardManagedRelPath)
+	}
+	xattrs := readGuestMetaXattrs(int(f.Fd()))
+	raw, err := io.ReadAll(f)
+	f.Close()
+	if err != nil {
+		return err
+	}
+	var rootVal any
+	format, err := plist.Unmarshal(raw, &rootVal)
+	if err != nil {
+		return fmt.Errorf("%s: %w", springBoardManagedRelPath, err)
+	}
+	doc, ok := rootVal.(map[string]any)
+	if !ok {
+		return fmt.Errorf("%s: not a dictionary", springBoardManagedRelPath)
+	}
+	changed := false
+	if lockscreen != nil {
+		if *lockscreen {
+			if _, ok := doc["SBDontLockEver"]; ok {
+				delete(doc, "SBDontLockEver")
+				changed = true
+			}
+		} else if b, ok := doc["SBDontLockEver"].(bool); !ok || !b {
+			doc["SBDontLockEver"] = true
+			changed = true
+		}
+		if _, ok := doc["SBDisallowGlassTime"]; ok {
+			delete(doc, "SBDisallowGlassTime")
+			changed = true
+		}
+	}
+	if fill != nil {
+		if b, ok := doc[islandFillKey].(bool); (ok && b != *fill) || (!ok && *fill) {
+			doc[islandFillKey] = *fill
+			changed = true
+		}
+	}
+	if !changed {
+		return nil
+	}
+	if len(doc) == 0 {
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		return nil
+	}
+	if format != plist.BinaryFormat && format != plist.XMLFormat {
+		format = plist.BinaryFormat
+	}
+	data, err := plist.Marshal(doc, format)
+	if err != nil {
+		return err
+	}
+	mode := finfo.Mode().Perm()
+	if mode == 0 {
+		mode = 0o644
+	}
+	return writeFileAtomicWithXattrs(path, data, mode, xattrs)
 }
 
 func dataCmd(args []string) error {

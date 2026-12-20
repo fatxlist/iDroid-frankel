@@ -185,3 +185,29 @@ scripts/build-apk.sh
 
 Keep training builds out of performance comparisons. Use an ordinary host
 build without IDROID_HOST_PGO as the control.
+
+## Pixel 10 integration through 60710777
+
+The merge of [tiann/iDroid at 60710777](https://github.com/tiann/iDroid/commit/60710777dd401b5d7846961d7ba6aebc6b7b0851)
+into the fork at f43f1e68 resolves the divergent trees selectively. The merge
+point records the revision reviewed. Some parent features are intentionally
+absent from this build.
+
+- Keep Balanced camera backpressure and preview sizing. Integrate camera
+  selection, native NV12 conversion, torch state, idle motion sensors and
+  local socket handling (#2529, #3889, #3433, #3690, #3674).
+- Keep direct PowerVR display and the fork's pacing and thermal policies.
+  Retain compatible Vulkan blobs across APK updates (#3644). Cache permanent
+  pipeline refusals (#3663) separately from the driver's abort cooldown.
+  The patch series also includes the cold-start cache write limit, ordered
+  shader input fallback, float3 mad and read-only chunk reuse.
+- Integrate socket filter fixes through #3897, Mach port inspection and reply
+  handling, stack layout, loader reuse and aligned file hole punching.
+  Keep the fork's iOS process and VM architecture and guest protocols.
+- Preserve Dynamic Island preferences when applying lock screen policy.
+  Keep the iOS-only firmware, Android build workflow and system driver.
+  Other guest platforms, alternative GPU drivers, privileged services,
+  Bluetooth, site and sample changes are outside this integration.
+
+When porting a previously omitted feature, include its dependencies from
+the parent history before this merge point.
