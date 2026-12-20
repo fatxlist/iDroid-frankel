@@ -62,20 +62,28 @@ final class VideoEncoderLink {
                 if (!Arrays.asList(entry.getSupportedTypes()).contains(MIME)) continue;
                 MediaCodecInfo.CodecCapabilities caps = entry.getCapabilitiesForType(MIME);
                 if (!hasNv12(caps)) continue;
-                MediaFormat candidate = new MediaFormat(format);
                 int profile = avcProfile(config.profile);
-                if (profile != 0 && supportsProfile(caps, profile))
-                    candidate.setInteger(MediaFormat.KEY_PROFILE, profile);
+                if (profile != 0 && !supportsProfile(caps, profile)) continue;
+                MediaFormat candidate = new MediaFormat(format);
                 int bitrateMode = bitrateMode(caps);
                 if (bitrateMode != 0) candidate.setInteger(MediaFormat.KEY_BITRATE_MODE, bitrateMode);
                 MediaFormat chosen = candidate;
                 if (!caps.isFormatSupported(chosen)) {
-                    chosen = format;
+                    // Drop only optional bitrate-mode tuning. The requested profile remains
+                    // in the base format, so an unsupported configuration is never accepted.
+                    chosen = new MediaFormat(format);
                     if (!caps.isFormatSupported(chosen)) continue;
                 }
-                codec = MediaCodec.createByCodecName(entry.getName());
-                codec.configure(chosen, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
-                codec.start();
+                try {
+                    codec = MediaCodec.createByCodecName(entry.getName());
+                    codec.configure(chosen, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+                    codec.start();
+                } catch (RuntimeException e) {
+                    Log.w(TAG, "Cannot configure " + entry.getName(), e);
+                    if (codec != null) codec.release();
+                    codec = null;
+                    continue;
+                }
                 new VideoEncoderLink(codec, config).record(socket, in, out);
                 return;
             }
@@ -136,7 +144,10 @@ final class VideoEncoderLink {
                 continue;
             if (!Arrays.asList(entry.getSupportedTypes()).contains(MIME)) continue;
             MediaCodecInfo.CodecCapabilities caps = entry.getCapabilitiesForType(MIME);
-            if (hasNv12(caps) && caps.isFormatSupported(format)) return true;
+            if (!hasNv12(caps)) continue;
+            if (format.containsKey(MediaFormat.KEY_PROFILE)
+                    && !supportsProfile(caps, format.getInteger(MediaFormat.KEY_PROFILE))) continue;
+            if (caps.isFormatSupported(format)) return true;
         }
         return false;
     }
@@ -144,6 +155,8 @@ final class VideoEncoderLink {
     private static MediaFormat mediaFormat(Config config) {
         MediaFormat format = MediaFormat.createVideoFormat(MIME, config.width, config.height);
         format.setInteger(MediaFormat.KEY_COLOR_FORMAT, NV12);
+        int profile = avcProfile(config.profile);
+        if (profile != 0) format.setInteger(MediaFormat.KEY_PROFILE, profile);
         format.setInteger(MediaFormat.KEY_FRAME_RATE, config.fps);
         format.setInteger(MediaFormat.KEY_BIT_RATE, config.bitrate);
         format.setFloat(MediaFormat.KEY_I_FRAME_INTERVAL, config.keyIntervalMs / 1000.0f);

@@ -39,18 +39,23 @@ rejects a high-rate session. Its underdelivery measurement uses the current
 configuration's capture callbacks and sensor timestamps, never socket-write
 completion. A paired low-rate session recovers at 30 fps without changing
 capability history and schedules a video-only measurement on a fresh connection.
-A single video-only low-rate session only marks the combination suspect; a
-repeat rejects it, while a later good session clears that suspicion. A paired
-still/video refusal gets a video-only trial before it can affect capability
-history; transient camera access or lifecycle failures never do. CameraLink
+A successful explicit trial remembers that this actual reader requires video
+alone for high-rate capture; later high-rate connections use it directly, while
+ordinary rates retain full-resolution stills and a successful paired 60 fps
+session clears the requirement. A single video-only low-rate session only marks
+the combination suspect; a repeat rejects it, while a later good session clears
+that suspicion. A paired still/video refusal gets a video-only trial before it
+can affect capability history; transient camera access or lifecycle failures
+never do. CameraLink
 streams frames in the announced shape where the camera lists it for YUV, up to
 3840x2160. With software 90/270-degree rotation, UHD is offered only when the
 camera lists a real 2160x3840 YUV source, rather than cropping and enlarging a
 landscape frame. A larger video consumer joining a running preview, or a smaller
 replacement above 30 fps, makes the provider discard the old-size frame and
 reconnect with new rate and shape handshakes; the latter avoids asking for UHD60
-after selecting 1080p60. Additional smaller data outputs and 30 fps shrinkage
-continue to share the current source. The telephoto stream takes camera socket
+after selecting 1080p60. High-rate requests from a UHD reader are deferred in
+either setter order until that replacement connection. Additional smaller data
+outputs and 30 fps shrinkage continue to share the current source. The telephoto stream takes camera socket
 mode 9.
 
 Above 30 fps CameraLink asks for the frames unsharpened (`EDGE_MODE` off):
@@ -100,8 +105,9 @@ are coded
 240M; transfer 1 SDR video, 2 sRGB, 3 linear, 4 PQ, 5 HLG; profiles 1 Baseline,
 2 Main, 3 High, 4 Constrained Baseline, 5 Constrained High; entropy 1 CAVLC,
 2 CABAC. Android selects a hardware AVC encoder on API 29 or later by its
-advertised format, dimensions, frame rate, NV12 support and, when requested,
-profile. Its SPS and PPS configure the guest format, and the first real frame
+advertised format, dimensions, frame rate and NV12 support. A requested profile
+is mandatory: unsupported candidates are skipped and a format fallback never
+drops it. If no encoder qualifies, the guest restores its admitted default. Its SPS and PPS configure the guest format, and the first real frame
 requests a new keyframe. An error after recording starts is reported to the
 session so the movie does not mix two encoders' parameter sets.
 

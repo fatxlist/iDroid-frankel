@@ -660,7 +660,8 @@ func TestCamera4KCachePatches(t *testing.T) {
 		}
 		return n, found
 	}
-	menuPatches := []uint64{0x1BF2AA580, 0x1BF326D84, 0x1BF3D1AB8, 0x1BF3D2404}
+	filterPatches := []uint64{0x1BF2AA580, 0x1BF326D84}
+	frontPatches := []uint64{0x1BF3D1AB8, 0x1BF3D2404}
 
 	if err := os.WriteFile(inventory, []byte(`{"Back Camera":{"videoWidth":3840,"videoHeight":2160}}`), 0o644); err != nil {
 		t.Fatal(err)
@@ -675,11 +676,52 @@ func TestCamera4KCachePatches(t *testing.T) {
 	if n, p := count(is4k30Supported); n != 0 {
 		t.Errorf("is4k30 patched though the phone has a 4K30 stream: %d entries (%+v)", n, p)
 	}
-	for _, addr := range menuPatches {
+	for _, addr := range filterPatches {
 		n, p := count(addr)
 		if n != 1 || !p.camera || p.sum == "" || len(p.expect) != 0 {
 			t.Errorf("4K30 patch at %#x: %d entries (%+v), want one generated patch keyed by its sum", addr, n, p)
 		}
+	}
+	for _, addr := range frontPatches {
+		if n, _ := count(addr); n != 1 {
+			t.Errorf("front getter %#x = %d NO patches, want one without front UHD", addr, n)
+		}
+	}
+
+	// Front and back UHD are independent: a front source keeps its firmware YES even
+	// when back also has UHD, and front-only UHD still selects the menu filter.
+	for _, c := range []struct {
+		name, inventory string
+		backNO          bool
+	}{
+		{"both UHD", `{"Back Camera":{"videoWidth":3840,"videoHeight":2160},"Front Camera":{"videoWidth":3840,"videoHeight":2160}}`, false},
+		{"front-only UHD", `{"Back Camera":{"videoWidth":1920,"videoHeight":1080},"Front Camera":{"videoWidth":3840,"videoHeight":2160}}`, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			if err := os.WriteFile(inventory, []byte(c.inventory), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			selectCodePatches(dir)
+			if !activeCameraPatchParams.front4k30 {
+				t.Fatal("front UHD was not read from the inventory")
+			}
+			if sig := cameraPatchSignature(activeCameraPatchParams); !strings.Contains(sig, "|f4k30") {
+				t.Fatalf("signature %q lacks |f4k30", sig)
+			}
+			for _, addr := range frontPatches {
+				if n, _ := count(addr); n != 0 {
+					t.Errorf("front getter %#x is disabled despite front UHD", addr)
+				}
+			}
+			for _, addr := range filterPatches {
+				if n, _ := count(addr); n != 1 {
+					t.Errorf("menu filter %#x = %d entries, want one", addr, n)
+				}
+			}
+			if n, _ := count(is4k30Supported); (n == 1) != c.backNO {
+				t.Errorf("back NO patch count = %d, want backNO=%v", n, c.backNO)
+			}
+		})
 	}
 
 	for _, c := range []struct {
@@ -703,9 +745,18 @@ func TestCamera4KCachePatches(t *testing.T) {
 		if n != 1 || !p.camera || len(p.expect) != 0 || p.words[0] != 0x52800000 {
 			t.Errorf("%s: is4k30 = %d entries (%+v), want one generated NO", c.name, n, p)
 		}
-		for _, addr := range menuPatches {
+		for _, addr := range filterPatches {
 			if n, _ := count(addr); n != 0 {
 				t.Errorf("%s: patch at %#x selected without a 4K30 stream", c.name, addr)
+			}
+		}
+		wantFront := 0
+		if c.inventory != "" {
+			wantFront = 1 // an inventory without front UHD explicitly disables its getters
+		}
+		for _, addr := range frontPatches {
+			if n, _ := count(addr); n != wantFront {
+				t.Errorf("%s: front getter %#x = %d patches, want %d", c.name, addr, n, wantFront)
 			}
 		}
 	}
@@ -851,12 +902,30 @@ func TestCameraPatchStateSurvivesInterruptedFirstApplication(t *testing.T) {
 	if _, err := applyCodePatches(cache); err != nil {
 		t.Fatal(err)
 	}
-	// Simulate interruption here: the cache is patched, but no final record was made.
+
+	// An unknown word in an interrupted range is not a recoverable mixture and must
+	// remain untouched, with the pending state available for a later verified retry.
+	le.PutUint32(cache[0x1004:], 0xFFFFFFFF)
+	selectCodePatches(dir)
+	state = cameraPatchTransitions(dir)
+	if _, err := applyCodePatches(cache); err != nil {
+		t.Fatal(err)
+	}
+	if !cameraPatchesSkipped || le.Uint32(cache[0x1004:]) != 0xFFFFFFFF {
+		t.Fatal("an unknown mixed word was accepted as a generated transition")
+	}
+
+	// Simulate an interruption after only the first word was replaced. The second is
+	// still the verified original; recovery must complete the target without a final record.
+	le.PutUint32(cache[0x1004:], 0xD503201F)
 
 	selectCodePatches(dir)
 	state = cameraPatchTransitions(dir)
 	if _, err := applyCodePatches(cache); err != nil {
 		t.Fatal(err)
+	}
+	if got := le.Uint32(cache[0x1004:]); got != 0xD65F03C0 {
+		t.Fatalf("partial write was not completed: %#08x", got)
 	}
 	if err := recordCameraPatchState(dir, state); err != nil {
 		t.Fatal(err)
@@ -1587,6 +1656,8 @@ func TestCameraInventoryInCachePatchStamp(t *testing.T) {
 		{"telephoto", `{"Back Telephoto Camera":{"DisplayZoom":3.2}}`, "phone-11|camera|t3.2\n"},
 		{"telephoto changed", `{"Back Telephoto Camera":{"DisplayZoom":2.5}}`, "phone-11|camera|t2.5\n"},
 		{"a 4K30 stream", `{"Back Camera":{"videoWidth":3840,"videoHeight":2160}}`, "phone-11|camera|v4k30\n"},
+		{"front 4K30", `{"Front Camera":{"videoWidth":3840,"videoHeight":2160}}`, "phone-11|camera|f4k30\n"},
+		{"both 4K30", `{"Back Camera":{"videoWidth":3840,"videoHeight":2160},"Front Camera":{"videoWidth":3840,"videoHeight":2160}}`, "phone-11|camera|v4k30|f4k30\n"},
 		{"gone again", "", phoneCachePatchVersion},
 	} {
 		if got := stamp(c.inventory); got != c.want {
@@ -1600,7 +1671,11 @@ func TestCameraInventoryInCachePatchStamp(t *testing.T) {
 // independent of firmware bytes; the camera inventory still drives every stamp version.
 func TestCachePatchStampCannotBypassInterruptedInventory(t *testing.T) {
 	oldCode, oldPatches, oldWriter := codePatches, activePatches, writeCachePatchStamp
-	defer func() { codePatches, activePatches, writeCachePatchStamp = oldCode, oldPatches, oldWriter }()
+	oldParams, oldOverride := activeCameraPatchParams, cameraInventoryOverride
+	defer func() {
+		codePatches, activePatches, writeCachePatchStamp = oldCode, oldPatches, oldWriter
+		activeCameraPatchParams, cameraInventoryOverride = oldParams, oldOverride
+	}()
 
 	base := t.TempDir()
 	root := filepath.Join(base, "root")
@@ -1672,6 +1747,26 @@ func TestCachePatchStampCannotBypassInterruptedInventory(t *testing.T) {
 	}
 	if b, err := os.ReadFile(stamp); err != nil || string(b) != "phone-11|camera|t3.2\n" {
 		t.Fatalf("recovered A stamp = %q, %v", b, err)
+	}
+
+	// The documented direct CLI path must invalidate the same stamp too. It does not
+	// write a new one; returning to A at boot performs an idempotent recovery pass.
+	setInventory("2.5")
+	if err := cacheCmd([]string{"-patch-only", dir}); err != nil {
+		t.Fatalf("direct patch-only: %v", err)
+	}
+	if _, err := os.Stat(stamp); !os.IsNotExist(err) {
+		t.Fatalf("patch-only left A's stamp valid after selecting B: %v", err)
+	}
+	setInventory("3.2")
+	if err := refreshCachePatches(root); err != nil {
+		t.Fatalf("boot after patch-only A-to-B-to-A: %v", err)
+	}
+	if writes != 4 {
+		t.Fatalf("patch-only boot recovery was bypassed; stamp writes = %d", writes)
+	}
+	if got := preparedRootOfCacheDir(t.TempDir()); got != "" {
+		t.Fatalf("standalone cache was treated as a prepared root: %q", got)
 	}
 }
 

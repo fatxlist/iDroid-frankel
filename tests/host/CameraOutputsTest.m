@@ -196,7 +196,7 @@ static void test_larger_output_restarts(void) {
   }
 }
 
-static void test_smaller_high_rate_output_restarts(void) {
+static void test_smaller_high_rate_output_restarts(bool rateFirst) {
   @autoreleasepool {
     memset(&state, 0, sizeof(state));
     init_stream();
@@ -213,8 +213,10 @@ static void test_smaller_high_rate_output_restarts(void) {
       if (++previews == 1) {
         // Replace UHD30 with 1080p60 after the first frame. No old UHD frame may enter
         // the smaller pool, and the reopened connection must request both new properties.
+        // Neither setter order may send 60 fps to the outgoing UHD socket.
+        if (rateFirst) set(stream, CFSTR("MaximumFrameRate"), (CFTypeRef)@60);
         set(stream, CFSTR("VideoOutputConfigurations"), (CFTypeRef)hdConfigs);
-        set(stream, CFSTR("MaximumFrameRate"), (CFTypeRef)@60);
+        if (!rateFirst) set(stream, CFSTR("MaximumFrameRate"), (CFTypeRef)@60);
       }
     };
     set(stream, CFSTR("VideoOutputHandlers"), (CFTypeRef)@{
@@ -462,7 +464,8 @@ int main(void) {
     test_dynamic_outputs();
     test_largest_output_shape();
     test_larger_output_restarts();
-    test_smaller_high_rate_output_restarts();
+    test_smaller_high_rate_output_restarts(false);
+    test_smaller_high_rate_output_restarts(true);
     test_larger_output_before_first_frame();
     test_stopped_resize_does_not_reopen();
     test_stop_after_open_before_publication();

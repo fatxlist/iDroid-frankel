@@ -569,11 +569,13 @@ static int set(CFTypeRef o, CFStringRef k, CFTypeRef v) {
       NSArray *current = stream_outputs(state->properties, &hasStill, false);
       uint32_t width = 0, height = 0;
       output_shape(current, &width, &height);
-      defer = width && height &&
-              (uint64_t)width * height < (uint64_t)state->shapeWidth * state->shapeHeight;
+      uint64_t oldArea = (uint64_t)state->shapeWidth * state->shapeHeight;
+      bool currentUHD = oldArea >= (uint64_t)3840 * 2160;
+      defer = currentUHD || (width && height && (uint64_t)width * height < oldArea);
     }
-    // Do not ask the outgoing UHD reader for 60 fps when this snapshot already needs
-    // the smaller replacement. start_stream_at sends the deferred rate on the new socket.
+    // Do not ask an outgoing UHD reader for 60 fps, even when the rate arrives before
+    // the smaller pool. A smaller non-UHD snapshot defers too. start_stream_at sends
+    // the deferred rate on the replacement socket.
     if (!defer) stream_send_fps_locked(state);
   }
   pthread_mutex_unlock(&state->lock);

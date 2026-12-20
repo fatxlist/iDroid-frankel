@@ -58,6 +58,7 @@ final class CameraLink implements Closeable {
     private static final String HIGH_RATE_REJECTED = "camera_high_rate_rejected";
     private static final String HIGH_RATE_CONFIRMED = "camera_high_rate_confirmed";
     private static final String HIGH_RATE_SLOW = "camera_high_rate_slow";
+    private static final String HIGH_RATE_VIDEO_ONLY = "camera_high_rate_video_only";
     static final int REQUEST = 71;
     private final Activity activity;
     private final HandlerThread thread = new HandlerThread("camera-frames");
@@ -90,6 +91,8 @@ final class CameraLink implements Closeable {
         int rateGeneration, rateConfig, rateWindowFrames;
         long rateWindowStart;
         boolean rateDowngrading, rateConfirmed;
+        /** This connection is the explicit video-only trial owed after a paired failure. */
+        boolean videoOnlyRateTrial;
         /** The camera confirmed that it applies no edge enhancement to the stream's frames: they
          *  carry bit 7 of the kind byte and the guest sharpens them itself. Camera handler writes
          *  it after the stream's first capture result; the image listener reads it. */
@@ -658,6 +661,26 @@ final class CameraLink implements Closeable {
         boolean hadSlow = slow.remove(highRateKey(id, size));
         if (confirmed.add(highRateKey(id, size)) || hadSlow)
             prefs.edit().putStringSet(HIGH_RATE_CONFIRMED, confirmed).putStringSet(HIGH_RATE_SLOW, slow).apply();
+    }
+
+    private static void requireVideoOnly(Context context, String id, Size size) {
+        if (id == null || size == null) return;
+        SharedPreferences prefs = context.getSharedPreferences("panel", Context.MODE_PRIVATE);
+        java.util.Set<String> required = new java.util.HashSet<>(
+                prefs.getStringSet(HIGH_RATE_VIDEO_ONLY, java.util.Collections.emptySet()));
+        if (required.add(highRateKey(id, size))) {
+            prefs.edit().putStringSet(HIGH_RATE_VIDEO_ONLY, required).apply();
+            Log.i("iDroidCamera", "60 fps requires video alone for " + highRateKey(id, size));
+        }
+    }
+
+    private static void clearVideoOnlyRequirement(Context context, String id, Size size) {
+        if (id == null || size == null) return;
+        SharedPreferences prefs = context.getSharedPreferences("panel", Context.MODE_PRIVATE);
+        java.util.Set<String> required = new java.util.HashSet<>(
+                prefs.getStringSet(HIGH_RATE_VIDEO_ONLY, java.util.Collections.emptySet()));
+        if (required.remove(highRateKey(id, size)))
+            prefs.edit().putStringSet(HIGH_RATE_VIDEO_ONLY, required).apply();
     }
 
     // A low-rate window is only a performance fallback, not proof that the mode is impossible.
@@ -1315,19 +1338,24 @@ final class CameraLink implements Closeable {
             Size preview = client.sentPreview != null ? client.sentPreview
                     : frameSize(client.wanted, copyRotation, source.sizes, previewSize(activity, source.sizes));
             if (preview == null) preview = still;
-            boolean videoOnlyTrial = false;
+            client.videoOnlyRateTrial = false;
+            boolean videoOnly = false;
             if (client.sentPreview == null && client.fps > 30) {
                 String id = highRateSource(client);
                 if (id != null) {
                     String key = highRateKey(id, preview);
-                    videoOnlyTrial = videoOnlyRateTrials.remove(key);
+                    client.videoOnlyRateTrial = videoOnlyRateTrials.remove(key);
+                    videoOnly = client.videoOnlyRateTrial
+                            || highRateSetContains(activity, HIGH_RATE_VIDEO_ONLY, id, preview);
                 }
             }
             reader = makeReader(client, out, preview, 0);
             client.rateSize = new Size(reader.getWidth(), reader.getHeight());
-            if (videoOnlyTrial)
+            if (client.videoOnlyRateTrial)
                 Log.w("iDroidCamera", "trying video alone after a paired stream underdelivered");
-            if (!still.equals(preview) && !videoOnlyTrial)
+            else if (videoOnly)
+                Log.i("iDroidCamera", "using video alone for confirmed high-rate capture");
+            if (!still.equals(preview) && !videoOnly)
                 stillReader = makeReader(client, out, still, 1);
             try { configureSession(client); }
             catch (IllegalArgumentException e) {
@@ -1372,8 +1400,13 @@ final class CameraLink implements Closeable {
             String id = highRateSource(client);
             if (id != null) {
                 confirmHighRate(activity, id, client.rateSize);
-                if (client.rateSize != null)
+                if (client.rateSize != null) {
                     videoOnlyRateTrials.remove(highRateKey(id, client.rateSize));
+                    if (pairedFailureNotVideoProof(client))
+                        clearVideoOnlyRequirement(activity, id, client.rateSize);
+                    else if (client.videoOnlyRateTrial)
+                        requireVideoOnly(activity, id, client.rateSize);
+                }
             }
         }
         client.rateWindowFrames = 0;

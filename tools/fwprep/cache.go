@@ -66,6 +66,7 @@ type codePatch struct {
 	previous    []uint32 // an earlier generated form, accepted instead of the sum's original bytes
 	alternate   []uint32 // the other recorded generated form, while a pending transition has another Curr
 	original    []uint32 // the firmware's own words, proven by the GPU restore file (legacy roots)
+	verified    []uint32 // state-recorded or sum-verified firmware words, for partial-write recovery
 	sum         string   // the SHA-256, in hex, of the bytes that words replaces
 }
 
@@ -339,6 +340,7 @@ type cameraPatchParams struct {
 	tele         bool
 	teleDisplay  float64
 	video4k30    bool
+	front4k30    bool
 }
 
 // activeCameraPatchParams is the inventory the next selectCodePatches uses.
@@ -360,6 +362,9 @@ func cameraPatchSignature(p cameraPatchParams) string {
 	}
 	if p.video4k30 {
 		s += "|v4k30"
+	}
+	if p.front4k30 {
+		s += "|f4k30"
 	}
 	return s
 }
@@ -391,6 +396,10 @@ func parseCameraInventory(path string) cameraPatchParams {
 		*l.VideoWidth >= 3840 && *l.VideoHeight >= 2160 {
 		p.video4k30 = true
 	}
+	if l, ok := lenses["Front Camera"]; ok && l.VideoWidth != nil && l.VideoHeight != nil &&
+		*l.VideoWidth >= 3840 && *l.VideoHeight >= 2160 {
+		p.front4k30 = true
+	}
 	if l, ok := lenses["Back Ultra Wide Camera"]; ok && l.DisplayZoom != nil && *l.DisplayZoom > 0 {
 		p.ultra, p.ultraDisplay = true, *l.DisplayZoom
 	}
@@ -413,10 +422,23 @@ const is4k30Supported = 0x1BF3CAA3C
 // asks NO where there is no inventory at all. Every target is identified by the SHA-256 of
 // the bytes each patch replaces; the replacement words below are this repository's own.
 func camera4kPatches(p cameraPatchParams) []codePatch {
+	patches := []codePatch{}
 	if !p.video4k30 {
-		return []codePatch{{addr: is4k30Supported,
+		patches = append(patches, codePatch{addr: is4k30Supported,
 			sum:   "fa69285c8fe99ce3eacb700ad30f117f2df9484ea328726d30ec1d955dd76bb4",
-			words: []uint32{0x52800000, 0xD65F03C0}, camera: true}}
+			words: []uint32{0x52800000, 0xD65F03C0}, camera: true})
+	}
+	if p.present && !p.front4k30 {
+		// The front inventory has no UHD30 stream, independently of the back camera.
+		// Both front capability getters must agree with the profile's missing UHD30 format.
+		patches = append(patches,
+			codePatch{addr: 0x1BF3D1AB8, sum: "535bcc2840f4eedca036faaf10134b2a32974230d03200984e2543a2c1fff5fc",
+				words: []uint32{0x52800000, 0xD65F03C0}, camera: true},
+			codePatch{addr: 0x1BF3D2404, sum: "5bbeb73b40b72538b21d23daaa42b863e30f486836a30caaf3cec71a33c03530",
+				words: []uint32{0x52800000, 0xD65F03C0}, camera: true})
+	}
+	if !p.video4k30 && !p.front4k30 {
+		return patches
 	}
 	// CameraUI's format menu lists every resolution and frame rate found among the supported
 	// configurations, independent of the current selection. Filter the menu choices while
@@ -466,21 +488,11 @@ func camera4kPatches(p cameraPatchParams) []codePatch {
 		0x52800000,                        // mov w0, #0
 		branch(filterStub+0x7C, epilogue), // b epilogue
 	}
-	patches := []codePatch{
-		// The front camera has no 4K YUV stream in the Camera2 inventory: its profile has no
-		// UHD30 format, so CameraUI must not offer 4K there either. Both front 4K30 capability
-		// getters answer from one flag of the model's capability set, which says YES:
-		// -[CAMCaptureCapabilities isFront4k30VideoSupported] and
-		// -[CAMCaptureCapabilities _isFrontReno4k30VideoSupported].
-		{addr: 0x1BF3D1AB8, sum: "535bcc2840f4eedca036faaf10134b2a32974230d03200984e2543a2c1fff5fc",
-			words: []uint32{0x52800000, 0xD65F03C0}},
-		{addr: 0x1BF3D2404, sum: "5bbeb73b40b72538b21d23daaa42b863e30f486836a30caaf3cec71a33c03530",
-			words: []uint32{0x52800000, 0xD65F03C0}},
+	patches = append(patches,
 		// The digest covers all 32 replaced words, not just the zoom stubs' first eight.
-		{addr: filterStub, sum: "fa6300aa1040430cd106e397954ba77086c394cb1de4bcc718240e2d6090dfc9", words: stub},
-		{addr: shouldSwitch, sum: "8a405df21b3ca6dcc6444e7cdb197382def9a4532625020442cb0f2917409993",
-			words: []uint32{branch(shouldSwitch, filterStub)}},
-	}
+		codePatch{addr: filterStub, sum: "fa6300aa1040430cd106e397954ba77086c394cb1de4bcc718240e2d6090dfc9", words: stub},
+		codePatch{addr: shouldSwitch, sum: "8a405df21b3ca6dcc6444e7cdb197382def9a4532625020442cb0f2917409993",
+			words: []uint32{branch(shouldSwitch, filterStub)}})
 	for i := range patches {
 		patches[i].camera = true
 	}
@@ -491,6 +503,19 @@ func camera4kPatches(p cameraPatchParams) []codePatch {
 // standalone cache directory that belongs to no prepared root.
 var cameraInventoryOverride string
 
+// preparedRootOfCacheDir identifies a prepared system's plain or Cryptex cache.
+// Standalone cache directories return an empty root and have no completion stamp.
+func preparedRootOfCacheDir(dir string) string {
+	const cacheSuffix = "/System/Library/Caches/com.apple.dyld"
+	const cryptexSuffix = "/private/preboot/Cryptexes/OS"
+	d := filepath.ToSlash(dir)
+	if !strings.HasSuffix(d, cacheSuffix) {
+		return ""
+	}
+	root := strings.TrimSuffix(d, cacheSuffix)
+	return strings.TrimSuffix(root, cryptexSuffix)
+}
+
 // cameraPatchParamsForCacheDir resolves the inventory for every layout the cache patches
 // are applied in: a prepared root's System cache, plain or Cryptex (the inventory lives
 // beside the root), and a standalone directory (the explicit override, or the file in or
@@ -500,11 +525,7 @@ func cameraPatchParamsForCacheDir(dir string) cameraPatchParams {
 	if cameraInventoryOverride != "" {
 		return parseCameraInventory(cameraInventoryOverride)
 	}
-	const cacheSuffix = "/System/Library/Caches/com.apple.dyld"
-	const cryptexSuffix = "/private/preboot/Cryptexes/OS"
-	if d := filepath.ToSlash(dir); strings.HasSuffix(d, cacheSuffix) {
-		root := strings.TrimSuffix(d, cacheSuffix)
-		root = strings.TrimSuffix(root, cryptexSuffix)
+	if root := preparedRootOfCacheDir(dir); root != "" {
 		return readCameraPatchParams(root)
 	}
 	for _, p := range []string{filepath.Join(dir, "camera-capabilities.json"),
@@ -1577,7 +1598,8 @@ func applyCodePatches(b []byte) (int, error) {
 				continue
 			}
 			off := m.foff + p.addr - m.addr
-			if uint64(len(b))-off < uint64(max(len(p.words), len(p.expect)))*4 {
+			width := max(len(p.words), len(p.expect), len(p.previous), len(p.alternate), len(p.verified))
+			if uint64(len(b))-off < uint64(width)*4 {
 				return 0, fmt.Errorf("patch at %#x is out of range", p.addr)
 			}
 			same := true
@@ -1589,7 +1611,7 @@ func applyCodePatches(b []byte) (int, error) {
 				// change rewrites it without the firmware's original bytes.
 				generated := false
 				matches := func(words []uint32) bool {
-					if len(words) == 0 {
+					if len(words) != len(p.words) {
 						return false
 					}
 					for i, w := range words {
@@ -1601,6 +1623,23 @@ func applyCodePatches(b []byte) (int, error) {
 				}
 				// Either side of a pending transition is a valid recovery base.
 				generated = matches(p.previous) || matches(p.alternate)
+				if !generated && p.camera && len(p.verified) > 0 && len(p.verified) == len(p.words) {
+					// mmap writes are not atomic per patch. Accept a mixture only where every
+					// word belongs to the recorded original or generated forms; the complete
+					// target is rewritten below. Any unknown word keeps the whole set untouched.
+					generated = true
+					for i, w := range p.words {
+						have := le.Uint32(b[off+uint64(i)*4:])
+						if have == w ||
+							(len(p.previous) == len(p.words) && have == p.previous[i]) ||
+							(len(p.alternate) == len(p.words) && have == p.alternate[i]) ||
+							have == p.verified[i] {
+							continue
+						}
+						generated = false
+						break
+					}
+				}
 				if !generated && len(p.original) == 0 {
 					ok := true
 					for i, w := range p.expect {
@@ -1950,6 +1989,7 @@ func cameraPatchTransitions(dir string) map[uint64]cameraPatchState {
 		if st, ok := state[activePatches[i].addr]; ok {
 			activePatches[i].previous = st.Curr
 			activePatches[i].alternate = st.Prev
+			activePatches[i].verified = st.Orig
 		} else if len(legacy) > 0 {
 			// A root patched before the state file existed: a complete, digest-verified
 			// restore record proves the firmware's own words, so an earlier generated
@@ -2146,12 +2186,22 @@ func prepareCameraPatchState(dir string, state map[uint64]cameraPatchState) erro
 		if len(orig) == 0 {
 			continue
 		}
+		p.verified = orig
 		pending[p.addr] = cameraPatchState{Orig: orig, Curr: append([]uint32(nil), p.words...), Prev: prev}
 	}
 	return writeCameraPatchState(dir, pending)
 }
 
 func patchCache(dir string) error {
+	if root := preparedRootOfCacheDir(dir); root != "" {
+		// Every direct mutation path (including cache -patch-only) invalidates the
+		// completion stamp first. A later boot must recover even when its inventory
+		// again matches the old stamp. Standalone cache directories have no stamp.
+		stamp := filepath.Join(root, "System/Library/Caches/idroid/cache-patches.version")
+		if err := os.Remove(stamp); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	}
 	selectCodePatches(dir)
 	state := cameraPatchTransitions(dir)
 	all, err := filepath.Glob(filepath.Join(dir, "dyld_shared_cache_arm64e*"))
