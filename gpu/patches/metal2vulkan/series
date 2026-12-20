@@ -103,3 +103,5 @@ Runtime-a-slot-a-function-only-queries-is-no-read-of.patch
 Runtime-skip-the-fetch-restart-before-a-rendering-in.patch
 Runtime-memoryless-transient-backing-shadow-pool-reu.patch
 Runtime-use-dedicated-LAZILY_ALLOCATED-memory-for-tr.patch
+Runtime-free-dedicated-LAZILY_ALLOCATED-memory-direc.patch
+AIR-promote-AIR-1.x-inline-inttoptr-constexpr-sample.patch

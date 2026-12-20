@@ -1,0 +1,71 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fatxlist <140213329+fatxlist@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 23:18:41 +0400
+Subject: [PATCH] Runtime: free dedicated LAZILY_ALLOCATED memory directly on
+ reaper
+
+Dedicated LAZILY_ALLOCATED transient attachments are not pooled and do not need SubmitCalls::free / driver_memory serialization with vkQueueSubmit2. Free Backing::LazyOwn directly on the reaper thread (decrementing Gauge::Blocks and Gauge::TextureOwnBytes).
+---
+ crates/metal2vulkan-runtime/src/reaper.rs  |  9 +++++++++
+ crates/metal2vulkan-runtime/src/texture.rs | 14 +++++++++++++-
+ 2 files changed, 22 insertions(+), 1 deletion(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/reaper.rs b/crates/metal2vulkan-runtime/src/reaper.rs
+index b5da9b463ff5262316f7e26d461803efa788c46f..59d5862ee22f0b57c4588185347860f4c67b5532 100644
+--- a/crates/metal2vulkan-runtime/src/reaper.rs
++++ b/crates/metal2vulkan-runtime/src/reaper.rs
+@@ -229,6 +229,15 @@ pub(crate) unsafe fn free_backing(core: &Core, backing: Backing) {
+             // SAFETY: the caller's contract: no work uses the memory, and its image is destroyed.
+             unsafe { core.pool.give_back_loose(loose) };
+         }
++        Backing::LazyOwn(memory, bytes) => {
++            // Dedicated LAZILY_ALLOCATED memory is ~0.1 us/op and not pooled; free directly
++            // on the reaper thread so transient attachments do not serialize vkQueueSubmit2
++            // behind SubmitCalls::free / driver_memory.
++            // SAFETY: the caller's contract: no work uses the memory, and its image is destroyed.
++            unsafe { core.device.free_memory(memory, None) };
++            core.counters.fall(Gauge::Blocks);
++            core.counters.fall_by(Gauge::TextureOwnBytes, bytes);
++        }
+         Backing::Import(memory, bytes) => {
+             // SAFETY: as above.
+             unsafe {
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 41275917417e5fa154a0a784fa74d33e14dafb11..106e6b54d6dde81f5f91e1851fbb520d287ffa52 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -1533,6 +1533,9 @@ pub(crate) enum Backing {
+     /// An allocation of its own, its bytes, and its bytes where it spilled out of device-local
+     /// memory (else 0), counted in the textures' own bytes gauge.
+     Own(vk::DeviceMemory, u64, u64),
++    /// Dedicated `LAZILY_ALLOCATED` memory for a transient attachment, freed directly on the
++    /// reaper thread without going through `SubmitCalls::free` / `driver_memory`.
++    LazyOwn(vk::DeviceMemory, u64),
+     /// A place in a block the image holds: a heap's range ([`Device::new_heap_texture`]), or a
+     /// buffer's bytes ([`Buffer::new_texture`]).
+     InBlock,
+@@ -6388,7 +6391,11 @@ impl Made {
+             core.counters.rise_by(Gauge::SpilledBytes, spilled);
+             core.counters
+                 .rise_by(Gauge::TextureOwnBytes, requirements.size);
+-            (Backing::Own(memory, requirements.size, spilled), memory, 0)
++            if lazy_bits != 0 && spilled == 0 {
++                (Backing::LazyOwn(memory, requirements.size), memory, 0)
++            } else {
++                (Backing::Own(memory, requirements.size, spilled), memory, 0)
++            }
+         };
+         self.backing = Some(backing);
+         // SAFETY: the place or allocation holds the image's size at its alignment, in memory of a
+@@ -6470,6 +6477,11 @@ impl Made {
+                     // The host charge of a spilled one; one in the Private type took none.
+                     core.counters.fall_by(Gauge::HostBytes, spilled);
+                 }
++                Some(Backing::LazyOwn(memory, bytes)) => {
++                    device.free_memory(memory, None);
++                    core.counters.fall(Gauge::Blocks);
++                    core.counters.fall_by(Gauge::TextureOwnBytes, bytes);
++                }
+                 Some(Backing::Placed(place)) => core.places.release(core, place),
+                 Some(Backing::OverImport(memory)) => {
+                     device.free_memory(memory, None);
