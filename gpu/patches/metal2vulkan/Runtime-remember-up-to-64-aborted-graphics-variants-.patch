@@ -12,7 +12,7 @@ Signed-off-by: fatxlist <140213329+fatxlist@users.noreply.github.com>
  3 files changed, 46 insertions(+), 20 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/cache.rs b/crates/metal2vulkan-runtime/src/cache.rs
-index 81b4297afc07781b33e0bad2e2bbf9fdba1a7ca9..1c62b69366e23544b09aac48b149da43ac5410ca 100644
+index 81b4297afc07781b33e0bad2e2bbf9fdba1a7ca9..759277a2bd7b97fc211af1c71f012d42c8420aa7 100644
 --- a/crates/metal2vulkan-runtime/src/cache.rs
 +++ b/crates/metal2vulkan-runtime/src/cache.rs
 @@ -1078,8 +1078,8 @@ pub(crate) struct Caches {
@@ -51,7 +51,7 @@ index 81b4297afc07781b33e0bad2e2bbf9fdba1a7ca9..1c62b69366e23544b09aac48b149da43
          let _ = self.header.set(*header);
          let Some(dir) = self.dir() else { return };
 -        let Ok(Some(bytes)) = read_whole(&dir.join("graphics-abort-v1"), Some(24 + 32 + 41)) else {
-+        let max = 24 + 32 + 41 * Self::MAX_ABORTED_GRAPHICS;
++        let max = (24 + 32 + 41 * Self::MAX_ABORTED_GRAPHICS) as u64;
 +        let Ok(Some(bytes)) = read_whole(&dir.join("graphics-abort-v1"), Some(max)) else {
              return;
          };
