@@ -54,8 +54,10 @@ landscape frame. A larger video consumer joining a running preview, or a smaller
 replacement above 30 fps, makes the provider discard the old-size frame and
 reconnect with new rate and shape handshakes; the latter avoids asking for UHD60
 after selecting 1080p60. High-rate requests from a UHD reader are deferred in
-either setter order until that replacement connection. Additional smaller data
-outputs and 30 fps shrinkage continue to share the current source. The telephoto stream takes camera socket
+either setter order until that replacement connection. A same-shape crossing
+between 30 and high rates also reconnects so Android can apply the saved
+still/video combination. Additional smaller data outputs and 30 fps shrinkage
+continue to share the current source. The telephoto stream takes camera socket
 mode 9.
 
 Above 30 fps CameraLink asks for the frames unsharpened (`EDGE_MODE` off):

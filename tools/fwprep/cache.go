@@ -508,7 +508,11 @@ var cameraInventoryOverride string
 func preparedRootOfCacheDir(dir string) string {
 	const cacheSuffix = "/System/Library/Caches/com.apple.dyld"
 	const cryptexSuffix = "/private/preboot/Cryptexes/OS"
-	d := filepath.ToSlash(dir)
+	d := filepath.Clean(dir)
+	if abs, err := filepath.Abs(d); err == nil {
+		d = abs
+	}
+	d = filepath.ToSlash(d)
 	if !strings.HasSuffix(d, cacheSuffix) {
 		return ""
 	}
@@ -2000,7 +2004,7 @@ func cameraPatchTransitions(dir string) map[uint64]cameraPatchState {
 	for addr, st := range state {
 		if !covered[addr] && len(st.Orig) > 0 {
 			// Restore only from the exact generated form (expect), never over other content.
-			activePatches = append(activePatches, codePatch{addr: addr, expect: st.Curr, words: st.Orig, previous: st.Curr, alternate: st.Prev, camera: true, unpatch: true})
+			activePatches = append(activePatches, codePatch{addr: addr, expect: st.Curr, words: st.Orig, previous: st.Curr, alternate: st.Prev, verified: st.Orig, camera: true, unpatch: true})
 		}
 	}
 	return state
@@ -2135,6 +2139,27 @@ func cameraPatchOriginals(patches []*codePatch, current map[uint64][]uint32) map
 	return originals
 }
 
+// cameraPatchMixture reports whether every word belongs to one of the recorded forms.
+// Length-mismatched forms are not evidence for any position.
+func cameraPatchMixture(words []uint32, forms ...[]uint32) bool {
+	if len(words) == 0 {
+		return false
+	}
+	for i, word := range words {
+		matched := false
+		for _, form := range forms {
+			if len(form) == len(words) && word == form[i] {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return false
+		}
+	}
+	return true
+}
+
 // prepareCameraPatchState atomically records every intended transition before patchCache
 // modifies a mapping. After an interruption, both sides are recoverable: original bytes are
 // verified and patched again, while intended words retain their original from this record.
@@ -2171,12 +2196,16 @@ func prepareCameraPatchState(dir string, state map[uint64]cameraPatchState) erro
 			orig = st.Orig
 			prev = st.Prev
 			// Keep the form the cache actually holds. With no previous pending form,
-			// Curr is the committed one; with one, a successful read distinguishes it
-			// from Prev. If no current form can be read, retain the old alternate;
-			// the writable pass still accepts only the two recorded forms.
-			if !slices.Equal(st.Curr, p.words) &&
-				(len(prev) == 0 || slices.Equal(current[p.addr], st.Curr)) {
-				prev = append([]uint32(nil), st.Curr...)
+			// Curr is the committed one. Otherwise preserve Curr when complete, or a
+			// verified word-level mixture of Curr/Prev/Orig from an interrupted write.
+			// If no current form can be validated, retain the old alternate; the writable
+			// pass still accepts only recorded words.
+			if !slices.Equal(st.Curr, p.words) {
+				if len(prev) == 0 || slices.Equal(current[p.addr], st.Curr) {
+					prev = append([]uint32(nil), st.Curr...)
+				} else if cameraPatchMixture(current[p.addr], st.Curr, st.Prev, st.Orig) {
+					prev = append([]uint32(nil), current[p.addr]...)
+				}
 			}
 		} else if len(p.original) > 0 {
 			orig = p.original

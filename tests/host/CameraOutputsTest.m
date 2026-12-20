@@ -430,6 +430,80 @@ static void run_small_frames(CFTypeRef stream, bool zeroTimestamps) {
   fclose(input);
 }
 
+static void test_rate_boundary_restarts(void) {
+  @autoreleasepool {
+    memset(&state, 0, sizeof(state));
+    init_stream();
+    CFTypeRef stream = CFSTR("same-shape-rate-boundary");
+    state.device = "rate-boundary-socket";
+    state.port = CFRetain(CFSTR("PortTypeFront"));
+    state.shapeWidth = state.shapeHeight = 16;
+    __block int previews = 0;
+    FrameHandler preview = ^(CVPixelBufferRef image, CMTime pts) {
+      assert(CVPixelBufferGetWidth(image) == 16 && CVPixelBufferGetHeight(image) == 16);
+      if (++previews == 1)
+        set(stream, CFSTR("MaximumFrameRate"), (CFTypeRef)@60);
+    };
+    set(stream, CFSTR("VideoOutputHandlers"), (CFTypeRef)@{
+        @"PrimaryScaler": @{@"PixelBufferHandler": [[preview copy] autorelease]}});
+    set(stream, CFSTR("VideoOutputConfigurations"), (CFTypeRef)@{
+        @"PrimaryScaler": configuration(16, 16)});
+    set(stream, CFSTR("VideoOutputsEnabled"), (CFTypeRef)@{@"PrimaryScaler": @YES});
+    set(stream, CFSTR("MaximumFrameRate"), (CFTypeRef)@30);
+
+    int reopened[2];
+    assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, reopened));
+    struct FrameSize reopenedSizes[] = {{16, 16}, {16, 16}};
+    assert(write(reopened[1], reopenedSizes, sizeof(reopenedSizes)) == sizeof(reopenedSizes));
+    assert(!shutdown(reopened[1], SHUT_WR));
+    injected_open = reopened[0];
+
+    FILE *input = small_frames(false);
+    rewind(input);
+    int outgoing[2];
+    assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, outgoing));
+    state.control = dup(outgoing[0]) + 1;
+    close(outgoing[0]);
+    state.pumping = true;
+    pump(CFRetain(stream), dup(fileno(input)), state.session, CFSTR("PortTypeFront"));
+    fclose(input);
+    pthread_mutex_lock(&state.lock);
+    while (state.pumping || state.session == 0)
+      pthread_cond_wait(&state.done, &state.lock);
+    pthread_mutex_unlock(&state.lock);
+    assert(previews == 1);  // same dimensions do not suppress the rate-boundary restart
+
+    uint8_t handshake[14];
+    assert(read_all(reopened[1], handshake, sizeof(handshake)));
+    close(reopened[1]);
+    uint32_t fps, width, height;
+    memcpy(&fps, handshake + 1, 4);
+    memcpy(&width, handshake + 6, 4);
+    memcpy(&height, handshake + 10, 4);
+    assert(handshake[0] == 2 && fps == 60);
+    assert(handshake[5] == 4 && width == 16 && height == 16);
+
+    uint8_t oldMessages[64];
+    size_t used = 0;
+    ssize_t got;
+    while ((got = read(outgoing[1], oldMessages + used, sizeof(oldMessages) - used)) > 0)
+      used += got;
+    close(outgoing[1]);
+    for (size_t off = 0; off < used;) {
+      size_t length = oldMessages[off] == 2 ? 5 : oldMessages[off] == 3 ? 13 :
+                      oldMessages[off] == 4 ? 9 : 0;
+      assert(length && off + length <= used);
+      if (oldMessages[off] == 2) {
+        uint32_t outgoingFps;
+        memcpy(&outgoingFps, oldMessages + off + 1, 4);
+        assert(outgoingFps != 60);
+      }
+      off += length;
+    }
+    stream_dispose(stream);
+  }
+}
+
 static void test_zero_timestamps(void) {
   init_stream();
   CFTypeRef stream = CFSTR("zero-timestamps");
@@ -469,6 +543,7 @@ int main(void) {
     test_larger_output_before_first_frame();
     test_stopped_resize_does_not_reopen();
     test_stop_after_open_before_publication();
+    test_rate_boundary_restarts();
     test_zero_timestamps();
     test_zero_timestamps();  // A fresh stream starts its own source-frame clock.
     puts("camera timestamps: existing NV12 outputs, zero and nonzero source times, reopen: OK");

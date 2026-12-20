@@ -57,6 +57,7 @@ struct StreamState {
   NSMutableDictionary *properties;
   bool hasStillOutput;
   bool outputsChanged;
+  bool rateBoundary; /* a 30 <-> high-rate crossing needs the connection's reader combination renegotiated */
   int width, height;
   int maxFrameRate; /* fwprep's FigCaptureStreamFormats: 60 only where Camera2 proved it */
   uint32_t shapeWidth, shapeHeight; /* the continuous shape announced on this connection */
@@ -547,6 +548,7 @@ static int set(CFTypeRef o, CFStringRef k, CFTypeRef v) {
     return err;
   }
   id old = nil;
+  bool rateKey = CFEqual(k, CFSTR("MinimumFrameRate")) || CFEqual(k, CFSTR("MaximumFrameRate"));
   pthread_mutex_lock(&state->lock);
   if (!state->properties)
     state->properties = [[NSMutableDictionary alloc] init];
@@ -554,28 +556,31 @@ static int set(CFTypeRef o, CFStringRef k, CFTypeRef v) {
       CFEqual(k, CFSTR("VideoOutputHandlers")) ||
       CFEqual(k, CFSTR("VideoOutputConfigurations")))
     state->outputsChanged = true;
+  int previousFps = rateKey ? stream_requested_fps_locked(state) : 0;
   old = [state->properties[(NSString *)k] retain];
   if (v)
     state->properties[(NSString *)k] = (id)v;
   else
     [state->properties removeObjectForKey:(NSString *)k];
-  if (CFEqual(k, CFSTR("MinimumFrameRate")) || CFEqual(k, CFSTR("MaximumFrameRate"))) {
-    // A smaller output may have shared the old source at 30 fps. Re-evaluate its geometry
-    // when the rate changes: the replacement recording mode may need its own reader.
+  if (rateKey) {
+    // Geometry and the still/video reader combination are connection properties. Re-evaluate
+    // both when the rate changes; a same-shape 30 <-> high-rate crossing also reopens.
+    int fps = stream_requested_fps_locked(state);
+    bool crossing = state->control && ((previousFps <= 30) != (fps <= 30));
+    if (crossing) state->rateBoundary = true;
     state->outputsChanged = true;
-    bool defer = false;
-    if (state->control && state->shapeWidth && stream_requested_fps_locked(state) > 30) {
+    bool defer = crossing;
+    if (state->control && state->shapeWidth && fps > 30) {
       bool hasStill = false;
       NSArray *current = stream_outputs(state->properties, &hasStill, false);
       uint32_t width = 0, height = 0;
       output_shape(current, &width, &height);
       uint64_t oldArea = (uint64_t)state->shapeWidth * state->shapeHeight;
       bool currentUHD = oldArea >= (uint64_t)3840 * 2160;
-      defer = currentUHD || (width && height && (uint64_t)width * height < oldArea);
+      defer = defer || currentUHD || (width && height && (uint64_t)width * height < oldArea);
     }
-    // Do not ask an outgoing UHD reader for 60 fps, even when the rate arrives before
-    // the smaller pool. A smaller non-UHD snapshot defers too. start_stream_at sends
-    // the deferred rate on the replacement socket.
+    // Do not run a new rate on an outgoing reader. start_stream_at sends the deferred
+    // rate and shape on the replacement socket, after either setter order.
     if (!defer) stream_send_fps_locked(state);
   }
   pthread_mutex_unlock(&state->lock);
@@ -775,6 +780,8 @@ static void pump(CFTypeRef stream, int fd, uint64_t session, CFStringRef port) {
           previous = outputs;
           outputs = [stream_outputs(state->properties, &state->hasStillOutput, false) retain];
           state->outputsChanged = false;
+          bool rateBoundary = state->rateBoundary;
+          state->rateBoundary = false;
           uint32_t width = 0, height = 0;
           output_shape(outputs, &width, &height);
           uint64_t oldArea = (uint64_t)state->shapeWidth * state->shapeHeight;
@@ -785,11 +792,12 @@ static void pump(CFTypeRef stream, int fd, uint64_t session, CFStringRef port) {
             // CameraOutputsTest starts the pump directly; production announces this at start.
             state->shapeWidth = width;
             state->shapeHeight = height;
-          } else if (width && height && (larger || smallerHighRate)) {
+          } else if (width && height && (larger || smallerHighRate || rateBoundary)) {
             // A larger recording consumer cannot be fed by scaling this connection's frames.
             // A smaller high-rate consumer also needs its own geometry: keeping a UHD reader
-            // would ask Camera2 for UHD60 after the guest selected 1080p60. At 30 fps, smaller
-            // data outputs continue to share the current source.
+            // would ask Camera2 for UHD60 after the guest selected 1080p60. A same-shape rate
+            // boundary reopens so Android can apply its saved still/video combination. At
+            // 30 fps, smaller data outputs continue to share the current source.
             // Fig sets the three output dictionaries separately. Until the startup set is
             // complete, discard rather than upscale; reopen only once start_stream can take
             // that same complete set.
@@ -800,6 +808,7 @@ static void pump(CFTypeRef stream, int fd, uint64_t session, CFStringRef port) {
             } else {
               discard = true;
               state->outputsChanged = true;  // retry as the remaining properties arrive
+              state->rateBoundary = rateBoundary;
             }
           }
         }

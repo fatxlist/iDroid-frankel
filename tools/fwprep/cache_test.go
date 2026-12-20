@@ -1752,7 +1752,7 @@ func TestCachePatchStampCannotBypassInterruptedInventory(t *testing.T) {
 	// The documented direct CLI path must invalidate the same stamp too. It does not
 	// write a new one; returning to A at boot performs an idempotent recovery pass.
 	setInventory("2.5")
-	if err := cacheCmd([]string{"-patch-only", dir}); err != nil {
+	if err := cacheCmd([]string{"-patch-only", dir + string(os.PathSeparator)}); err != nil {
 		t.Fatalf("direct patch-only: %v", err)
 	}
 	if _, err := os.Stat(stamp); !os.IsNotExist(err) {
@@ -1764,6 +1764,33 @@ func TestCachePatchStampCannotBypassInterruptedInventory(t *testing.T) {
 	}
 	if writes != 4 {
 		t.Fatalf("patch-only boot recovery was bypassed; stamp writes = %d", writes)
+	}
+
+	cryptexDir := filepath.Join(root, "private", "preboot", "Cryptexes", "OS",
+		"System", "Library", "Caches", "com.apple.dyld")
+	if err := os.MkdirAll(cryptexDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cacheData, err := os.ReadFile(filepath.Join(dir, "dyld_shared_cache_arm64e"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cryptexDir, "dyld_shared_cache_arm64e"), cacheData, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	setInventory("2.5")
+	if err := cacheCmd([]string{"-patch-only", cryptexDir + string(os.PathSeparator)}); err != nil {
+		t.Fatalf("Cryptex patch-only with trailing slash: %v", err)
+	}
+	if _, err := os.Stat(stamp); !os.IsNotExist(err) {
+		t.Fatalf("Cryptex trailing slash bypassed stamp invalidation: %v", err)
+	}
+	setInventory("3.2")
+	if err := refreshCachePatches(root); err != nil {
+		t.Fatalf("Cryptex boot after A-to-B-to-A: %v", err)
+	}
+	if writes != 5 {
+		t.Fatalf("Cryptex trailing-slash recovery was bypassed; stamp writes = %d", writes)
 	}
 	if got := preparedRootOfCacheDir(t.TempDir()); got != "" {
 		t.Fatalf("standalone cache was treated as a prepared root: %q", got)
@@ -1996,14 +2023,22 @@ func TestCameraPatchTransitions(t *testing.T) {
 	}
 	// Stop here, after applying the pending words but before recordCameraPatchState.
 
-	// Change the inventory again and stop before applying it. The cache still holds 3.2,
-	// so that actual form must survive as Prev even though the pending record said 3.2
-	// and its own Prev said 4.0. Otherwise the next restore cannot recognize the cache.
-	// Persist the simulated mmap writes so preparation reads the same cache contents.
+	// Change the inventory again after an interruption split the zoom literal between
+	// 3.2 and its previous 4.0 form. Preparation must retain that verified mixed range
+	// as Prev, or neither the next transition nor removal can recognize the cache.
+	cacheForm := append([]uint32(nil), interrupted[0x1BF2AA4DC].Curr...)
+	previousForm := interrupted[0x1BF2AA4DC].Prev
+	if len(cacheForm) < 8 || len(previousForm) < 8 {
+		t.Fatal("the zoom stub does not contain a split literal")
+	}
+	mixedForm := append([]uint32(nil), cacheForm...)
+	mixedForm[7] = previousForm[7]
+	le.PutUint32(b[slotOff+24:], mixedForm[6])
+	le.PutUint32(b[slotOff+28:], mixedForm[7])
+	// Persist the simulated mmap writes so preparation reads the same mixed contents.
 	if err := os.WriteFile(filepath.Join(dir, "dyld_shared_cache_arm64e"), b, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	cacheForm := append([]uint32(nil), interrupted[0x1BF2AA4DC].Curr...)
 	writeInventory(2.5)
 	selectCodePatches(dir)
 	state = cameraPatchTransitions(dir)
@@ -2011,10 +2046,10 @@ func TestCameraPatchTransitions(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, interrupted = readCameraPatchState(dir)
-	if got := interrupted[0x1BF2AA4DC].Prev; !slices.Equal(got, cacheForm) {
-		t.Fatalf("successive interruptions lost the cache's form: Prev = %#v, want %#v", got, cacheForm)
+	if got := interrupted[0x1BF2AA4DC].Prev; !slices.Equal(got, mixedForm) {
+		t.Fatalf("successive interruptions lost the mixed range: Prev = %#v, want %#v", got, mixedForm)
 	}
-	// Stop here too, before applying 2.5: the cache still holds 3.2.
+	// Stop here too, before applying 2.5: the cache still holds the verified mixture.
 
 	// The inventory goes away: every override returns to the firmware's own words. The 4K30
 	// getter alone stays at NO, as it is with no inventory at all, and alone in the state
@@ -2024,6 +2059,9 @@ func TestCameraPatchTransitions(t *testing.T) {
 	}
 	selectCodePatches(dir)
 	state = cameraPatchTransitions(dir)
+	// Simulate interruption after only the first original word of the restore. The
+	// unpatch must use its verified Orig to recover this original/generated mixture.
+	le.PutUint32(b[slotOff:], 0xD503201F)
 	if _, err := applyCodePatches(b); err != nil {
 		t.Fatalf("restore: %v", err)
 	}
