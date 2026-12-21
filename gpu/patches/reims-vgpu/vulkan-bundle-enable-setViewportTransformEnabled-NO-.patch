@@ -1,0 +1,629 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fatxlist <140213329+fatxlist@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 15:57:05 +0400
+Subject: [PATCH] vulkan,bundle: enable setViewportTransformEnabled:NO and
+ defer copied buffer syncs to draw/dispatch
+
+Signed-off-by: fatxlist <140213329+fatxlist@users.noreply.github.com>
+---
+ .../src/core/testkit/impls/encoders.rs        |   4 +-
+ .../src/rt_platform/compute.rs                |  73 ++++---
+ .../src/rt_platform/render.rs                 | 178 ++++++++----------
+ guest/bundle/src/RgfxCommandObjects.mm        |   7 +-
+ guest/bundle/tests/protocol_members.txt       |   2 +-
+ guest/bundle/tests/shell_tests.mm             |   2 +-
+ 6 files changed, 124 insertions(+), 142 deletions(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/core/testkit/impls/encoders.rs b/crates/reims-vgpu-vulkan/src/core/testkit/impls/encoders.rs
+index f15f8e739edfee99ef449dc1e2ab5a260e2b2b0e..7492aeabf7efaa68b83f27e70ba2c0cd3608f2db 100644
+--- a/crates/reims-vgpu-vulkan/src/core/testkit/impls/encoders.rs
++++ b/crates/reims-vgpu-vulkan/src/core/testkit/impls/encoders.rs
+@@ -809,8 +809,8 @@ pub(super) fn render_refusal(
+         | RenderCmd::SetStencilResolveTexture { texture, .. } => unbuilt_unless(texture.is_none()),
+         RenderCmd::SetLineWidth { line_width } => unbuilt_unless(line_width == 1.0),
+         RenderCmd::SetTessellationFactorScale { scale } => unbuilt_unless(scale == 1.0),
+-        RenderCmd::SetPrimitiveRestartEnabled { enabled, .. }
+-        | RenderCmd::SetViewportTransformEnabled { enabled } => unbuilt_unless(enabled),
++        RenderCmd::SetPrimitiveRestartEnabled { enabled, .. } => unbuilt_unless(enabled),
++        RenderCmd::SetViewportTransformEnabled { .. } => Ok(()),
+         RenderCmd::SetVertexAmplificationCount { view_mappings } => {
+             unbuilt_unless(view_mappings.len() <= 1)
+         }
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/compute.rs b/crates/reims-vgpu-vulkan/src/rt_platform/compute.rs
+index 66cc4c7d7cfde73269fd5e9160b885a02fd98fc0..b06f77fe8fc67b6c24c0749836d67d6c1bfc40d5 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/compute.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/compute.rs
+@@ -157,9 +157,17 @@ struct Open {
+     copied_buffers: ComputeCopiedBuffers,
+ }
+ 
++struct BoundCopied {
++    buffer: super::RtObj<super::RtBuffer>,
++    offset: u64,
++    read_from: u64,
++    write_from: u64,
++}
++
+ #[derive(Default)]
+ struct ComputeCopiedBuffers {
+-    slots: [Option<(super::RtObj<super::RtBuffer>, u64)>; 31],
++    slots: [Option<BoundCopied>; 31],
++    used_mask: u32,
+     write_mask: u32,
+ }
+ 
+@@ -169,7 +177,6 @@ impl ComputeCopiedBuffers {
+         index: u32,
+         buffer: Option<&super::RtObj<super::RtBuffer>>,
+         offset: u64,
+-        used: &Used,
+     ) {
+         let Some(slot) = self.slots.get_mut(index as usize) else {
+             return;
+@@ -181,39 +188,45 @@ impl ComputeCopiedBuffers {
+         let len = buffer.byte_length();
+         let start = offset.min(len);
+         match slot {
+-            Some((old, old_offset)) if old.id() == buffer.id() => {
+-                if start < *old_offset {
+-                    *old_offset = start;
+-                    used.buffer_ranges(buffer, false, std::iter::once(start..len));
+-                }
++            Some(old) if old.buffer.id() == buffer.id() => {
++                old.offset = start;
+             }
+             _ => {
+-                used.buffer_ranges(buffer, false, std::iter::once(start..len));
+-                *slot = Some((buffer.clone_ref(), start));
++                *slot = Some(BoundCopied {
++                    buffer: buffer.clone_ref(),
++                    offset: start,
++                    read_from: u64::MAX,
++                    write_from: u64::MAX,
++                });
+             }
+         }
+     }
+ 
+-    fn set_offset(&mut self, index: u32, offset: u64, used: &Used) {
+-        let Some(Some((buffer, old_offset))) = self.slots.get_mut(index as usize) else {
++    fn set_offset(&mut self, index: u32, offset: u64) {
++        let Some(Some(slot)) = self.slots.get_mut(index as usize) else {
+             return;
+         };
+-        let len = buffer.byte_length();
+-        let start = offset.min(len);
+-        if start < *old_offset {
+-            *old_offset = start;
+-            used.buffer_ranges(buffer, false, std::iter::once(start..len));
+-        }
++        let len = slot.buffer.byte_length();
++        slot.offset = offset.min(len);
+     }
+ 
+-    fn note_dispatch_writes(&self, used: &Used) {
+-        let mut mask = self.write_mask;
++    fn note_dispatch(&mut self, used: &Used) {
++        let mut mask = self.used_mask | self.write_mask;
+         while mask != 0 {
+             let index = mask.trailing_zeros() as usize;
+             mask &= mask - 1;
+-            if let Some(Some((buffer, min_off))) = self.slots.get(index) {
+-                let len = buffer.byte_length();
+-                used.buffer_ranges(buffer, true, std::iter::once((*min_off).min(len)..len));
++            if let Some(Some(slot)) = self.slots.get_mut(index) {
++                let len = slot.buffer.byte_length();
++                let start = slot.offset.min(len);
++                let writable = (self.write_mask & (1u32 << index)) != 0;
++                if writable && start < slot.write_from {
++                    used.buffer_ranges(&slot.buffer, true, std::iter::once(start..len));
++                    slot.write_from = start;
++                    slot.read_from = slot.read_from.min(start);
++                } else if !writable && start < slot.read_from {
++                    used.buffer_ranges(&slot.buffer, false, std::iter::once(start..len));
++                    slot.read_from = start;
++                }
+             }
+         }
+     }
+@@ -282,7 +295,7 @@ impl RtComputeEncoder {
+                 let dispatch = || e.dispatch_threadgroups(groups, threads);
+                 held(&self.fills, dispatch, unfilled_at_dispatch)
+                     .map_err(|refused| self.unmade(sel, refused))?;
+-                copied_buffers.note_dispatch_writes(self.kept.copies());
++                copied_buffers.note_dispatch(self.kept.copies());
+                 DIRECT_DISPATCHES.fetch_add(1, Ordering::Relaxed);
+             }
+             ComputeCmd::DispatchThreadgroupsIndirect {
+@@ -298,7 +311,7 @@ impl RtComputeEncoder {
+                     || e.dispatch_threadgroups_with_indirect_buffer(buffer.rt(), offset, threads);
+                 held(&self.fills, dispatch, unfilled_at_dispatch)
+                     .map_err(|refused| self.unmade(sel, refused))?;
+-                copied_buffers.note_dispatch_writes(self.kept.copies());
++                copied_buffers.note_dispatch(self.kept.copies());
+                 INDIRECT_DISPATCHES.fetch_add(1, Ordering::Relaxed);
+             }
+             ComputeCmd::DispatchThreads {
+@@ -311,7 +324,7 @@ impl RtComputeEncoder {
+                 let dispatch = || e.dispatch_threads(grid, threads);
+                 held(&self.fills, dispatch, unfilled_at_dispatch)
+                     .map_err(|refused| self.unmade(sel, refused))?;
+-                copied_buffers.note_dispatch_writes(self.kept.copies());
++                copied_buffers.note_dispatch(self.kept.copies());
+                 DIRECT_DISPATCHES.fetch_add(1, Ordering::Relaxed);
+             }
+             ComputeCmd::DispatchThreadsIndirect { .. } => {
+@@ -339,7 +352,7 @@ impl RtComputeEncoder {
+                 let slot = small(index)?;
+                 e.set_buffer_offset(offset, slot)?;
+                 if super::copied::any() {
+-                    copied_buffers.set_offset(slot, offset, self.kept.copies());
++                    copied_buffers.set_offset(slot, offset);
+                 }
+             }
+             ComputeCmd::SetBufferOffsetAttributeStride {
+@@ -350,7 +363,7 @@ impl RtComputeEncoder {
+                 let slot = small(index)?;
+                 e.set_buffer_offset_with_attribute_stride(offset, stride, slot)?;
+                 if super::copied::any() {
+-                    copied_buffers.set_offset(slot, offset, self.kept.copies());
++                    copied_buffers.set_offset(slot, offset);
+                 }
+             }
+             ComputeCmd::SetBuffersAttributeStrides {
+@@ -364,7 +377,7 @@ impl RtComputeEncoder {
+                 for (((buffer, &offset), &stride), index) in binds {
+                     e.set_buffer_with_attribute_stride(buffer.map(|b| b.rt()), offset, stride, index)?;
+                     if super::copied::any() {
+-                        copied_buffers.bind(index, *buffer, offset, self.kept.copies());
++                        copied_buffers.bind(index, *buffer, offset);
+                     }
+                 }
+             }
+@@ -377,7 +390,7 @@ impl RtComputeEncoder {
+                 for ((buffer, &offset), index) in buffers.iter().zip(offsets).zip(at) {
+                     e.set_buffer(buffer.map(|b| b.rt()), offset, index)?;
+                     if super::copied::any() {
+-                        copied_buffers.bind(index, *buffer, offset, self.kept.copies());
++                        copied_buffers.bind(index, *buffer, offset);
+                     }
+                 }
+             }
+@@ -385,12 +398,14 @@ impl RtComputeEncoder {
+                 let Some(state) = state else {
+                     *pipeline = None;
+                     *kernel = None;
++                    copied_buffers.used_mask = 0;
+                     copied_buffers.write_mask = 0;
+                     return Ok(());
+                 };
+                 e.set_compute_pipeline_state(state.rt())?;
+                 let id = state.id();
+                 if *pipeline != Some(id) {
++                    copied_buffers.used_mask = state.rt().used_buffer_mask();
+                     copied_buffers.write_mask = state.rt().writable_buffer_mask();
+                     self.kept.keep(id, || Box::new(state.clone_ref()));
+                     *pipeline = Some(id);
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/render.rs b/crates/reims-vgpu-vulkan/src/rt_platform/render.rs
+index c798ad55d1fd512c2715bf999f458fd23f5125bc..94c842ab83ee5987033023412e2e8033ba395b21 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/render.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/render.rs
+@@ -195,12 +195,20 @@ struct Open {
+     copied_buffers: CopiedBuffers,
+ }
+ 
+-/// Tracks copied buffers bound to vertex/fragment buffer slots (`0..31`) alongside the lowest
+-/// bound offset in this encoder so draws only sync/mark bytes from that offset onward.
++/// Tracks copied buffers bound to vertex/fragment buffer slots (`0..31`) so syncs are deferred
++/// from bind time to draw time and restricted to slots the active pipeline actually uses.
++struct BoundCopied {
++    buffer: RtObj<RtBuffer>,
++    offset: u64,
++    read_from: u64,
++    write_from: u64,
++}
++
+ #[derive(Default)]
+ struct CopiedBuffers {
+-    vertex: [Option<(RtObj<RtBuffer>, u64)>; 31],
+-    fragment: [Option<(RtObj<RtBuffer>, u64)>; 31],
++    vertex: [Option<BoundCopied>; 31],
++    fragment: [Option<BoundCopied>; 31],
++    used_masks: (u32, u32),
+     write_masks: (u32, u32),
+ }
+ 
+@@ -208,11 +216,10 @@ impl CopiedBuffers {
+     /// Record each bind as rt accepts it. A refused bind leaves the previous
+     /// buffer in the slot, including when a multi-buffer bind stops part way.
+     fn bind(
+-        slots: &mut [Option<(RtObj<RtBuffer>, u64)>; 31],
++        slots: &mut [Option<BoundCopied>; 31],
+         index: u32,
+         buffer: Option<&RtObj<RtBuffer>>,
+         offset: u64,
+-        used: &Used,
+     ) {
+         let Some(slot) = slots.get_mut(index as usize) else {
+             return;
+@@ -224,47 +231,49 @@ impl CopiedBuffers {
+         let len = buffer.byte_length();
+         let start = offset.min(len);
+         match slot {
+-            Some((old, old_offset)) if old.id() == buffer.id() => {
+-                if start < *old_offset {
+-                    *old_offset = start;
+-                    used.buffer_ranges(buffer, false, std::iter::once(start..len));
+-                }
++            Some(old) if old.buffer.id() == buffer.id() => {
++                old.offset = start;
+             }
+             _ => {
+-                used.buffer_ranges(buffer, false, std::iter::once(start..len));
+-                *slot = Some((buffer.clone_ref(), start));
++                *slot = Some(BoundCopied {
++                    buffer: buffer.clone_ref(),
++                    offset: start,
++                    read_from: u64::MAX,
++                    write_from: u64::MAX,
++                });
+             }
+         }
+     }
+ 
+-    fn set_offset(
+-        slots: &mut [Option<(RtObj<RtBuffer>, u64)>; 31],
+-        index: u32,
+-        offset: u64,
+-        used: &Used,
+-    ) {
+-        let Some(Some((buffer, old_offset))) = slots.get_mut(index as usize) else {
++    fn set_offset(slots: &mut [Option<BoundCopied>; 31], index: u32, offset: u64) {
++        let Some(Some(slot)) = slots.get_mut(index as usize) else {
+             return;
+         };
+-        let len = buffer.byte_length();
+-        let start = offset.min(len);
+-        if start < *old_offset {
+-            *old_offset = start;
+-            used.buffer_ranges(buffer, false, std::iter::once(start..len));
+-        }
++        let len = slot.buffer.byte_length();
++        slot.offset = offset.min(len);
+     }
+ 
+-    fn note_draw_writes(&self, used: &Used) {
+-        for (slots, mut mask) in [
+-            (&self.vertex, self.write_masks.0),
+-            (&self.fragment, self.write_masks.1),
++    fn note_draw(&mut self, used: &Used) {
++        for (slots, used_mask, write_mask) in [
++            (&mut self.vertex, self.used_masks.0, self.write_masks.0),
++            (&mut self.fragment, self.used_masks.1, self.write_masks.1),
+         ] {
++            let mut mask = used_mask | write_mask;
+             while mask != 0 {
+                 let index = mask.trailing_zeros() as usize;
+                 mask &= mask - 1;
+-                if let Some(Some((buffer, min_off))) = slots.get(index) {
+-                    let len = buffer.byte_length();
+-                    used.buffer_ranges(buffer, true, std::iter::once((*min_off).min(len)..len));
++                if let Some(Some(slot)) = slots.get_mut(index) {
++                    let len = slot.buffer.byte_length();
++                    let start = slot.offset.min(len);
++                    let writable = (write_mask & (1u32 << index)) != 0;
++                    if writable && start < slot.write_from {
++                        used.buffer_ranges(&slot.buffer, true, std::iter::once(start..len));
++                        slot.write_from = start;
++                        slot.read_from = slot.read_from.min(start);
++                    } else if !writable && start < slot.read_from {
++                        used.buffer_ranges(&slot.buffer, false, std::iter::once(start..len));
++                        slot.read_from = start;
++                    }
+                 }
+             }
+         }
+@@ -272,10 +281,15 @@ impl CopiedBuffers {
+ 
+     /// Conservatively marks all currently bound copied buffers writable (e.g. for indirect
+     /// command buffer executions that may switch pipelines internally).
+-    fn note_all_writes(&self, used: &Used) {
+-        for (b, min_off) in self.vertex.iter().chain(self.fragment.iter()).flatten() {
+-            let len = b.byte_length();
+-            used.buffer_ranges(b, true, std::iter::once((*min_off).min(len)..len));
++    fn note_all_writes(&mut self, used: &Used) {
++        for slot in self.vertex.iter_mut().chain(self.fragment.iter_mut()).flatten() {
++            let len = slot.buffer.byte_length();
++            let start = slot.offset.min(len);
++            if start < slot.write_from {
++                used.buffer_ranges(&slot.buffer, true, std::iter::once(start..len));
++                slot.write_from = start;
++                slot.read_from = slot.read_from.min(start);
++            }
+         }
+     }
+ }
+@@ -657,7 +671,9 @@ impl RtRenderEncoder {
+             }
+             RenderCmd::SetTessellationFactorScale { .. } => {}
+             RenderCmd::SetPrimitiveRestartEnabled { enabled, .. } => unbuilt_unless(enabled)?,
+-            RenderCmd::SetViewportTransformEnabled { enabled } => unbuilt_unless(enabled)?,
++            RenderCmd::SetViewportTransformEnabled { enabled } => {
++                e.set_viewport_transform_enabled(enabled);
++            }
+             RenderCmd::SetVertexAmplificationCount { view_mappings } => {
+                 unbuilt_unless(view_mappings.len() <= 1)?;
+             }
+@@ -771,6 +787,7 @@ impl RtRenderEncoder {
+             RenderCmd::SetRenderPipelineState { pipeline_state } => {
+                 let Some(state) = pipeline_state else {
+                     *pipeline = None;
++                    copied_buffers.used_masks = (0, 0);
+                     copied_buffers.write_masks = (0, 0);
+                     seen.state = None;
+                     return Ok(());
+@@ -779,6 +796,7 @@ impl RtRenderEncoder {
+                 let id = state.id();
+                 if *pipeline != Some(id) {
+                     // The first copied buffer may be created after the pipeline was set.
++                    copied_buffers.used_masks = state.rt().used_buffer_masks();
+                     copied_buffers.write_masks = state.rt().writable_buffer_masks();
+                     self.kept.keep(id, || Box::new(state.clone_ref()));
+                     *pipeline = Some(id);
+@@ -813,13 +831,7 @@ impl RtRenderEncoder {
+             } => {
+                 let index = small(index)?;
+                 e.set_vertex_buffer(buffer.map(|b| b.rt()), offset, index)?;
+-                CopiedBuffers::bind(
+-                    &mut copied_buffers.vertex,
+-                    index,
+-                    buffer,
+-                    offset,
+-                    self.kept.copies(),
+-                );
++                CopiedBuffers::bind(&mut copied_buffers.vertex, index, buffer, offset);
+             }
+             RenderCmd::SetFragmentBuffer {
+                 buffer,
+@@ -828,23 +840,12 @@ impl RtRenderEncoder {
+             } => {
+                 let index = small(index)?;
+                 e.set_fragment_buffer(buffer.map(|b| b.rt()), offset, index)?;
+-                CopiedBuffers::bind(
+-                    &mut copied_buffers.fragment,
+-                    index,
+-                    buffer,
+-                    offset,
+-                    self.kept.copies(),
+-                );
++                CopiedBuffers::bind(&mut copied_buffers.fragment, index, buffer, offset);
+             }
+             RenderCmd::SetVertexBufferOffset { offset, index } => {
+                 let index = small(index)?;
+                 e.set_vertex_buffer_offset(offset, index)?;
+-                CopiedBuffers::set_offset(
+-                    &mut copied_buffers.vertex,
+-                    index,
+-                    offset,
+-                    self.kept.copies(),
+-                );
++                CopiedBuffers::set_offset(&mut copied_buffers.vertex, index, offset);
+             }
+             RenderCmd::SetVertexBufferOffsetAttributeStride {
+                 offset,
+@@ -853,22 +854,12 @@ impl RtRenderEncoder {
+             } => {
+                 let index = small(index)?;
+                 e.set_vertex_buffer_offset_with_attribute_stride(offset, stride, index)?;
+-                CopiedBuffers::set_offset(
+-                    &mut copied_buffers.vertex,
+-                    index,
+-                    offset,
+-                    self.kept.copies(),
+-                );
++                CopiedBuffers::set_offset(&mut copied_buffers.vertex, index, offset);
+             }
+             RenderCmd::SetFragmentBufferOffset { offset, index } => {
+                 let index = small(index)?;
+                 e.set_fragment_buffer_offset(offset, index)?;
+-                CopiedBuffers::set_offset(
+-                    &mut copied_buffers.fragment,
+-                    index,
+-                    offset,
+-                    self.kept.copies(),
+-                );
++                CopiedBuffers::set_offset(&mut copied_buffers.fragment, index, offset);
+             }
+             RenderCmd::SetVertexBuffers {
+                 buffers,
+@@ -878,13 +869,7 @@ impl RtRenderEncoder {
+                 let at = slots(range, &[buffers.len(), offsets.len()])?;
+                 for ((buffer, &offset), index) in buffers.iter().zip(offsets).zip(at) {
+                     e.set_vertex_buffer(buffer.map(|b| b.rt()), offset, index)?;
+-                    CopiedBuffers::bind(
+-                        &mut copied_buffers.vertex,
+-                        index,
+-                        *buffer,
+-                        offset,
+-                        self.kept.copies(),
+-                    );
++                    CopiedBuffers::bind(&mut copied_buffers.vertex, index, *buffer, offset);
+                 }
+             }
+             RenderCmd::SetVertexBuffersAttributeStrides {
+@@ -902,13 +887,7 @@ impl RtRenderEncoder {
+                         stride,
+                         index,
+                     )?;
+-                    CopiedBuffers::bind(
+-                        &mut copied_buffers.vertex,
+-                        index,
+-                        *buffer,
+-                        offset,
+-                        self.kept.copies(),
+-                    );
++                    CopiedBuffers::bind(&mut copied_buffers.vertex, index, *buffer, offset);
+                 }
+             }
+             RenderCmd::SetFragmentBuffers {
+@@ -919,13 +898,7 @@ impl RtRenderEncoder {
+                 let at = slots(range, &[buffers.len(), offsets.len()])?;
+                 for ((buffer, &offset), index) in buffers.iter().zip(offsets).zip(at) {
+                     e.set_fragment_buffer(buffer.map(|b| b.rt()), offset, index)?;
+-                    CopiedBuffers::bind(
+-                        &mut copied_buffers.fragment,
+-                        index,
+-                        *buffer,
+-                        offset,
+-                        self.kept.copies(),
+-                    );
++                    CopiedBuffers::bind(&mut copied_buffers.fragment, index, *buffer, offset);
+                 }
+             }
+             RenderCmd::SetFragmentTexture { texture, index } => {
+@@ -1276,7 +1249,7 @@ fn scissor(r: MtlScissorRect) -> rt::ScissorRect {
+ /// index, indirect and tessellation factor buffers are only read. Texture
+ /// bindings go through [`Kept::used`], pass attachments through
+ /// [`super::PassFields::note_copies`].
+-fn note_copies(copied_buffers: &CopiedBuffers, used: &Used, cmd: &RenderCmd<'_, RtPlatform>) {
++fn note_copies(copied_buffers: &mut CopiedBuffers, used: &Used, cmd: &RenderCmd<'_, RtPlatform>) {
+     if !super::copied::any() {
+         return;
+     }
+@@ -1290,7 +1263,7 @@ fn note_copies(copied_buffers: &CopiedBuffers, used: &Used, cmd: &RenderCmd<'_,
+             patch_index_buffer.iter().for_each(|b| used.buffer_read(b));
+             used.buffer_read(control_point_index_buffer);
+             used.buffer_read(indirect_buffer);
+-            copied_buffers.note_draw_writes(used);
++            copied_buffers.note_draw(used);
+         }
+         RenderCmd::DrawIndexedPatches {
+             patch_index_buffer,
+@@ -1299,7 +1272,7 @@ fn note_copies(copied_buffers: &CopiedBuffers, used: &Used, cmd: &RenderCmd<'_,
+         } => {
+             patch_index_buffer.iter().for_each(|b| used.buffer_read(b));
+             used.buffer_read(control_point_index_buffer);
+-            copied_buffers.note_draw_writes(used);
++            copied_buffers.note_draw(used);
+         }
+         RenderCmd::DrawIndexedPrimitivesIndirect {
+             index_buffer,
+@@ -1315,7 +1288,7 @@ fn note_copies(copied_buffers: &CopiedBuffers, used: &Used, cmd: &RenderCmd<'_,
+             let ind_start = (*indirect_buffer_offset).min(ind_len);
+             let ind_end = ind_start.saturating_add(20).min(ind_len);
+             used.buffer_ranges(indirect_buffer, false, std::iter::once(ind_start..ind_end));
+-            copied_buffers.note_draw_writes(used);
++            copied_buffers.note_draw(used);
+         }
+         RenderCmd::DrawPatchesIndirect {
+             patch_index_buffer,
+@@ -1324,14 +1297,14 @@ fn note_copies(copied_buffers: &CopiedBuffers, used: &Used, cmd: &RenderCmd<'_,
+         } => {
+             patch_index_buffer.iter().for_each(|b| used.buffer_read(b));
+             used.buffer_read(indirect_buffer);
+-            copied_buffers.note_draw_writes(used);
++            copied_buffers.note_draw(used);
+         }
+         RenderCmd::DrawPatches {
+             patch_index_buffer: buffer,
+             ..
+         } => {
+             buffer.iter().for_each(|b| used.buffer_read(b));
+-            copied_buffers.note_draw_writes(used);
++            copied_buffers.note_draw(used);
+         }
+         RenderCmd::SetTessellationFactorBuffer { buffer, .. } => {
+             buffer.iter().for_each(|b| used.buffer_read(b));
+@@ -1362,7 +1335,7 @@ fn note_copies(copied_buffers: &CopiedBuffers, used: &Used, cmd: &RenderCmd<'_,
+             let start = (*index_buffer_offset).min(buf_len);
+             let end = start.saturating_add(index_count.saturating_mul(stride)).min(buf_len);
+             used.buffer_ranges(buffer, false, std::iter::once(start..end));
+-            copied_buffers.note_draw_writes(used);
++            copied_buffers.note_draw(used);
+         }
+         RenderCmd::DrawPrimitivesIndirect {
+             indirect_buffer: buffer,
+@@ -1373,7 +1346,7 @@ fn note_copies(copied_buffers: &CopiedBuffers, used: &Used, cmd: &RenderCmd<'_,
+             let start = (*indirect_buffer_offset).min(buf_len);
+             let end = start.saturating_add(16).min(buf_len);
+             used.buffer_ranges(buffer, false, std::iter::once(start..end));
+-            copied_buffers.note_draw_writes(used);
++            copied_buffers.note_draw(used);
+         }
+         RenderCmd::ExecuteCommandsIndirect {
+             indirect_range_buffer: buffer,
+@@ -1391,7 +1364,7 @@ fn note_copies(copied_buffers: &CopiedBuffers, used: &Used, cmd: &RenderCmd<'_,
+         | RenderCmd::DrawMeshThreadgroups { .. }
+         | RenderCmd::DrawMeshThreadgroupsIndirect { .. }
+         | RenderCmd::DrawMeshThreads { .. } => {
+-            copied_buffers.note_draw_writes(used);
++            copied_buffers.note_draw(used);
+         }
+         RenderCmd::UseHeaps { heaps } | RenderCmd::UseHeapsStages { heaps, .. } => {
+             heaps.iter().flatten().for_each(|h| used.heap(h));
+@@ -1513,9 +1486,8 @@ impl RtObj<RtRenderEncoder> {
+                         index,
+                         draw.buffer,
+                         draw.offset,
+-                        used,
+                     );
+-                    copied_buffers.note_draw_writes(used);
++                    copied_buffers.note_draw(used);
+                 }
+                 Ok(())
+             });
+@@ -1562,7 +1534,7 @@ impl RenderEncoder<RtPlatform> for RtObj<RtRenderEncoder> {
+             let ending = matches!(cmd, RenderCmd::EndEncoding);
+             let held = self.open.lock();
+             let mut open = held.borrow_mut();
+-            note_copies(&open.copied_buffers, self.kept.copies(), &cmd);
++            note_copies(&mut open.copied_buffers, self.kept.copies(), &cmd);
+             if let Some(names) = open.naming.names() {
+                 note_names(names, &cmd);
+             }
+diff --git a/guest/bundle/src/RgfxCommandObjects.mm b/guest/bundle/src/RgfxCommandObjects.mm
+index 0ecad282b9c7b943bca847ec1b30bb16a0343d9f..7c724fea77fd0a9dc8b48276b1213c2085a4e915 100644
+--- a/guest/bundle/src/RgfxCommandObjects.mm
++++ b/guest/bundle/src/RgfxCommandObjects.mm
+@@ -4569,14 +4569,9 @@ RGFX_LOG_UNRECOGNIZED
+ {
+ 	_enc->renderSetDepthStencilState(rgfxNamed(_enc, depthStencilState));
+ }
+-// cameracaptured sends this SPI on iOS (#2825). The Vulkan host accepts the
+-// normal transform only. Sending NO would refuse the entire command buffer.
+ - (void)setViewportTransformEnabled:(BOOL)enabled
+ {
+-	if (enabled)
+-		_enc->renderSetViewportTransformEnabled(true);
+-	else
+-		RGFX_UNSUPPORTED("disabling the viewport transform");
++	_enc->renderSetViewportTransformEnabled(enabled != NO);
+ }
+ 
+ // cameracaptured sends this SPI on iOS. Forward the reference value over the
+diff --git a/guest/bundle/tests/protocol_members.txt b/guest/bundle/tests/protocol_members.txt
+index 735ade61e1a548e971b398a0e1b423dd4df9fcad..68bb355a05952fe177b75f9cdf2288f70b9dd72b 100644
+--- a/guest/bundle/tests/protocol_members.txt
++++ b/guest/bundle/tests/protocol_members.txt
+@@ -1811,7 +1811,7 @@ setTransformFeedbackState: absent %spi-neither
+ setTriangleFrontFillMode:backFillMode: absent %spi-neither
+ setVertexAmplificationMode:value: unsupported a vertex amplification mode
+ setVertexSamplerState:lodMinClamp:lodMaxClamp:lodBias:atIndex: absent %spi-neither
+-setViewportTransformEnabled: partial disabling the viewport transform
++setViewportTransformEnabled: full
+ useResidencySet: partial %x86-residency
+ useResidencySets:count: partial %x86-residency
+ useResourceGroup:usage:stages: absent %spi-neither
+diff --git a/guest/bundle/tests/shell_tests.mm b/guest/bundle/tests/shell_tests.mm
+index 983a081cac9a00d08908ae87873b66899a7d955c..dfef2cd6906cb0c66dcc1b15c9f56d497328dd79 100644
+--- a/guest/bundle/tests/shell_tests.mm
++++ b/guest/bundle/tests/shell_tests.mm
+@@ -12242,7 +12242,7 @@ void test_command_graph()
+ 	CHECK([renc respondsToSelector:transform]);
+ 	auto setTransform = (void (*)(id, SEL, BOOL))objc_msgSend;
+ 	setTransform(renc, transform, NO);
+-	CHECK(RgfxUnsupportedWasLogged([renc class], transform));
++	CHECK(!RgfxUnsupportedWasLogged([renc class], transform));
+ 	setTransform(renc, transform, YES);
+ 	SEL alphaTest = NSSelectorFromString(@"setAlphaTestReferenceValue:");
+ 	CHECK([renc respondsToSelector:alphaTest]);

@@ -1,0 +1,674 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fatxlist <140213329+fatxlist@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 15:57:03 +0400
+Subject: [PATCH] render,runtime: support viewport_transform_disabled and
+ expose used_buffer_mask(s)
+
+Signed-off-by: fatxlist <140213329+fatxlist@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/encoder.rs    |   1 +
+ crates/metal2vulkan-runtime/src/pipeline.rs   |  19 +++
+ crates/metal2vulkan-runtime/src/render.rs     | 123 +++++++++++++++++-
+ .../src/render_encoder.rs                     |  84 ++++++++++--
+ crates/metal2vulkan/src/cache/codec.rs        |   1 +
+ crates/metal2vulkan/src/cache/mod.rs          |   9 +-
+ crates/metal2vulkan/src/lower/push.rs         |   2 +
+ crates/metal2vulkan/src/lower/select.rs       |   1 +
+ crates/metal2vulkan/src/lower/stage_io/mod.rs |  36 +++++
+ .../metal2vulkan/src/lower/stage_io/plan.rs   |  14 ++
+ .../metal2vulkan/src/pipeline/lower_inputs.rs |   3 +
+ crates/metal2vulkan/src/pipeline/sym.rs       |   4 +
+ 12 files changed, 280 insertions(+), 17 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/encoder.rs b/crates/metal2vulkan-runtime/src/encoder.rs
+index 63001483f85b19622857f6d7dc76c3802206a84e..1c74b73161671c4e262e9b487c156dd6ebf9db88 100644
+--- a/crates/metal2vulkan-runtime/src/encoder.rs
++++ b/crates/metal2vulkan-runtime/src/encoder.rs
+@@ -2307,6 +2307,7 @@ impl Parameters {
+                 | FieldValue::RenderTargetArrayLength
+                 | FieldValue::ViewportCount
+                 | FieldValue::DepthRangeFold
++                | FieldValue::ViewportTransformDisabled
+                 | FieldValue::IndirectRange
+                 | FieldValue::IndirectSequence
+                 | FieldValue::IndirectBase
+diff --git a/crates/metal2vulkan-runtime/src/pipeline.rs b/crates/metal2vulkan-runtime/src/pipeline.rs
+index ea141ca509b3c19944c48180acfa07d98540917e..b8a380a80700fdfcc6bda1ec6f93023b35024a8d 100644
+--- a/crates/metal2vulkan-runtime/src/pipeline.rs
++++ b/crates/metal2vulkan-runtime/src/pipeline.rs
+@@ -1119,6 +1119,9 @@ pub(crate) enum FieldValue {
+     /// near, which a depth range twin's vertex function folds into its position
+     /// (`PushField::DepthRangeFold`, `crate::RenderPipelineState::folded`).
+     DepthRangeFold,
++    /// Two `f32`s: `2.0 / fb_w` and `2.0 / fb_h`, mapping window-space `[[position]]` back to
++    /// NDC when `setViewportTransformEnabled:NO` is active.
++    ViewportTransformDisabled,
+     /// A `u64`: the address of the execution range the vertex function of a state made for
+     /// indirect command buffers tests its command against (`PushField::IndirectRange`): the
+     /// ring's range of every command (`Ring::whole`) for a direct draw and an execution over a
+@@ -2468,6 +2471,22 @@ impl ComputePipelineState {
+         mask
+     }
+ 
++    /// Bitmask of buffer slots (`0..31`) the kernel may read or write, or `u32::MAX` if it
++    /// accesses unbound addresses.
++    pub fn used_buffer_mask(&self) -> u32 {
++        let interface = &self.inner.compiled.whole.interface;
++        if interface.reads_unbound || interface.writes_unbound {
++            return u32::MAX;
++        }
++        let mut mask = 0u32;
++        for &(slot, _) in &interface.buffers {
++            if slot < 32 {
++                mask |= 1u32 << slot;
++            }
++        }
++        mask
++    }
++
+     /// No Metal counterpart: the consumer's tag for the state, which a lost device's fault report
+     /// names it by among the states a command buffer set
+     /// ([`RecentCommandBuffer`](crate::RecentCommandBuffer)), read as an encoder sets the state;
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index c05dbc76a7734d28a00b8e76c569f6d86ad15f3b..96ed8acbb957ea69cc7eb31ce29b70fcea4e3dc8 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -198,6 +198,10 @@ pub(crate) struct RenderInner {
+     /// The state of the content's depth range twin ([`RenderPipelineState::folded`]), made at the
+     /// state's first draw that needs it.
+     folded: OnceLock<RenderPipelineState>,
++    /// The state of the content's disabled-viewport-transform twin
++    /// ([`RenderPipelineState::without_viewport_transform`]), made at the first draw with
++    /// `setViewportTransformEnabled:NO`.
++    no_viewport: OnceLock<RenderPipelineState>,
+     /// The states of this state's contents for a pass or for its draws
+     /// ([`RenderPipelineState::for_pass`], [`RenderPipelineState::for_draws`]), each under what it
+     /// was made for: the last [`MEMO_ENTRIES`](crate::kernel_map::MEMO_ENTRIES) taken, so a state
+@@ -612,6 +616,9 @@ pub(crate) struct RenderCompiled {
+     /// that needs it and held as long as the content: no map of its own keeps it. Or the
+     /// translator's refusal of it, which every later such draw answers without lowering again.
+     twin: OnceLock<Result<Arc<RenderCompiled>, metal2vulkan::error::Error>>,
++    /// The content's disabled-viewport-transform twin, made at the first draw with
++    /// `setViewportTransformEnabled:NO`.
++    no_viewport_twin: OnceLock<Result<Arc<RenderCompiled>, metal2vulkan::error::Error>>,
+ }
+ 
+ /// What a render content is made for beside its descriptor ([`RenderCompiled`]'s `content`): the
+@@ -1528,6 +1535,7 @@ impl crate::Device {
+                 numbered,
+                 descriptor: None,
+                 folded: OnceLock::new(),
++                no_viewport: OnceLock::new(),
+                 taken: Mutex::default(),
+             }),
+         })
+@@ -1604,7 +1612,7 @@ impl crate::Device {
+                                 core,
+                                 descriptor,
+                                 &made_for,
+-                                (false, true),
++                                (false, false, true),
+                                 &budget,
+                             )?;
+                             (lowered, None, lowerings, false)
+@@ -1616,7 +1624,7 @@ impl crate::Device {
+                             if let Some(bare) = bare {
+                                 return Ok(bare);
+                             }
+-                            let inputs = (false, false);
++                            let inputs = (false, false, false);
+                             let (bare, made) =
+                                 lowered_content(core, descriptor, &made_for, inputs, &budget)?;
+                             (lowerings.bare, bared) = (made.fragment, true);
+@@ -1649,6 +1657,7 @@ impl crate::Device {
+                 numbered,
+                 descriptor: Some(descriptor.clone()),
+                 folded: OnceLock::new(),
++                no_viewport: OnceLock::new(),
+                 taken: Mutex::default(),
+             }),
+         })
+@@ -1999,6 +2008,9 @@ fn draws(
+                 // The viewport's depth range, which a depth range twin's vertex function folds
+                 // into its position.
+                 PushField::DepthRangeFold if at == VERTEX => FieldValue::DepthRangeFold,
++                PushField::ViewportTransformDisabled if at == VERTEX => {
++                    FieldValue::ViewportTransformDisabled
++                }
+                 // An object or mesh function's region: its draw's threadgroup size, and the object
+                 // function's threads per grid and partial flag where its draw states them.
+                 PushField::DispatchRegion if at == OBJECT || at == MESH => {
+@@ -2407,12 +2419,13 @@ fn lowered_content(
+     core: &Core,
+     descriptor: &RenderPipelineDescriptor,
+     (arrays, words, aliases, chroma): &MadeFor,
+-    (fold, inputs): (bool, bool),
++    (fold, no_viewport, inputs): (bool, bool, bool),
+     budget: &Budget,
+ ) -> Result<(RenderPipelineDescriptor, Lowerings), Error> {
+     let entries = &core.entries;
+     let mut variant = VariantKey::new();
+     variant.depth_range_fold = fold;
++    variant.viewport_transform_disabled = no_viewport;
+     variant.input_attachments = inputs && !core.feedback_loop;
+     variant.tile_image_attachments = match descriptor.raster_sample_count > 1 {
+         true => core.tile_image_multisampled,
+@@ -2902,6 +2915,7 @@ impl RenderCompiled {
+             id: CONTENT_IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+             content: content.made_for,
+             twin: OnceLock::new(),
++            no_viewport_twin: OnceLock::new(),
+             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+             meeting: Meeting::default(),
+             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+@@ -3000,7 +3014,7 @@ impl RenderCompiled {
+         let made = (|| {
+             let budget = Budget::standard();
+             let lower =
+-                |inputs| lowered_content(core, descriptor, &self.content, (true, inputs), &budget);
++                |inputs| lowered_content(core, descriptor, &self.content, (true, false, inputs), &budget);
+             let (lowered, _) = lower(true)?;
+             RenderCompiled::of(core, &lowered, self.content.clone(), &budget, || {
+                 Ok(lower(false)?.0)
+@@ -3022,6 +3036,40 @@ impl RenderCompiled {
+         answer(self.twin.get_or_init(|| made))
+     }
+ 
++    /// Lowered twin of this content with `viewport_transform_disabled` set on the vertex stage.
++    fn no_viewport_twin(
++        &self,
++        descriptor: &RenderPipelineDescriptor,
++    ) -> Result<Arc<RenderCompiled>, Error> {
++        let answer = |twin: &Result<Arc<RenderCompiled>, metal2vulkan::error::Error>| match twin {
++            Ok(twin) => Ok(Arc::clone(twin)),
++            Err(error) => Err(Error::translation(error.clone())),
++        };
++        if let Some(twin) = self.no_viewport_twin.get() {
++            return answer(twin);
++        }
++        let core = &self.core;
++        let began = host_time();
++        let made = (|| {
++            let budget = Budget::standard();
++            let lower =
++                |inputs| lowered_content(core, descriptor, &self.content, (false, true, inputs), &budget);
++            let (lowered, _) = lower(true)?;
++            RenderCompiled::of(core, &lowered, self.content.clone(), &budget, || {
++                Ok(lower(false)?.0)
++            })
++        })();
++        let nanos = host_time().saturating_sub(began);
++        core.counters.render_content_made(nanos);
++        (core.counters).translation_at_encode(nanos);
++        let made = match made {
++            Ok(made) => Ok(Arc::new(made)),
++            Err(Error::Translation { error, .. }) => Err(error),
++            Err(error) => return Err(error),
++        };
++        answer(self.no_viewport_twin.get_or_init(|| made))
++    }
++
+     /// Whether the fragment function may read `[[position]]`'s z or w (`reads_position_depth`),
+     /// where a viewport's depth range past `[0, 1]` shows
+     /// ([`RenderCommandEncoder::set_viewport`](crate::RenderCommandEncoder::set_viewport)).
+@@ -4029,12 +4077,57 @@ impl RenderPipelineState {
+                 numbered,
+                 descriptor: Some(descriptor.clone()),
+                 folded: OnceLock::new(),
++                no_viewport: OnceLock::new(),
+                 taken: Mutex::default(),
+             }),
+         };
+         Ok(self.inner.folded.get_or_init(|| state).clone())
+     }
+ 
++    /// Variant of this pipeline state lowered with `viewport_transform_disabled` for draws under
++    /// `setViewportTransformEnabled:NO`.
++    pub(crate) fn without_viewport_transform(&self) -> Result<RenderPipelineState, Error> {
++        if let Some(state) = self.inner.no_viewport.get() {
++            return Ok(state.clone());
++        }
++        let viewport = || {
++            Error::Unsupported(Gap::Draw {
++                kind: crate::DrawKind::Viewport,
++            })
++        };
++        let Some(descriptor) = &self.inner.descriptor else {
++            return Err(viewport());
++        };
++        if !self.lowered_stages()[VERTEX] {
++            return Err(viewport());
++        }
++        let compiled = &self.inner.compiled;
++        let twin = compiled.no_viewport_twin(descriptor)?;
++        let ids = &self.inner.numbered.ids;
++        let numbered = number_samplers(
++            &compiled.core,
++            twin.numbered.clone(),
++            &twin.constexprs,
++            |samplers| match samplers == compiled.numbered.as_slice() {
++                true => Ok(ids.clone()),
++                false => Err(viewport()),
++            },
++            constexpr_unstated,
++        )?;
++        let state = RenderPipelineState {
++            inner: Arc::new(RenderInner {
++                compiled: twin,
++                tag: AtomicU64::new(0),
++                numbered,
++                descriptor: Some(descriptor.clone()),
++                folded: OnceLock::new(),
++                no_viewport: OnceLock::new(),
++                taken: Mutex::default(),
++            }),
++        };
++        Ok(self.inner.no_viewport.get_or_init(|| state).clone())
++    }
++
+     /// Whether the state lowers every function it has from its AIR again for a content of its
+     /// draws ([`for_draws`](Self::for_draws)): a render pipeline descriptor's, none of whose
+     /// functions the consumer compiled. Not a mesh state's.
+@@ -4316,6 +4409,28 @@ impl RenderPipelineState {
+         (masks[VERTEX], masks[FRAGMENT])
+     }
+ 
++    /// No Metal counterpart: bitmasks `(vertex, fragment)` of buffer slots (`0..31`) that draws
++    /// with this pipeline may read or write. Returns `(u32::MAX, u32::MAX)` if any shader accesses
++    /// an unbound address or uses a mesh pipeline.
++    pub fn used_buffer_masks(&self) -> (u32, u32) {
++        let draws = &self.inner.compiled.draws;
++        if draws.reads_unbound || draws.writes_unbound || self.inner.compiled.mesh.is_some() {
++            return (u32::MAX, u32::MAX);
++        }
++        let mut masks = [0u32; 2];
++        for &(table, slot, _) in &draws.buffers {
++            if table < 2 && slot < 32 {
++                masks[table] |= 1u32 << slot;
++            }
++        }
++        for b in &draws.bindings {
++            if b.index < 32 {
++                masks[VERTEX] |= 1u32 << b.index;
++            }
++        }
++        (masks[VERTEX], masks[FRAGMENT])
++    }
++
+     /// `maxTotalThreadsPerObjectThreadgroup`: a mesh state's object stage's maximum by Metal's
+     /// rule (the threads of the descriptor's required size, else its maximum, else the object
+     /// function's `[[max_total_threads_per_threadgroup(n)]]`, else 1024, as an M3 recorded them;
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 3184f5b90dce0066f3fefa71053da3af94a081ea..476c0610332819575e4caeba9efaf4b2009387cf 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -1015,6 +1015,10 @@ pub struct RenderCommandEncoder {
+     chroma: Chroma,
+     /// Whether `pipeline` is a depth range twin's state ([`RenderPipelineState::folded`]).
+     folded: bool,
++    /// Whether `setViewportTransformEnabled:` is currently enabled (default `true`).
++    viewport_transform_enabled: bool,
++    /// Whether `pipeline` is a disabled-viewport-transform twin.
++    no_viewport_bound: bool,
+     /// The tessellation factor buffer and its offset, borrowed likewise.
+     factors: Option<(Lent<Buffer>, u64)>,
+     /// The addresses of the patch index buffer and the control-point index buffer the push bytes
+@@ -1193,6 +1197,8 @@ impl CommandBuffer {
+                     aliases: Aliases::default(),
+                     chroma: Chroma::default(),
+                     folded: false,
++                    viewport_transform_enabled: true,
++                    no_viewport_bound: false,
+                     factors: None,
+                     patch_indices: [0; 2],
+                     renders_into: false,
+@@ -1842,6 +1848,7 @@ impl RenderCommandEncoder {
+         self.aliases = Aliases::default();
+         self.chroma = Chroma::default();
+         self.folded = false;
++        self.no_viewport_bound = false;
+         self.route_draws();
+         self.changed();
+     }
+@@ -1864,6 +1871,13 @@ impl RenderCommandEncoder {
+         let Some(compiled) = self.base.as_ref().map(|state| &state.inner.compiled) else {
+             return (None, false);
+         };
++        if !self.viewport_transform_enabled {
++            return if compiled.mesh.is_some() {
++                (Some(DrawKind::Viewport), false)
++            } else {
++                (None, false)
++            };
++        }
+         let selects = compiled.draws.selects_viewport;
+         let past = match selects {
+             true => self.depths.any,
+@@ -1986,8 +2000,15 @@ impl RenderCommandEncoder {
+             }
+         }
+         let words = words & lowers;
+-        if (words, &aliases, chroma, self.fold)
+-            == (self.words, &self.aliases, self.chroma, self.folded)
++        let no_viewport = !self.viewport_transform_enabled;
++        if (words, &aliases, chroma, self.fold, no_viewport)
++            == (
++                self.words,
++                &self.aliases,
++                self.chroma,
++                self.folded,
++                self.no_viewport_bound,
++            )
+         {
+             return Ok(());
+         }
+@@ -2003,19 +2024,25 @@ impl RenderCommandEncoder {
+                 unsafe { self.building().lend_render_pipeline(&made) }
+             }
+         };
+-        let drawn = match self.fold {
+-            false => drawn,
+-            true => {
++        let drawn = match (no_viewport, self.fold) {
++            (true, _) => {
++                let twin = drawn.without_viewport_transform()?;
++                // SAFETY: as above.
++                unsafe { self.building().lend_render_pipeline(&twin) }
++            }
++            (false, true) => {
+                 let folded = drawn.folded()?;
+                 // SAFETY: as above.
+                 unsafe { self.building().lend_render_pipeline(&folded) }
+             }
++            (false, false) => drawn,
+         };
+         self.pipeline = Some(drawn);
+         self.words = words;
+         self.aliases = aliases;
+         self.chroma = chroma;
+-        self.folded = self.fold;
++        self.folded = !no_viewport && self.fold;
++        self.no_viewport_bound = no_viewport;
+         self.push_filled = false;
+         Ok(())
+     }
+@@ -2609,6 +2636,17 @@ impl RenderCommandEncoder {
+         Ok(())
+     }
+ 
++    /// `setViewportTransformEnabled:` (SPI). When disabled, window-space `[[position]]`
++    /// coordinates are mapped directly to `[0, pass.area]`.
++    pub fn set_viewport_transform_enabled(&mut self, enabled: bool) {
++        if self.viewport_transform_enabled != enabled {
++            self.viewport_transform_enabled = enabled;
++            self.dirty |= VIEWPORT;
++            self.push_filled = false;
++            self.route_draws();
++        }
++    }
++
+     /// `viewport` as a draw takes it, checked as [`set_viewport`](Self::set_viewport) says.
+     ///
+     /// A viewport Vulkan takes as it is stays itself. No other Vulkan viewport maps clip space as
+@@ -6448,11 +6486,23 @@ impl RenderCommandEncoder {
+             let count = self.viewport_count;
+             if dirty & VIEWPORT != 0 {
+                 let mut viewports = [vk::Viewport::default(); MAX_VIEWPORTS];
+-                for (at, viewport) in viewports.iter_mut().zip(&self.viewports[..count]) {
+-                    *at = vk_viewport(viewport);
+-                    // The depth range twin's vertex function folds the range into its position.
+-                    if self.folded {
+-                        (at.min_depth, at.max_depth) = (0.0, 1.0);
++                if !self.viewport_transform_enabled {
++                    let full = vk::Viewport {
++                        x: 0.0,
++                        y: 0.0,
++                        width: self.pass.area[0].max(1) as f32,
++                        height: self.pass.area[1].max(1) as f32,
++                        min_depth: 0.0,
++                        max_depth: 1.0,
++                    };
++                    viewports[..count].fill(full);
++                } else {
++                    for (at, viewport) in viewports.iter_mut().zip(&self.viewports[..count]) {
++                        *at = vk_viewport(viewport);
++                        // The depth range twin's vertex function folds the range into its position.
++                        if self.folded {
++                            (at.min_depth, at.max_depth) = (0.0, 1.0);
++                        }
+                     }
+                 }
+                 device.cmd_set_viewport_with_count(command, &viewports[..count]);
+@@ -6534,7 +6584,11 @@ impl RenderCommandEncoder {
+     /// rectangle (the one rectangle where one is set, and none past those set where several are)
+     /// cut to the pixels the viewport covers.
+     fn drawn_through(&self, at: usize) -> [[u32; 2]; 2] {
+-        let pixels = viewport_pixels(&self.viewports[at], self.pass.area);
++        let pixels = if !self.viewport_transform_enabled {
++            [[0, self.pass.area[0]], [0, self.pass.area[1]]]
++        } else {
++            viewport_pixels(&self.viewports[at], self.pass.area)
++        };
+         let scissor = match (self.scissor_count, self.scissors.get(at)) {
+             (1, _) => self.scissors[0],
+             (count, Some(scissor)) if at < count => *scissor,
+@@ -7627,6 +7681,12 @@ fn fill_push(
+                 bytes[at..at + 4].copy_from_slice(&near.to_le_bytes());
+                 bytes[at + 4..at + 8].copy_from_slice(&span.to_le_bytes());
+             }
++            FieldValue::ViewportTransformDisabled => {
++                let inv_w = (2.0f32 / pass.area[0].max(1) as f32).to_bits();
++                let inv_h = (2.0f32 / pass.area[1].max(1) as f32).to_bits();
++                bytes[at..at + 4].copy_from_slice(&inv_w.to_le_bytes());
++                bytes[at + 4..at + 8].copy_from_slice(&inv_h.to_le_bytes());
++            }
+             // A direct draw is every command's: the whole range, and command 0.
+             FieldValue::IndirectRange => bytes[at..at + 8].copy_from_slice(&whole.to_le_bytes()),
+             FieldValue::IndirectSequence | FieldValue::IndirectBase => bytes[at..at + 4].fill(0),
+diff --git a/crates/metal2vulkan/src/cache/codec.rs b/crates/metal2vulkan/src/cache/codec.rs
+index 44367bb22457bc1bdb80f192aa4de0bbc6ccb925..bfaee8b23a5fbc5b1ecd4b3b328bdad1ded40ded 100644
+--- a/crates/metal2vulkan/src/cache/codec.rs
++++ b/crates/metal2vulkan/src/cache/codec.rs
+@@ -895,6 +895,7 @@ codec_enum! {
+         FetchedPlane { color },
+         TextureRows(f0),
+         RowsTable,
++        ViewportTransformDisabled,
+     }
+     Symbol { Binding(f0), DescriptorSet(f0), Location(f0), Component(f0), SpecId(f0) }
+ }
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index dc22fc3051f5716693e456878d4835609aaaa30c..27c584b584d00a26a90393985611d57dd36401f4 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -60,7 +60,7 @@ mod tests;
+ /// unchanged version, and its bless records the version. Independent of the crate's version and of
+ /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
+ /// history.
+-pub const SEMANTICS_VERSION: u32 = 2489;
++pub const SEMANTICS_VERSION: u32 = 2490;
+ 
+ /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
+ /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
+@@ -267,6 +267,10 @@ pub struct VariantKey {
+     /// past `[0, 1]` runs.
+     #[cfg_attr(feature = "serde", serde(default))]
+     pub depth_range_fold: bool,
++    /// The vertex function maps window-space `[[position]]` back to NDC for draws with
++    /// `setViewportTransformEnabled:NO` (`LoweringInputs::viewport_transform_disabled`).
++    #[cfg_attr(feature = "serde", serde(default))]
++    pub viewport_transform_disabled: bool,
+     /// The render pipeline is made against a render pass object whose one subpass takes each
+     /// colour attachment below [`IN_PLACE_COLORS`](crate::pipeline::IN_PLACE_COLORS) as the
+     /// input attachment of its own index too (`LoweringInputs::input_attachments`): its fragment
+@@ -312,6 +316,7 @@ impl VariantKey {
+             && !self.private_list
+             && !self.region_viewports
+             && !self.depth_range_fold
++            && !self.viewport_transform_disabled
+             && !self.input_attachments
+             && !self.tile_image_attachments
+     }
+@@ -354,6 +359,8 @@ impl VariantKey {
+             self.region_viewports && stage == crate::pipeline::sym::Stage::Vertex;
+         out.depth_range_fold =
+             self.depth_range_fold && stage == crate::pipeline::sym::Stage::Vertex;
++        out.viewport_transform_disabled =
++            self.viewport_transform_disabled && stage == crate::pipeline::sym::Stage::Vertex;
+         out.extended_range = self
+             .extended_range
+             .iter()
+diff --git a/crates/metal2vulkan/src/lower/push.rs b/crates/metal2vulkan/src/lower/push.rs
+index 2360550c3d81cb14077508df4b334cd119536bff..d92f0a38138b066e72993cdf5ba079823d3edf3e 100644
+--- a/crates/metal2vulkan/src/lower/push.rs
++++ b/crates/metal2vulkan/src/lower/push.rs
+@@ -186,6 +186,8 @@ pub const fn shape(f: PushField) -> FieldShape {
+         PushField::DepthClampRange => FieldShape::UVec2,
+         // A draw's depth range fold, two `f32`s' bits.
+         PushField::DepthRangeFold => FieldShape::UVec2,
++        // A draw's disabled viewport transform inverse half-extent, two `f32`s' bits.
++        PushField::ViewportTransformDisabled => FieldShape::UVec2,
+         // The alpha test reference's code.
+         PushField::AlphaTestReference => FieldShape::U32,
+         // Base vertex, base instance.
+diff --git a/crates/metal2vulkan/src/lower/select.rs b/crates/metal2vulkan/src/lower/select.rs
+index cf1b38d840908db8daeeb3b51f5eb4f10233b0d6..93e47965d74679a5165b7985ff2fceeb759d8723 100644
+--- a/crates/metal2vulkan/src/lower/select.rs
++++ b/crates/metal2vulkan/src/lower/select.rs
+@@ -1772,6 +1772,7 @@ fn identity_pushes(field: PushField, loc: PushLoc, views: bool) -> bool {
+         | PushField::PrivateArenaAddress
+         | PushField::ViewportCount
+         | PushField::DepthRangeFold
++        | PushField::ViewportTransformDisabled
+         | PushField::IndirectRange
+         | PushField::IndirectSequence
+         | PushField::IndirectBase => true,
+diff --git a/crates/metal2vulkan/src/lower/stage_io/mod.rs b/crates/metal2vulkan/src/lower/stage_io/mod.rs
+index d5164f8ddf070f90061a1d1375e407715be610eb..d70c592b1f18f0c6bca3c720c31943389723f06d 100644
+--- a/crates/metal2vulkan/src/lower/stage_io/mod.rs
++++ b/crates/metal2vulkan/src/lower/stage_io/mod.rs
+@@ -440,6 +440,9 @@ pub struct StageIoPlan {
+     /// A vertex function compiled under `LoweringInputs::depth_range_fold` that stores its
+     /// position: the fold each return applies to it (`fold_depth_range`).
+     pub depth_fold: Option<DepthFold>,
++    /// A vertex function compiled under `LoweringInputs::viewport_transform_disabled` that stores
++    /// its position: the position output object each return maps from window space to NDC.
++    pub viewport_transform_disabled: Option<usize>,
+     /// Under `LoweringInputs::depth_range_fold`, the function's own `ClipDistance` object and
+     /// how many of its elements the function writes, the fold's two following them.
+     pub own_clip: Option<(usize, u32)>,
+@@ -1903,6 +1906,7 @@ pub fn emit_return(
+     let planes = plan.alpha_planes.clone();
+     let depth_clamp = plan.depth_clamp;
+     let depth_fold = plan.depth_fold;
++    let viewport_transform_disabled = plan.viewport_transform_disabled;
+     let stencil_bits = plan.stencil_bits;
+     let primitive_id = plan.primitive_id;
+     // The private masks: the pixel's ANDed into the function's own `[[sample_mask]]` output
+@@ -1952,6 +1956,10 @@ pub fn emit_return(
+                     Some(f) => fold_depth_range(cx, fb, part, f)?,
+                     None => part,
+                 };
++                let part = match viewport_transform_disabled.filter(|&obj| obj == o.link.object) {
++                    Some(_) => undo_viewport_transform(cx, fb, part)?,
++                    None => part,
++                };
+                 let part = match private_mask.filter(|m| m.object == o.link.object) {
+                     Some(m) => {
+                         masked = true;
+@@ -2639,6 +2647,34 @@ fn fold_depth_range(
+     fb.composite_insert(folded, position, &[2])
+ }
+ 
++/// Maps window-space `[[position]]` `(x, y, z, w)` back to NDC `(x * 2/fb_w - 1, y * 2/fb_h - 1, z, 1.0)`
++/// when `setViewportTransformEnabled:NO` is active.
++fn undo_viewport_transform(
++    cx: &mut EmitCx<'_>,
++    fb: &mut FunctionBuilder<'_>,
++    position: SValue,
++) -> BResult<SValue> {
++    let f32_ = fb.module().ty(SType::Float { width: 32 })?;
++    let v4f32 = fb.module().ty(SType::Vector { elem: f32_, len: 4 })?;
++    let scale = cx.push_field(fb, PushField::ViewportTransformDisabled)?;
++    let word = |fb: &mut FunctionBuilder<'_>, i: u32| -> BResult<SValue> {
++        let bits = fb.composite_extract(scale, &[i])?;
++        fb.convert(ConvOp::Bitcast, bits, f32_)
++    };
++    let (inv_half_w, inv_half_h) = (word(fb, 0)?, word(fb, 1)?);
++    let one_bits = fb.u32_const(1.0f32.to_bits())?;
++    let one_bits = fb.module().const_value(one_bits)?;
++    let one = fb.convert(ConvOp::Bitcast, one_bits, f32_)?;
++    let x = fb.composite_extract(position, &[0])?;
++    let y = fb.composite_extract(position, &[1])?;
++    let z = fb.composite_extract(position, &[2])?;
++    let x_scaled = fb.binary(BinOp::FMul, x, inv_half_w)?;
++    let y_scaled = fb.binary(BinOp::FMul, y, inv_half_h)?;
++    let x_ndc = fb.binary(BinOp::FSub, x_scaled, one)?;
++    let y_ndc = fb.binary(BinOp::FSub, y_scaled, one)?;
++    fb.composite_construct(v4f32, &[x_ndc, y_ndc, z, one])
++}
++
+ /// A vertex function's index `index` (an integer held zero-extended in its 32-bit container)
+ /// where it is below the `u32` count push field `count`, and 0 where it is not:
+ ///
+diff --git a/crates/metal2vulkan/src/lower/stage_io/plan.rs b/crates/metal2vulkan/src/lower/stage_io/plan.rs
+index ec65750882cb3cf83fc6e22aa1af7e30272fb40c..11401165b9d2b5f30d65ef0c0d3c2329cb93c7b9 100644
+--- a/crates/metal2vulkan/src/lower/stage_io/plan.rs
++++ b/crates/metal2vulkan/src/lower/stage_io/plan.rs
+@@ -188,6 +188,17 @@ fn depth_range_fold(cx: &mut SelectCx<'_>) -> Result<(), Error> {
+     Ok(())
+ }
+ 
++/// Disables the viewport transform for a vertex function compiled under
++/// `LoweringInputs::viewport_transform_disabled` by mapping window-space `[[position]]` back to NDC.
++fn viewport_transform_disabled(cx: &mut SelectCx<'_>) {
++    let Some(position) = cx.families.stage_io.invariant else {
++        return;
++    };
++    cx.push.insert(PushField::ViewportTransformDisabled);
++    cx.precision.insert(PrecisionNote::DeviceArithmetic);
++    cx.families.stage_io.viewport_transform_disabled = Some(position);
++}
++
+ fn limit(f: Feature, limit: VkLimit, required: u64, available: u32) -> Error {
+     Unsupported::needs(
+         f,
+@@ -2450,6 +2461,9 @@ pub fn entry(cx: &mut SelectCx<'_>) -> Result<(), Error> {
+     if cx.inputs.depth_range_fold && cx.stage == Stage::Vertex {
+         depth_range_fold(cx)?;
+     }
++    if cx.inputs.viewport_transform_disabled && cx.stage == Stage::Vertex {
++        viewport_transform_disabled(cx);
++    }
+     // The primitive ID a fragment function reads from its varying.
+     if cx.inputs.primitive_id_varying && cx.stage == Stage::Vertex {
+         primitive_id_output(cx)?;
+diff --git a/crates/metal2vulkan/src/pipeline/lower_inputs.rs b/crates/metal2vulkan/src/pipeline/lower_inputs.rs
+index fc7fd2c044979c049393556f099d33000bc38f4d..aabaf85075829aa053e78d00f0d7c80fb656198e 100644
+--- a/crates/metal2vulkan/src/pipeline/lower_inputs.rs
++++ b/crates/metal2vulkan/src/pipeline/lower_inputs.rs
+@@ -692,6 +692,9 @@ pub struct LoweringInputs {
+     /// A function that stores no position compiles as without it; so does any other stage.
+     #[cfg_attr(feature = "serde", serde(default))]
+     pub depth_range_fold: bool,
++    /// Map window-space `[[position]]` back to NDC for `setViewportTransformEnabled:NO`.
++    #[cfg_attr(feature = "serde", serde(default))]
++    pub viewport_transform_disabled: bool,
+     /// Where a fragment function's push fields start on `Device::from_queries`' profile, whose
+     /// render pipeline pushes one range `[0, W)` for both stages, `W` the device's push window
+     /// ([`DeviceProfile::push_window`](crate::device::DeviceProfile::push_window), 256 or 128):
+diff --git a/crates/metal2vulkan/src/pipeline/sym.rs b/crates/metal2vulkan/src/pipeline/sym.rs
+index 7251e7aadd2ad3853238db080b43aa29bbdc849b..cd6b1499b6cd630d1bb7720d0e46d06055fb179e 100644
+--- a/crates/metal2vulkan/src/pipeline/sym.rs
++++ b/crates/metal2vulkan/src/pipeline/sym.rs
+@@ -747,6 +747,10 @@ pub enum PushField {
+     /// it zero with the stage's other fields, so the test never holds. No placement lists it
+     /// among its fields: it is the push-block member at `PushPlacement::tail_word`.
+     TailWord,
++    /// Under `LoweringInputs::viewport_transform_disabled`, two `f32`s' bits (`2.0 / fb_w`,
++    /// `2.0 / fb_h`) used to map window-space `[[position]]` back to NDC for a pass with the
++    /// viewport transform disabled.
++    ViewportTransformDisabled,
+ }
+ 
+ /// The offset past `PushField::ZeroAddress` of the device's fence word: one `u32`, at a multiple of

@@ -1102,9 +1102,47 @@ void init() { ensure_table(); }
 
 namespace {
 
+bool try_procmap_point(int fd, uint64_t start, uint64_t glo, uint64_t ghi, Region* out, bool* found) {
+  *found = false;
+  uint64_t cur = start;
+  for (;;) {
+    struct procmap_query q{};
+    q.size = sizeof(q);
+    q.query_flags = PROCMAP_QUERY_COVERING_OR_NEXT_VMA;
+    q.query_addr = cur;
+    int r;
+    do {
+      r = ioctl(fd, PROCMAP_QUERY, &q);
+    } while (r < 0 && errno == EINTR);
+    if (r < 0) {
+      if (errno == ENOENT) return true;
+      if (errno == ENOTTY || errno == ENOSYS || errno == EOPNOTSUPP || errno == EINVAL ||
+          errno == EACCES || errno == EPERM) {
+        procmap_query_enabled().store(false, std::memory_order_relaxed);
+      }
+      return false;
+    }
+    if (q.vma_start >= ghi) return true;
+    const int prot = ((q.vma_flags & PROCMAP_QUERY_VMA_READABLE) ? PROT_READ : 0) |
+                     ((q.vma_flags & PROCMAP_QUERY_VMA_WRITABLE) ? PROT_WRITE : 0) |
+                     ((q.vma_flags & PROCMAP_QUERY_VMA_EXECUTABLE) ? PROT_EXEC : 0);
+    if (q.vma_end <= cur || q.vma_end <= glo || prot == 0) {
+      if (q.vma_end <= cur) return true;
+      cur = q.vma_end;
+      continue;
+    }
+    const uint64_t clo = q.vma_start < glo ? glo : q.vma_start;
+    const bool shared = (q.vma_flags & PROCMAP_QUERY_VMA_SHARED) != 0;
+    *out = {clo, q.vma_end, q.vma_offset, prot, shared};
+    *found = true;
+    return true;
+  }
+}
+
 // The first mapping of the guest's that ends above `at`, from the host's map (the PROT_NONE
-// reservation counts as unmapped). Cached per thread and invalidated via g_maps_gen whenever
-// guest mappings change so full mach_vm_region walks run in O(N log N) instead of O(N^2).
+// reservation counts as unmapped). Uses Linux 6.11+ PROCMAP_QUERY for live point probes and
+// falls back to a per-thread /proc/self/maps snapshot. Both paths re-check g_maps_gen after
+// reading so a concurrent mprotect/mmap cannot return a stale permission snapshot.
 bool host_region(uint64_t at, Region* out) {
   struct MapsSnap {
     uint64_t gen = 0;
@@ -1150,60 +1188,79 @@ bool host_region(uint64_t at, Region* out) {
 
   const uint64_t glo = vm::kGuestLo;
   const uint64_t ghi = vm::guest_hi();
-  const uint64_t gen = g_maps_gen.load(std::memory_order_acquire);
   const pid_t pid = getpid();
 
-  if (snap.gen != 0 && snap.gen != gen && snap.pid == pid && snap.ghi == ghi && !catch_up(snap, gen))
-    snap.gen = 0;
-  if (snap.gen != gen || snap.pid != pid || snap.ghi != ghi) {
-    snap.changed.clear();
-    const int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return false;
-    snap.regs.clear();
-    MapsReader reader(0, glo, ghi);
-    bool done = false;
-    bool read_err = false;
-    while (!done) {
-      const ssize_t got = read(fd, g_maps_chunk, sizeof g_maps_chunk);
-      if (got < 0) {
-        if (errno == EINTR) continue;
-        read_err = true;
-        break;
-      }
-      if (got == 0) break;
-      done = reader.take_all(g_maps_chunk, static_cast<size_t>(got),
-                             [&](uint64_t lo, uint64_t hi, uint64_t off, int prot, bool shared) {
-                               snap.regs.push_back({lo, hi, off, prot, shared});
-                             });
-    }
-    close(fd);
-    if (read_err) {
+  for (int attempt = 0; attempt < 4; ++attempt) {
+    const uint64_t gen = g_maps_gen.load(std::memory_order_acquire);
+    if (snap.gen != 0 && snap.gen != gen && snap.pid == pid && snap.ghi == ghi && !catch_up(snap, gen))
       snap.gen = 0;
-      snap.regs.clear();
-      return false;
-    }
-    snap.gen = gen;
-    snap.ghi = ghi;
-    snap.pid = pid;
-  }
-
-  auto it = std::upper_bound(snap.regs.begin(), snap.regs.end(), at,
-                             [](uint64_t addr, const Region& r) { return addr < r.hi; });
-  // The answer stands unless a change since the read met it, or the gap before it (touching
-  // counts: the host joins a new mapping with a neighbour of the same kind). Where one did, the
-  // map is read again, which leaves no changes to meet.
-  if (!snap.changed.empty()) {
-    const uint64_t lo = it == snap.regs.end() ? at : std::min(at, it->lo);
-    const uint64_t hi = it == snap.regs.end() ? ghi : it->hi;
-    for (const auto& c : snap.changed)
-      if (c.first <= hi && c.second >= lo) {
-        snap.gen = 0;
-        return host_region(at, out);
+    if (snap.gen != gen || snap.pid != pid || snap.ghi != ghi) {
+      snap.changed.clear();
+      const int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+      if (fd < 0) return false;
+      if (procmap_query_enabled().load(std::memory_order_relaxed)) {
+        bool found = false;
+        const uint64_t start = at > glo ? at : glo;
+        if (try_procmap_point(fd, start, glo, ghi, out, &found)) {
+          close(fd);
+          if (g_maps_gen.load(std::memory_order_acquire) != gen) continue;
+          if (found) out->prot = logical_prot(out->lo, out->prot);
+          return found;
+        }
       }
+      snap.regs.clear();
+      MapsReader reader(0, glo, ghi);
+      bool done = false;
+      bool read_err = false;
+      while (!done) {
+        const ssize_t got = read(fd, g_maps_chunk, sizeof g_maps_chunk);
+        if (got < 0) {
+          if (errno == EINTR) continue;
+          read_err = true;
+          break;
+        }
+        if (got == 0) break;
+        done = reader.take_all(g_maps_chunk, static_cast<size_t>(got),
+                               [&](uint64_t lo, uint64_t hi, uint64_t off, int prot, bool shared) {
+                                 snap.regs.push_back({lo, hi, off, prot, shared});
+                               });
+      }
+      close(fd);
+      if (read_err) {
+        snap.gen = 0;
+        snap.regs.clear();
+        return false;
+      }
+      if (g_maps_gen.load(std::memory_order_acquire) != gen) {
+        snap.gen = 0;
+        continue;
+      }
+      snap.gen = gen;
+      snap.ghi = ghi;
+      snap.pid = pid;
+    }
+
+    auto it = std::upper_bound(snap.regs.begin(), snap.regs.end(), at,
+                               [](uint64_t addr, const Region& r) { return addr < r.hi; });
+    if (!snap.changed.empty()) {
+      const uint64_t lo = it == snap.regs.end() ? at : std::min(at, it->lo);
+      const uint64_t hi = it == snap.regs.end() ? ghi : it->hi;
+      bool hit = false;
+      for (const auto& c : snap.changed)
+        if (c.first <= hi && c.second >= lo) {
+          hit = true;
+          break;
+        }
+      if (hit) {
+        snap.gen = 0;
+        continue;
+      }
+    }
+    if (it == snap.regs.end()) return false;
+    *out = {it->lo, it->hi, it->offset, logical_prot(it->lo, it->prot), it->shared};
+    return true;
   }
-  if (it == snap.regs.end()) return false;
-  *out = {it->lo, it->hi, it->offset, logical_prot(it->lo, it->prot), it->shared};
-  return true;
+  return false;
 }
 
 bool noted_region(uint64_t at, Region* out) {
