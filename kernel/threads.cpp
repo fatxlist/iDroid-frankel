@@ -387,6 +387,9 @@ void qos_nice_on_exec(uint32_t thread_port, const char* path) {
   Hold ah(s->apply_lock);
   const int32_t tid = static_cast<int32_t>(syscall(SYS_gettid));
   reset_slot_fields(*s);
+  s->base_qos.store(
+      proc::spawned_as_app() ? qos_policy::kQosUserInteractive : qos_policy::kQosDefault,
+      std::memory_order_release);
   g_workload.store(qos_policy::workload_for(path), std::memory_order_relaxed);
   g_exec_tid.store(tid, std::memory_order_relaxed);
   s->exec_epoch.store(epoch, std::memory_order_release);

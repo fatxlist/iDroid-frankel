@@ -78,3 +78,4 @@ surface_cache-port-upstream-CopyPool-commit-9bfdc123.patch
 surface_cache-port-upstream-CopyPool-commit-b2d5d66e.patch
 surface_cache-port-upstream-CopyPool-commit-8393b632.patch
 surface_cache-port-upstream-CopyPool-commit-ccc475e6.patch
+fix-perf-vulkan-graphics-private-primitives-5.8-PR-4.patch

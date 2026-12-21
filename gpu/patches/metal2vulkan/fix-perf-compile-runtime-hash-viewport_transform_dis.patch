@@ -1,0 +1,657 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fatxlist <140213329+fatxlist@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 18:58:56 +0400
+Subject: [PATCH] fix,perf(compile,runtime): hash viewport_transform_disabled
+ key, support private primitives (5..8), discard CLEAR/DONT_CARE away barriers
+
+Signed-off-by: fatxlist <140213329+fatxlist@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/error.rs      |   3 +
+ crates/metal2vulkan-runtime/src/lib.rs        |   4 +-
+ .../src/render_encoder.rs                     | 491 +++++++++++++++++-
+ .../metal2vulkan/src/pipeline/compile/key.rs  |   4 +
+ .../src/pipeline/compile/tests.rs             |  18 +
+ 5 files changed, 502 insertions(+), 18 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/error.rs b/crates/metal2vulkan-runtime/src/error.rs
+index 205afae64b157d09e6a4849faa12645b1a330e77..7375f925ef30a2bc089c5bf6a53c06fe5a1bc54a 100644
+--- a/crates/metal2vulkan-runtime/src/error.rs
++++ b/crates/metal2vulkan-runtime/src/error.rs
+@@ -2328,6 +2328,9 @@ pub enum DrawKind {
+     /// reading the bytes it reaches (`vertex-stride-*-misaligned`), and a state made for indirect
+     /// command buffers, which fetches every attribute in the shader, draws at them too.
+     VertexStride,
++    /// An indexed draw of a private primitive type (`LineLoop`, `Quads`, `QuadStrip`) whose index
++    /// buffer is not host-readable.
++    PrivatePrimitive,
+ }
+ 
+ /// What a render pass asks that the runtime does not build ([`Gap::RenderPass`]).
+diff --git a/crates/metal2vulkan-runtime/src/lib.rs b/crates/metal2vulkan-runtime/src/lib.rs
+index f4040f1845a864b58f69694b5e8fd82bf37436d2..108d5b13dc2686dd2e279c414fda1c2a6ce22ebd 100644
+--- a/crates/metal2vulkan-runtime/src/lib.rs
++++ b/crates/metal2vulkan-runtime/src/lib.rs
+@@ -180,8 +180,8 @@ pub use positions::SamplePosition;
+ pub use queue::CommandQueue;
+ pub use render::RenderPipelineState;
+ pub use render_encoder::{
+-    IndexBuffer, PatchIndexBuffers, RenderCommandEncoder, ScissorRect, Viewport,
+-    VisibilityResultMode,
++    IndexBuffer, PatchIndexBuffers, PrivatePrimitiveType, RenderCommandEncoder, ScissorRect,
++    Viewport, VisibilityResultMode,
+ };
+ pub use sampler::SamplerState;
+ pub use stage::{serve_stage, StageBreach, StageFill, StageRequest, StageSpans};
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 25a1cfdf275b9e3559f7fe2867ef1fe310ea7997..dd3c09d37333b431608b8888df1160ef8cf17f1a 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -229,6 +229,15 @@ pub enum VisibilityResultMode {
+     Counting,
+ }
+ 
++/// Apple's private `MTLPrimitiveType` values (raw 5..=8) used by AppleMetalGLRenderer.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum PrivatePrimitiveType {
++    LineLoop,    // raw 5
++    TriangleFan, // raw 6
++    Quads,       // raw 7
++    QuadStrip,   // raw 8
++}
++
+ /// The index buffer of an indexed draw
+ /// ([`RenderCommandEncoder::draw_indexed_primitives`]): `indexBuffer`, `indexBufferOffset` and
+ /// `indexType`.
+@@ -848,6 +857,13 @@ enum Call<'a> {
+         indices: IndexBuffer<'a>,
+         base_vertex: i32,
+     },
++    /// Expanded `u32` indices written into the command buffer's parameter ring for private
++    /// primitive types (`LineLoop`, `Quads`, `QuadStrip`).
++    RingIndexed {
++        index_count: u32,
++        placed: Placed,
++        base_vertex: i32,
++    },
+     /// A draw of patches: each patch one vertex of a patch list, at its position, reading the
+     /// index buffers `reads` names.
+     Patches {
+@@ -1461,16 +1477,9 @@ fn begin(
+     let mut away: Vec<vk::ImageMemoryBarrier2> = (pass.targets())
+         .filter(|t| t.moves())
+         .map(|t| {
+-            let old = if full_area
+-                && t.ycbcr.is_none()
+-                && t.attachment.aspects == vk::ImageAspectFlags::COLOR
+-                && t.load == vk::AttachmentLoadOp::CLEAR
+-                && pass.reach == t.attachment.extent
+-                && !t.attachment.volume
+-            {
+-                vk::ImageLayout::UNDEFINED
+-            } else {
+-                t.attachment.home
++            let old = match away_discards_old(t, &pass, full_area) {
++                true => vk::ImageLayout::UNDEFINED,
++                false => t.attachment.home,
+             };
+             away_barrier(&t.attachment, old, t.layout, pass.target_role(t))
+         })
+@@ -4223,6 +4232,150 @@ impl RenderCommandEncoder {
+         self.draw(primitives(primitive_type), call, None)
+     }
+ 
++    /// Draws one of Apple's private primitive types (raw 5..=8) without an index buffer.
++    pub fn draw_private_primitives(
++        &mut self,
++        kind: PrivatePrimitiveType,
++        vertex_start: u32,
++        vertex_count: u32,
++        instance_count: u32,
++        base_instance: u32,
++    ) -> Result<(), Error> {
++        let instances = Some([instance_count, base_instance]);
++        if kind == PrivatePrimitiveType::TriangleFan {
++            let call = Call::Direct {
++                vertex_start,
++                vertex_count,
++            };
++            return self.draw((vk::PrimitiveTopology::TRIANGLE_FAN, true), call, instances);
++        }
++        let expanded = expand_private_direct(kind, vertex_start, vertex_count);
++        if expanded.is_empty() || instance_count == 0 {
++            return Ok(());
++        }
++        let (topology, restart) = private_topology(kind);
++        let bytes = u32_slice_bytes(&expanded);
++        let placed = self.building().write_ring_placed(bytes)?;
++        let call = Call::RingIndexed {
++            index_count: expanded.len() as u32,
++            placed,
++            base_vertex: 0,
++        };
++        self.draw((topology, restart), call, instances)
++    }
++
++    /// Draws one of Apple's private primitive types (raw 5..=8) with an index buffer.
++    pub fn draw_indexed_private_primitives(
++        &mut self,
++        kind: PrivatePrimitiveType,
++        index_count: u32,
++        indices: IndexBuffer<'_>,
++        instance_count: u32,
++        base_vertex: i32,
++        base_instance: u32,
++    ) -> Result<(), Error> {
++        let instances = Some([instance_count, base_instance]);
++        if kind == PrivatePrimitiveType::TriangleFan {
++            let call = Call::Indexed {
++                index_count,
++                indices,
++                base_vertex,
++            };
++            return self.draw((vk::PrimitiveTopology::TRIANGLE_FAN, true), call, instances);
++        }
++        if index_count == 0 || instance_count == 0 {
++            return Ok(());
++        }
++        if !indices.buffer.is_of(&self.core) {
++            return Err(Error::Refused(Refusal::OtherDevice));
++        }
++        let elem_size = match indices.index_type {
++            IndexType::UInt16 => 2u64,
++            IndexType::UInt32 => 4u64,
++        };
++        let length = indices.buffer.length();
++        let end = u64::from(index_count)
++            .checked_mul(elem_size)
++            .and_then(|bytes| indices.offset.checked_add(bytes));
++        if !indices.offset.is_multiple_of(elem_size) || end.is_none_or(|e| e > length) {
++            return Err(Error::Refused(Refusal::IndexBufferOffset {
++                offset: indices.offset,
++                length,
++            }));
++        }
++        let Some(base_ptr) = indices.buffer.contents() else {
++            return Err(Error::Unsupported(Gap::Draw {
++                kind: DrawKind::PrivatePrimitive,
++            }));
++        };
++        let raw_indices = match indices.index_type {
++            IndexType::UInt16 => {
++                // SAFETY: offset and end were validated against buffer length and 2-byte alignment.
++                let slice = unsafe {
++                    std::slice::from_raw_parts(
++                        base_ptr.add(indices.offset as usize).cast::<u16>().as_ptr(),
++                        index_count as usize,
++                    )
++                };
++                expand_private_indexed(kind, slice.iter().map(|&v| u32::from(v)), 0xFFFF)
++            }
++            IndexType::UInt32 => {
++                // SAFETY: offset and end were validated against buffer length and 4-byte alignment.
++                let slice = unsafe {
++                    std::slice::from_raw_parts(
++                        base_ptr.add(indices.offset as usize).cast::<u32>().as_ptr(),
++                        index_count as usize,
++                    )
++                };
++                expand_private_indexed(kind, slice.iter().copied(), u32::MAX)
++            }
++        };
++        if raw_indices.is_empty() {
++            return Ok(());
++        }
++        let (topology, restart) = private_topology(kind);
++        let placed = self.building().write_ring_placed(u32_slice_bytes(&raw_indices))?;
++        let call = Call::RingIndexed {
++            index_count: raw_indices.len() as u32,
++            placed,
++            base_vertex,
++        };
++        self.draw((topology, restart), call, instances)
++    }
++
++    /// Indirect draw for `TriangleFan` private primitive type.
++    pub fn draw_private_primitives_indirect(
++        &mut self,
++        kind: PrivatePrimitiveType,
++        indirect_buffer: &Buffer,
++        indirect_buffer_offset: u64,
++    ) -> Result<(), Error> {
++        if kind != PrivatePrimitiveType::TriangleFan {
++            return Err(Error::Unsupported(Gap::Draw {
++                kind: DrawKind::PrivatePrimitive,
++            }));
++        }
++        let call = self.indirect(indirect_buffer, indirect_buffer_offset, None, None)?;
++        self.draw((vk::PrimitiveTopology::TRIANGLE_FAN, true), call, None)
++    }
++
++    /// Indirect indexed draw for `TriangleFan` private primitive type.
++    pub fn draw_indexed_private_primitives_indirect(
++        &mut self,
++        kind: PrivatePrimitiveType,
++        indices: IndexBuffer<'_>,
++        indirect_buffer: &Buffer,
++        indirect_buffer_offset: u64,
++    ) -> Result<(), Error> {
++        if kind != PrivatePrimitiveType::TriangleFan {
++            return Err(Error::Unsupported(Gap::Draw {
++                kind: DrawKind::PrivatePrimitive,
++            }));
++        }
++        let call = self.indirect(indirect_buffer, indirect_buffer_offset, Some(indices), None)?;
++        self.draw((vk::PrimitiveTopology::TRIANGLE_FAN, true), call, None)
++    }
++
+     /// `drawMeshThreadgroups:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:` of a mesh
+     /// render pipeline state
+     /// ([`Device::new_mesh_render_pipeline_state`](crate::Device::new_mesh_render_pipeline_state)):
+@@ -4649,9 +4802,11 @@ impl RenderCommandEncoder {
+         // draw's count is the GPU's, so its indices are checked to start inside the buffer: one
+         // index there.
+         let indexed = match call {
+-            Call::Direct { .. } | Call::Patches { .. } | Call::Commands { .. } | Call::Mesh(..) => {
+-                None
+-            }
++            Call::Direct { .. }
++            | Call::RingIndexed { .. }
++            | Call::Patches { .. }
++            | Call::Commands { .. }
++            | Call::Mesh(..) => None,
+             Call::Indexed {
+                 index_count,
+                 indices,
+@@ -4793,7 +4948,10 @@ impl RenderCommandEncoder {
+         if self.dirty_offsets != [0; TABLES] {
+             let updated = self.facts.held
+                 && self.push_filled
+-                && matches!(call, Call::Direct { .. } | Call::Indexed { .. })
++                && matches!(
++                    call,
++                    Call::Direct { .. } | Call::Indexed { .. } | Call::RingIndexed { .. }
++                )
+                 && !self.facts.attachments
+                 && !self.facts.managed
+                 && !draws.writes_memory
+@@ -4950,7 +5108,9 @@ impl RenderCommandEncoder {
+         }
+         let count = match call {
+             Call::Direct { vertex_count, .. } => Some(vertex_count),
+-            Call::Indexed { index_count, .. } => Some(index_count),
++            Call::Indexed { index_count, .. } | Call::RingIndexed { index_count, .. } => {
++                Some(index_count)
++            }
+             Call::Patches { patch_count, .. } => Some(patch_count),
+             Call::Indirect { .. } => None,
+             Call::Commands { sequences, .. } => Some(sequences),
+@@ -5013,7 +5173,10 @@ impl RenderCommandEncoder {
+             && draws.fetched.is_empty()
+             && draws.in_place_colors.is_empty()
+             && draws.planes_fetched.is_empty()
+-            && matches!(call, Call::Direct { .. } | Call::Indexed { .. })
++            && matches!(
++                call,
++                Call::Direct { .. } | Call::Indexed { .. } | Call::RingIndexed { .. }
++            )
+             && self.pixel_regions()
+             && self.pass.depth.is_none()
+             && self.pass.stencil.is_none()
+@@ -5520,6 +5683,29 @@ impl RenderCommandEncoder {
+                             base_instance,
+                         );
+                     }
++                    (
++                        Call::RingIndexed {
++                            index_count,
++                            placed,
++                            base_vertex,
++                        },
++                        _,
++                    ) => {
++                        device.cmd_bind_index_buffer(
++                            command,
++                            placed.buffer,
++                            placed.offset,
++                            vk::IndexType::UINT32,
++                        );
++                        device.cmd_draw_indexed(
++                            command,
++                            index_count,
++                            instance_count,
++                            0,
++                            base_vertex,
++                            base_instance,
++                        );
++                    }
+                     (
+                         Call::Direct {
+                             vertex_start,
+@@ -7968,3 +8154,276 @@ fn fresh_stage_tables_have_no_bindings() {
+         assert_eq!((stage.copied, stage.memoryless), (0, 0));
+     }
+ }
++
++fn private_topology(kind: PrivatePrimitiveType) -> (vk::PrimitiveTopology, bool) {
++    match kind {
++        PrivatePrimitiveType::LineLoop => (vk::PrimitiveTopology::LINE_STRIP, true),
++        PrivatePrimitiveType::TriangleFan => (vk::PrimitiveTopology::TRIANGLE_FAN, true),
++        PrivatePrimitiveType::Quads | PrivatePrimitiveType::QuadStrip => {
++            (vk::PrimitiveTopology::TRIANGLE_LIST, false)
++        }
++    }
++}
++
++fn u32_slice_bytes(words: &[u32]) -> &[u8] {
++    // SAFETY: `u32` has no padding or invalid bit patterns.
++    unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), std::mem::size_of_val(words)) }
++}
++
++fn emit_quad(out: &mut Vec<u32>, a: u32, b: u32, c: u32, d: u32) {
++    out.extend_from_slice(&[a, b, c, a, c, d]);
++}
++
++fn expand_private_direct(kind: PrivatePrimitiveType, start: u32, count: u32) -> Vec<u32> {
++    let mut out = Vec::new();
++    match kind {
++        PrivatePrimitiveType::LineLoop => {
++            if count >= 2 {
++                out.reserve(count as usize + 1);
++                for i in 0..count {
++                    out.push(start.wrapping_add(i));
++                }
++                out.push(start);
++            }
++        }
++        PrivatePrimitiveType::Quads => {
++            let quads = (count / 4) as usize;
++            out.reserve(quads * 6);
++            for q in 0..quads {
++                let b = start.wrapping_add((q * 4) as u32);
++                emit_quad(&mut out, b, b + 1, b + 2, b + 3);
++            }
++        }
++        PrivatePrimitiveType::QuadStrip => {
++            let quads = (count.saturating_sub(2) / 2) as usize;
++            out.reserve(quads * 6);
++            for q in 0..quads {
++                let b = start.wrapping_add((q * 2) as u32);
++                emit_quad(&mut out, b, b + 1, b + 3, b + 2);
++            }
++        }
++        PrivatePrimitiveType::TriangleFan => {}
++    }
++    out
++}
++
++fn expand_private_indexed(
++    kind: PrivatePrimitiveType,
++    indices: impl IntoIterator<Item = u32>,
++    restart: u32,
++) -> Vec<u32> {
++    let mut out = Vec::new();
++    let mut run = Vec::new();
++    let flush = |out: &mut Vec<u32>, run: &mut Vec<u32>| {
++        match kind {
++            PrivatePrimitiveType::LineLoop => {
++                if run.len() >= 2 {
++                    if !out.is_empty() {
++                        out.push(u32::MAX);
++                    }
++                    out.extend_from_slice(run);
++                    out.push(run[0]);
++                }
++            }
++            PrivatePrimitiveType::Quads => {
++                for q in run.chunks_exact(4) {
++                    emit_quad(out, q[0], q[1], q[2], q[3]);
++                }
++            }
++            PrivatePrimitiveType::QuadStrip => {
++                let pairs = run.len() / 2;
++                if pairs >= 2 {
++                    for i in 0..pairs - 1 {
++                        let b = i * 2;
++                        emit_quad(out, run[b], run[b + 1], run[b + 3], run[b + 2]);
++                    }
++                }
++            }
++            PrivatePrimitiveType::TriangleFan => {}
++        }
++        run.clear();
++    };
++    for idx in indices {
++        if idx == restart {
++            flush(&mut out, &mut run);
++        } else {
++            run.push(idx);
++        }
++    }
++    flush(&mut out, &mut run);
++    out
++}
++
++/// Returns whether a target's pre-pass layout barrier can transition from
++/// `VK_IMAGE_LAYOUT_UNDEFINED` because all aspects of its subresource are overwritten (`CLEAR` or
++/// `DONT_CARE`) across the full extent of a non-3D, non-YCbCr attachment.
++fn away_discards_old(t: &Target, pass: &Pass, full_area: bool) -> bool {
++    let image = t.attachment.image;
++    let depth_load = (pass.depth.as_ref())
++        .filter(|d| d.attachment.image == image)
++        .map(|d| d.load);
++    let stencil_load = (pass.stencil.as_ref())
++        .filter(|s| s.attachment.image == image)
++        .map(|s| s.load);
++    subresource_overwritten_on_away(
++        full_area,
++        t.ycbcr.is_some(),
++        t.attachment.volume,
++        pass.reach == t.attachment.extent,
++        t.attachment.aspects,
++        t.load,
++        depth_load,
++        stencil_load,
++    )
++}
++
++/// Pure check behind [`away_discards_old`] for a target subresource's initial barrier.
++#[allow(clippy::too_many_arguments)]
++fn subresource_overwritten_on_away(
++    full_area: bool,
++    ycbcr: bool,
++    volume: bool,
++    extent_matches: bool,
++    aspects: vk::ImageAspectFlags,
++    target_load: vk::AttachmentLoadOp,
++    depth_load: Option<vk::AttachmentLoadOp>,
++    stencil_load: Option<vk::AttachmentLoadOp>,
++) -> bool {
++    let known = vk::ImageAspectFlags::COLOR
++        | vk::ImageAspectFlags::DEPTH
++        | vk::ImageAspectFlags::STENCIL;
++    if !full_area
++        || ycbcr
++        || volume
++        || !extent_matches
++        || aspects.is_empty()
++        || !known.contains(aspects)
++    {
++        return false;
++    }
++    let discarded = |op: vk::AttachmentLoadOp| {
++        matches!(
++            op,
++            vk::AttachmentLoadOp::CLEAR | vk::AttachmentLoadOp::DONT_CARE
++        )
++    };
++    let color_ok = !aspects.contains(vk::ImageAspectFlags::COLOR) || discarded(target_load);
++    let depth_ok =
++        !aspects.contains(vk::ImageAspectFlags::DEPTH) || depth_load.is_some_and(discarded);
++    let stencil_ok =
++        !aspects.contains(vk::ImageAspectFlags::STENCIL) || stencil_load.is_some_and(discarded);
++    color_ok && depth_ok && stencil_ok
++}
++
++#[cfg(test)]
++mod away_layout_tests {
++    use super::subresource_overwritten_on_away;
++    use ash::vk;
++
++    #[test]
++    fn uses_undefined_only_when_every_present_aspect_discards_full_2d_extent() {
++        let color = vk::ImageAspectFlags::COLOR;
++        let depth = vk::ImageAspectFlags::DEPTH;
++        let stencil = vk::ImageAspectFlags::STENCIL;
++        let ds = depth | stencil;
++        let clear = vk::AttachmentLoadOp::CLEAR;
++        let dont_care = vk::AttachmentLoadOp::DONT_CARE;
++        let load = vk::AttachmentLoadOp::LOAD;
++
++        assert!(subresource_overwritten_on_away(
++            true, false, false, true, color, clear, None, None
++        ));
++        assert!(subresource_overwritten_on_away(
++            true, false, false, true, color, dont_care, None, None
++        ));
++        assert!(!subresource_overwritten_on_away(
++            true, false, false, true, color, load, None, None
++        ));
++        assert!(!subresource_overwritten_on_away(
++            false, false, false, true, color, clear, None, None
++        ));
++        assert!(!subresource_overwritten_on_away(
++            true, true, false, true, color, clear, None, None
++        ));
++        assert!(!subresource_overwritten_on_away(
++            true, false, true, true, color, clear, None, None
++        ));
++        assert!(!subresource_overwritten_on_away(
++            true, false, false, false, color, clear, None, None
++        ));
++
++        assert!(subresource_overwritten_on_away(
++            true,
++            false,
++            false,
++            true,
++            depth,
++            clear,
++            Some(clear),
++            None
++        ));
++        assert!(subresource_overwritten_on_away(
++            true,
++            false,
++            false,
++            true,
++            stencil,
++            dont_care,
++            None,
++            Some(dont_care)
++        ));
++        assert!(subresource_overwritten_on_away(
++            true,
++            false,
++            false,
++            true,
++            ds,
++            clear,
++            Some(clear),
++            Some(dont_care)
++        ));
++        assert!(!subresource_overwritten_on_away(
++            true,
++            false,
++            false,
++            true,
++            ds,
++            clear,
++            Some(clear),
++            Some(load)
++        ));
++    }
++}
++
++#[cfg(test)]
++mod private_primitive_tests {
++    use super::{expand_private_direct, expand_private_indexed, PrivatePrimitiveType};
++
++    #[test]
++    fn expands_line_loop_quads_and_quad_strip() {
++        assert_eq!(
++            expand_private_direct(PrivatePrimitiveType::LineLoop, 10, 3),
++            vec![10, 11, 12, 10]
++        );
++        assert_eq!(
++            expand_private_direct(PrivatePrimitiveType::LineLoop, 10, 1),
++            Vec::<u32>::new()
++        );
++        assert_eq!(
++            expand_private_indexed(
++                PrivatePrimitiveType::LineLoop,
++                [1, 2, 0xFFFF, 5, 6, 7],
++                0xFFFF,
++            ),
++            vec![1, 2, 1, u32::MAX, 5, 6, 7, 5]
++        );
++        assert_eq!(
++            expand_private_direct(PrivatePrimitiveType::Quads, 0, 5),
++            vec![0, 1, 2, 0, 2, 3]
++        );
++        assert_eq!(
++            expand_private_direct(PrivatePrimitiveType::QuadStrip, 0, 6),
++            vec![0, 1, 3, 0, 3, 2, 2, 3, 5, 2, 5, 4]
++        );
++    }
++}
+diff --git a/crates/metal2vulkan/src/pipeline/compile/key.rs b/crates/metal2vulkan/src/pipeline/compile/key.rs
+index e808ea9acd9db8a1119d785be4957137391cc174..90f8564083876fdbb8375731fe2695bcae251ab7 100644
+--- a/crates/metal2vulkan/src/pipeline/compile/key.rs
++++ b/crates/metal2vulkan/src/pipeline/compile/key.rs
+@@ -417,6 +417,10 @@ pub fn function_key(
+         h.bytes(b"depth-range-fold");
+     }
+     // Appended only when set.
++    if inputs.viewport_transform_disabled {
++        h.bytes(b"viewport-transform-disabled");
++    }
++    // Appended only when set.
+     if inputs.push_base != 0 {
+         h.bytes(b"push-base").u64(u64::from(inputs.push_base));
+     }
+diff --git a/crates/metal2vulkan/src/pipeline/compile/tests.rs b/crates/metal2vulkan/src/pipeline/compile/tests.rs
+index d9fb4c28d288ad956bcc617d3e52df337a1e2667..103f0a4d72c3bf6a2ff107fdf59eec085fa868aa 100644
+--- a/crates/metal2vulkan/src/pipeline/compile/tests.rs
++++ b/crates/metal2vulkan/src/pipeline/compile/tests.rs
+@@ -670,6 +670,7 @@ fn the_inputs_encoding_is_the_earlier_derived_debug() {
+                 .replace(", tessellation: None", "")
+                 .replace(", region_viewports: false", "")
+                 .replace(", depth_range_fold: false", "")
++                .replace(", viewport_transform_disabled: false", "")
+                 .replace(", push_base: 0", "")
+                 .replace(", word_bound_buffers: {}", "")
+                 .replace(", uniform_constant_buffers: false", "")
+@@ -688,6 +689,23 @@ fn the_inputs_encoding_is_the_earlier_derived_debug() {
+     }
+ }
+ 
++/// `viewport_transform_disabled` must produce a distinct compile key so disabled-viewport twins
++/// never collide with normal vertex shaders in the persistent cache.
++#[test]
++fn viewport_transform_disabled_changes_compile_key() {
++    let air = [0u8; 32];
++    let consts = FunctionConstantValues::default();
++    let profile = [1u8; 32];
++    let dyn_key = super::key::DynamicKey::default();
++    let base = LoweringInputs::new();
++    let mut disabled = LoweringInputs::new();
++    disabled.viewport_transform_disabled = true;
++    let k_base = super::key::function_key(&air, "vert", &consts, &profile, &base, (&[], &dyn_key));
++    let k_disabled =
++        super::key::function_key(&air, "vert", &consts, &profile, &disabled, (&[], &dyn_key));
++    assert_ne!(k_base.digest(), k_disabled.digest());
++}
++
+ /// A panic in the lowering path is `Internal(Panic)`, never an unwind into the caller.
+ #[test]
+ fn a_lowering_panic_surfaces_as_internal() {

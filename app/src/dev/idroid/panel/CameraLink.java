@@ -1465,9 +1465,24 @@ final class CameraLink implements Closeable {
             builder.set(CaptureRequest.SCALER_ROTATE_AND_CROP, cameraRotation);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && zoomRatio != null)
             builder.set(CaptureRequest.CONTROL_ZOOM_RATIO, zoomRatio);
-        if (template != CameraDevice.TEMPLATE_STILL_CAPTURE && fps > 30) {
-            Range<Integer> range = supportedFpsRange(sourceInfo, fps);
+        if (template != CameraDevice.TEMPLATE_STILL_CAPTURE && fps >= 24) {
+            Range<Integer> range = fps > 30
+                    ? supportedFpsRange(sourceInfo, fps)
+                    : (sourceInfo == null ? null : selectFpsRange(
+                            sourceInfo.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES), fps));
             if (range != null) builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, range);
+        }
+        if (template != CameraDevice.TEMPLATE_STILL_CAPTURE && sourceInfo != null) {
+            int[] stabModes = sourceInfo.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES);
+            if (stabModes != null) {
+                for (int mode : stabModes) {
+                    if (mode == CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF) {
+                        builder.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
+                                CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF);
+                        break;
+                    }
+                }
+            }
         }
         // Keep Pixel 10 HAL edge sharpening active above 30 fps so provider.m's pump thread
         // does not stall on scalar CPU luma sharpening every 16.6 ms frame.

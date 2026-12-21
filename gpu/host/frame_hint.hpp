@@ -131,6 +131,12 @@ class FrameHint {
     return ThreadKind::kHost;
   }
 
+  // Whether `tid` is currently a live thread in this process (avoids VFS /proc access and
+  // rejects TIDs recycled into another process).
+  static bool proc_thread_alive(int32_t tid) {
+    return tid > 0 && syscall(SYS_tgkill, getpid(), static_cast<pid_t>(tid), 0) == 0;
+  }
+
   // The hint service's functions, this process's threads and clock, and what each of those
   // threads is: the platform's below, a test's where it gives them.
   struct Seams {
@@ -140,6 +146,8 @@ class FrameHint {
     ThreadKind (*thread_kind)(int32_t tid) = nullptr;
     // Cumulative CPU time in ns for `tid` (schedstat field 1); 0 on read error.
     uint64_t (*thread_cpu_ns)(int32_t tid) = nullptr;
+    // Whether a thread of this process still exists before handing a cached snapshot to ADPF.
+    bool (*thread_alive)(int32_t tid) = nullptr;
     // A guest thread's name, false where the thread is gone: one that is gone or now another's
     // leaves the guest's session.
     bool (*guest_comm)(int32_t tid, char (&comm)[64]) = nullptr;
@@ -252,6 +260,7 @@ class FrameHint {
     if (!seams_.self) seams_.self = &FrameHint::self_tid;
     if (!seams_.thread_kind) seams_.thread_kind = &FrameHint::thread_kind;
     if (!seams_.thread_cpu_ns) seams_.thread_cpu_ns = &FrameHint::proc_thread_cpu_ns;
+    if (!seams_.thread_alive && !seams_.threads) seams_.thread_alive = &FrameHint::proc_thread_alive;
     if (!seams_.guest_comm) seams_.guest_comm = &FrameHint::any_thread_comm;
   }
 
@@ -378,6 +387,7 @@ class FrameHint {
         eligible.push_back({tid, ThreadKind::kWindow, true, 0});
         continue;
       }
+      if (seams_.thread_alive && !seams_.thread_alive(tid)) continue;
       const ThreadKind kind = seams_.thread_kind(tid);
       if (kind == ThreadKind::kLibrary) continue;
       uint64_t delta = 0;
