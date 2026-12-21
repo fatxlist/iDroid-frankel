@@ -767,6 +767,7 @@ static void pump(CFTypeRef stream, int fd, uint64_t session, CFStringRef port) {
     // Allow up to 400 ms more at 30 fps, including the first replies after setup.
     NSDictionary *startupLimits = @{(id)kCVPixelBufferPoolAllocationThresholdKey : @18};
     int drainFrames = 0;
+    int discarded = 0;
     while (buf && active) {
       // The kind byte: 0 a continuous frame, 1 a still; bit 7 says the camera left the frame
       // unsharpened, for the guest to sharpen (CameraLink above 30 fps, sharpen.h).
@@ -826,6 +827,9 @@ static void pump(CFTypeRef stream, int fd, uint64_t session, CFStringRef port) {
             NSArray *complete = stream_outputs(state->properties, &startingStill, true);
             if (complete.count) {
               reshape = true;
+            } else if (++discarded >= 5 && outputs.count > 0) {
+              // Avoid discarding forever if Fig leaves StillImage without a pool while preview is live.
+              discarded = 0;
             } else {
               discard = true;
               state->outputsChanged = true;  // retry as the remaining properties arrive
@@ -836,6 +840,7 @@ static void pump(CFTypeRef stream, int fd, uint64_t session, CFStringRef port) {
         [previous release];
         if (!active || reshape) break;
         if (discard) continue;
+        discarded = 0;
         int64_t ts;
         memcpy(&ts, buf, sizeof(ts));
         if (!first) {

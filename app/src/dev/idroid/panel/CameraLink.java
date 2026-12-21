@@ -37,13 +37,18 @@ import android.view.Surface;
 import java.io.Closeable;
 import java.io.EOFException;
 import java.io.File;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.nio.charset.StandardCharsets;
+import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Date;
 import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import org.json.JSONObject;
@@ -252,9 +257,13 @@ final class CameraLink implements Closeable {
                 currentClientOrder = order;
             }
             if (previous != null) {
+                cameraLog("preempting previous client for mode=" + mode + " fps=" + client.fps
+                        + " wanted=" + wanted);
                 // The replacement may leave before open() releases the old camera.
                 handler.post(() -> releaseCameraIf(previous));
                 disconnect(previous.socket);
+            } else {
+                cameraLog("client connect mode=" + mode + " fps=" + client.fps + " wanted=" + wanted);
             }
             Client active = client;
             activity.runOnUiThread(() -> startWhenAllowed(active));
@@ -272,12 +281,17 @@ final class CameraLink implements Closeable {
                     final int fps = control.fps;
                     handler.post(() -> applyFps(active, fps));
                 } else if (control.kind == Control.COUNTS) {
-                    Log.i("iDroidCamera", "provider: " + control.read + " frames in, " + control.emitted
-                            + " given to the capture graph, no buffer for " + control.noBuffer);
+                    String msg = "provider: " + control.read + " frames in, " + control.emitted
+                            + " given to the capture graph, no buffer for " + control.noBuffer;
+                    Log.i("iDroidCamera", msg);
+                    cameraLog(msg);
                 }
             }
         } catch (IOException e) {
-            if (!closed) Log.w("iDroidCamera", "Capture connection closed", e);
+            if (!closed) {
+                Log.w("iDroidCamera", "Capture connection closed", e);
+                cameraLog("Capture connection closed: " + e);
+            }
         } finally {
             if (client != null) {
                 Client finishing = client;
@@ -286,9 +300,28 @@ final class CameraLink implements Closeable {
                     wasCurrent = (current == finishing);
                     if (wasCurrent) current = null;
                 }
-                if (wasCurrent) Log.i("iDroidCamera", "stream ended" + (paused ? " while away" : ""));
+                if (wasCurrent) {
+                    String msg = "stream ended" + (paused ? " while away" : "");
+                    Log.i("iDroidCamera", msg);
+                    cameraLog(msg);
+                }
                 if (wasCurrent) handler.post(() -> releaseCameraIf(finishing));
             }
+        }
+    }
+
+    private static final Object CAM_LOG_LOCK = new Object();
+
+    private void cameraLog(String msg) {
+        synchronized (CAM_LOG_LOCK) {
+            try {
+                File f = new File(activity.getFilesDir(), "camera.log");
+                boolean append = f.length() < 64 * 1024;
+                String ts = new SimpleDateFormat("HH:mm:ss.SSS", Locale.US).format(new Date());
+                try (FileOutputStream out = new FileOutputStream(f, append)) {
+                    out.write(("[" + ts + "] " + msg + "\n").getBytes(StandardCharsets.UTF_8));
+                }
+            } catch (IOException ignored) { }
         }
     }
 
@@ -1567,10 +1600,12 @@ final class CameraLink implements Closeable {
                         client.sentPreview = new Size(reader.getWidth(), reader.getHeight());
                         client.sentStill = new Size(still.getWidth(), still.getHeight());
                     }
-                    Log.i("iDroidCamera", "Camera2 " + camera.getId() + " preview " + reader.getWidth() + "x" +
+                    String cfgMsg = "Camera2 " + camera.getId() + " preview " + reader.getWidth() + "x" +
                           reader.getHeight() + " still " + still.getWidth() + "x" + still.getHeight() + " copy rotation " + copyRotation
                           + (zoomRatio == null ? "" : " zoom " + zoomRatio) + (fps > 30 ? " fps " + fps : "")
-                          + (client.wanted == null ? "" : " asked " + client.wanted.getWidth() + "x" + client.wanted.getHeight()));
+                          + (client.wanted == null ? "" : " asked " + client.wanted.getWidth() + "x" + client.wanted.getHeight());
+                    Log.i("iDroidCamera", cfgMsg);
+                    cameraLog(cfgMsg);
                     // Frames are flagged unsharpened once the camera says it switched its edge
                     // enhancement off: what the first capture result of this stream reports.
                     client.unsharpened = false;
