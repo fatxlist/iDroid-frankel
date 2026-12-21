@@ -3503,6 +3503,16 @@ bool disk_node(const char* name, bool* raw, uint32_t* rdev) {
   return false;
 }
 
+const char* boot_volume_uuid() {
+  load();
+  for (const Node& n : g_nodes) {
+    if (n.cls != "AppleAPFSVolume" || n.name != "Macintosh HD") continue;
+    const Value* uuid = n.props.get("UUID");
+    if (uuid && uuid->t == Value::kString) return uuid->s.c_str();
+  }
+  return nullptr;
+}
+
 uint64_t user_client_trap(const uint64_t* a) {
   load();
   uint64_t data = 0;
