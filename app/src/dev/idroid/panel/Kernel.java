@@ -61,8 +61,12 @@ final class Kernel {
 
     /** Boots iOS unless it is running already (from this or an earlier app process). */
     static synchronized State boot(Context c) {
+        return boot(c, (Gpu.ProgressListener) null);
+    }
+
+    static synchronized State boot(Context c, Gpu.ProgressListener progress) {
         if (shuttingDown) return State.FAILED;
-        return boot(c, false);
+        return boot(c, false, progress);
     }
 
     static synchronized State safeBoot(Context c) throws IOException {
@@ -78,10 +82,10 @@ final class Kernel {
         if (!Gpu.cpuAllowed(c, home(c)) && Gpu.probe(c).cpuRendering())
             throw new IOException(c.getString(R.string.gpu_required));
         offline(c);
-        return boot(c, true);
+        return boot(c, true, null);
     }
 
-    private static State boot(Context c, boolean safe) {
+    private static State boot(Context c, boolean safe, Gpu.ProgressListener progress) {
         final boolean restartedForGpu = restartingForGpu;
         restartingForGpu = false;  // of this call alone, also where it starts nothing
         gpuGaveUp = false;
@@ -172,7 +176,8 @@ final class Kernel {
                 cmd.add(display.spec());
             }
         }
-        java.util.List<String> gpu = safe ? java.util.Collections.emptyList() : Gpu.start(c, home, display, camera);
+        java.util.List<String> gpu = safe ? java.util.Collections.emptyList()
+                : Gpu.start(c, home, display, camera, progress);
         boolean cpuDisplay = gpu.isEmpty() || gpu.contains("--gpu-only");
         if (cpuDisplay && !safe && program.isEmpty() && !Gpu.cpuAllowed(c, home)
                 && !BootStats.requestsGpu(withProgram(extra))) {

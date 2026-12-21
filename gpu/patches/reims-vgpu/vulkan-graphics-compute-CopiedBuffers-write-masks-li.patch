@@ -1,0 +1,284 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fatxlist <140213329+fatxlist@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 13:31:38 +0400
+Subject: [PATCH] vulkan,graphics: compute CopiedBuffers write masks, live
+ compile-status, 200ms precompile progress
+
+Signed-off-by: fatxlist <140213329+fatxlist@users.noreply.github.com>
+---
+ .../src/rt_platform/compute.rs                | 97 +++++++++++++++++--
+ crates/reims-vgpu/src/graphics.rs             |  2 +-
+ crates/reims-vgpu/src/graphics/compile.rs     |  2 +
+ crates/reims-vgpu/src/graphics/precompile.rs  | 44 +++++++++
+ 4 files changed, 136 insertions(+), 9 deletions(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/compute.rs b/crates/reims-vgpu-vulkan/src/rt_platform/compute.rs
+index 45bab89997b6f7ed7363bf73f38ea42da5eb3c31..66cc4c7d7cfde73269fd5e9160b885a02fd98fc0 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/compute.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/compute.rs
+@@ -152,6 +152,71 @@ struct Open {
+     /// What its commands name, for a lost device's lines (`super::fault`'s docs, "The command
+     /// buffers in flight"), which join its command buffer's as it ends or goes.
+     naming: Naming,
++    /// Currently bound copied buffers (`0..31`) and the active kernel's writable buffer slot mask,
++    /// so read-only compute buffers avoid unnecessary `merge_back` syncs.
++    copied_buffers: ComputeCopiedBuffers,
++}
++
++#[derive(Default)]
++struct ComputeCopiedBuffers {
++    slots: [Option<(super::RtObj<super::RtBuffer>, u64)>; 31],
++    write_mask: u32,
++}
++
++impl ComputeCopiedBuffers {
++    fn bind(
++        &mut self,
++        index: u32,
++        buffer: Option<&super::RtObj<super::RtBuffer>>,
++        offset: u64,
++        used: &Used,
++    ) {
++        let Some(slot) = self.slots.get_mut(index as usize) else {
++            return;
++        };
++        let Some(buffer) = buffer.filter(|b| b.copied().is_some()) else {
++            *slot = None;
++            return;
++        };
++        let len = buffer.byte_length();
++        let start = offset.min(len);
++        match slot {
++            Some((old, old_offset)) if old.id() == buffer.id() => {
++                if start < *old_offset {
++                    *old_offset = start;
++                    used.buffer_ranges(buffer, false, std::iter::once(start..len));
++                }
++            }
++            _ => {
++                used.buffer_ranges(buffer, false, std::iter::once(start..len));
++                *slot = Some((buffer.clone_ref(), start));
++            }
++        }
++    }
++
++    fn set_offset(&mut self, index: u32, offset: u64, used: &Used) {
++        let Some(Some((buffer, old_offset))) = self.slots.get_mut(index as usize) else {
++            return;
++        };
++        let len = buffer.byte_length();
++        let start = offset.min(len);
++        if start < *old_offset {
++            *old_offset = start;
++            used.buffer_ranges(buffer, false, std::iter::once(start..len));
++        }
++    }
++
++    fn note_dispatch_writes(&self, used: &Used) {
++        let mut mask = self.write_mask;
++        while mask != 0 {
++            let index = mask.trailing_zeros() as usize;
++            mask &= mask - 1;
++            if let Some(Some((buffer, min_off))) = self.slots.get(index) {
++                let len = buffer.byte_length();
++                used.buffer_ranges(buffer, true, std::iter::once((*min_off).min(len)..len));
++            }
++        }
++    }
+ }
+ 
+ impl RtComputeEncoder {
+@@ -171,6 +236,7 @@ impl RtComputeEncoder {
+                 pipeline: None,
+                 kernel: None,
+                 naming: Naming::new(kept.encoded(), names),
++                copied_buffers: ComputeCopiedBuffers::default(),
+             }),
+             mark,
+             kept,
+@@ -199,6 +265,7 @@ impl RtComputeEncoder {
+             rt: encoder,
+             pipeline,
+             kernel,
++            copied_buffers,
+             ..
+         } = open;
+         let Some(e) = encoder.as_mut() else {
+@@ -215,6 +282,7 @@ impl RtComputeEncoder {
+                 let dispatch = || e.dispatch_threadgroups(groups, threads);
+                 held(&self.fills, dispatch, unfilled_at_dispatch)
+                     .map_err(|refused| self.unmade(sel, refused))?;
++                copied_buffers.note_dispatch_writes(self.kept.copies());
+                 DIRECT_DISPATCHES.fetch_add(1, Ordering::Relaxed);
+             }
+             ComputeCmd::DispatchThreadgroupsIndirect {
+@@ -230,6 +298,7 @@ impl RtComputeEncoder {
+                     || e.dispatch_threadgroups_with_indirect_buffer(buffer.rt(), offset, threads);
+                 held(&self.fills, dispatch, unfilled_at_dispatch)
+                     .map_err(|refused| self.unmade(sel, refused))?;
++                copied_buffers.note_dispatch_writes(self.kept.copies());
+                 INDIRECT_DISPATCHES.fetch_add(1, Ordering::Relaxed);
+             }
+             ComputeCmd::DispatchThreads {
+@@ -242,6 +311,7 @@ impl RtComputeEncoder {
+                 let dispatch = || e.dispatch_threads(grid, threads);
+                 held(&self.fills, dispatch, unfilled_at_dispatch)
+                     .map_err(|refused| self.unmade(sel, refused))?;
++                copied_buffers.note_dispatch_writes(self.kept.copies());
+                 DIRECT_DISPATCHES.fetch_add(1, Ordering::Relaxed);
+             }
+             ComputeCmd::DispatchThreadsIndirect { .. } => {
+@@ -266,14 +336,22 @@ impl RtComputeEncoder {
+             ComputeCmd::MemoryBarrierWithResources { .. }
+             | ComputeCmd::MemoryBarrierWithScope { .. } => e.memory_barrier(),
+             ComputeCmd::SetBufferOffset { offset, index } => {
+-                e.set_buffer_offset(offset, small(index)?)?;
++                let slot = small(index)?;
++                e.set_buffer_offset(offset, slot)?;
++                if super::copied::any() {
++                    copied_buffers.set_offset(slot, offset, self.kept.copies());
++                }
+             }
+             ComputeCmd::SetBufferOffsetAttributeStride {
+                 offset,
+                 stride,
+                 index,
+             } => {
+-                e.set_buffer_offset_with_attribute_stride(offset, stride, small(index)?)?;
++                let slot = small(index)?;
++                e.set_buffer_offset_with_attribute_stride(offset, stride, slot)?;
++                if super::copied::any() {
++                    copied_buffers.set_offset(slot, offset, self.kept.copies());
++                }
+             }
+             ComputeCmd::SetBuffersAttributeStrides {
+                 buffers,
+@@ -284,8 +362,10 @@ impl RtComputeEncoder {
+                 let at = slots(range, &[buffers.len(), offsets.len(), strides.len()])?;
+                 let binds = buffers.iter().zip(offsets).zip(strides).zip(at);
+                 for (((buffer, &offset), &stride), index) in binds {
+-                    let buffer = buffer.map(|b| b.rt());
+-                    e.set_buffer_with_attribute_stride(buffer, offset, stride, index)?;
++                    e.set_buffer_with_attribute_stride(buffer.map(|b| b.rt()), offset, stride, index)?;
++                    if super::copied::any() {
++                        copied_buffers.bind(index, *buffer, offset, self.kept.copies());
++                    }
+                 }
+             }
+             ComputeCmd::SetBuffers {
+@@ -296,17 +376,22 @@ impl RtComputeEncoder {
+                 let at = slots(range, &[buffers.len(), offsets.len()])?;
+                 for ((buffer, &offset), index) in buffers.iter().zip(offsets).zip(at) {
+                     e.set_buffer(buffer.map(|b| b.rt()), offset, index)?;
++                    if super::copied::any() {
++                        copied_buffers.bind(index, *buffer, offset, self.kept.copies());
++                    }
+                 }
+             }
+             ComputeCmd::SetComputePipelineState { state } => {
+                 let Some(state) = state else {
+                     *pipeline = None;
+                     *kernel = None;
++                    copied_buffers.write_mask = 0;
+                     return Ok(());
+                 };
+                 e.set_compute_pipeline_state(state.rt())?;
+                 let id = state.id();
+                 if *pipeline != Some(id) {
++                    copied_buffers.write_mask = state.rt().writable_buffer_mask();
+                     self.kept.keep(id, || Box::new(state.clone_ref()));
+                     *pipeline = Some(id);
+                     *kernel = state.kernel().cloned();
+@@ -529,10 +614,6 @@ fn note_copies(used: &Used, cmd: &ComputeCmd<'_, RtPlatform>) {
+             let end = start.saturating_add(24).min(buf_len);
+             used.buffer_ranges(buffer, false, std::iter::once(start..end));
+         }
+-        ComputeCmd::SetBuffers { buffers, .. }
+-        | ComputeCmd::SetBuffersAttributeStrides { buffers, .. } => {
+-            buffers.iter().flatten().for_each(|b| used.buffer(b));
+-        }
+         ComputeCmd::UseHeaps { heaps } => heaps.iter().flatten().for_each(|h| used.heap(h)),
+         ComputeCmd::UseResources { resources, usage } => {
+             resources
+diff --git a/crates/reims-vgpu/src/graphics.rs b/crates/reims-vgpu/src/graphics.rs
+index 81291b50e169e1ced296e999a407c2645765b360..0b4d3f09ced3e736f91cf09f30afd0e33d91fa17 100644
+--- a/crates/reims-vgpu/src/graphics.rs
++++ b/crates/reims-vgpu/src/graphics.rs
+@@ -5376,7 +5376,7 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+                                     }
+                                 }
+                                 let d = done_cnt.fetch_add(1, Ordering::Relaxed) + 1;
+-                                if w == 0 && last.elapsed() >= Duration::from_secs(1) {
++                                if w == 0 && last.elapsed() >= Duration::from_millis(200) {
+                                     precompile::progress(
+                                         "running",
+                                         d,
+diff --git a/crates/reims-vgpu/src/graphics/compile.rs b/crates/reims-vgpu/src/graphics/compile.rs
+index 3f53a9f46e326c39578407d4adaa361251e12dd4..8433cf097b08dd8570ee593f808b88de8303e9d8 100644
+--- a/crates/reims-vgpu/src/graphics/compile.rs
++++ b/crates/reims-vgpu/src/graphics/compile.rs
+@@ -837,7 +837,9 @@ fn run(shared: &Shared, queued: Queued) {
+         .and_then(|_| rt_platform::device::render_make_parts());
+     trace::event("cmpstart", &[of.obj_id]);
+     let in_flight = InFlight::set(&text);
++    let _live = super::precompile::live_begin();
+     let made = job();
++    drop(_live);
+     drop(in_flight);
+     trace::event("cmpend", &[of.obj_id]);
+     let others = pipeline.map(|begun| shared.pipelines.end(begun));
+diff --git a/crates/reims-vgpu/src/graphics/precompile.rs b/crates/reims-vgpu/src/graphics/precompile.rs
+index a27473530da0510107046e1fadafe98c5fb3d561..a0814d8db7ef5c74ac5f28e419b2433072c86bc4 100644
+--- a/crates/reims-vgpu/src/graphics/precompile.rs
++++ b/crates/reims-vgpu/src/graphics/precompile.rs
+@@ -348,6 +348,50 @@ pub(crate) fn progress(state: &str, done: usize, total: usize, skipped: usize) {
+     }
+ }
+ 
++static LIVE_ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
++static LIVE_COMPLETED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++static LIVE_LAST_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++
++fn live_write(active: usize, completed: u64, force: bool) {
++    use std::sync::atomic::Ordering;
++    let Some(store) = store() else { return };
++    let Some(parent) = store.dir.parent() else {
++        return;
++    };
++    let now = SystemTime::now()
++        .duration_since(SystemTime::UNIX_EPOCH)
++        .map_or(0, |d| d.as_millis() as u64);
++    if !force {
++        let last = LIVE_LAST_MS.load(Ordering::Relaxed);
++        if now.saturating_sub(last) < 200 {
++            return;
++        }
++    }
++    LIVE_LAST_MS.store(now, Ordering::Relaxed);
++    let line = format!("{active} {completed}\n");
++    let _ = write_whole(&parent.join("compile-status"), line.as_bytes());
++}
++
++pub(crate) struct LiveCompile;
++
++impl Drop for LiveCompile {
++    fn drop(&mut self) {
++        use std::sync::atomic::Ordering;
++        let completed = LIVE_COMPLETED.fetch_add(1, Ordering::AcqRel) + 1;
++        let prev = LIVE_ACTIVE.fetch_sub(1, Ordering::AcqRel);
++        let active = prev.saturating_sub(1);
++        live_write(active, completed, active == 0);
++    }
++}
++
++pub(crate) fn live_begin() -> LiveCompile {
++    use std::sync::atomic::Ordering;
++    let prev = LIVE_ACTIVE.fetch_add(1, Ordering::AcqRel);
++    let completed = LIVE_COMPLETED.load(Ordering::Relaxed);
++    live_write(prev + 1, completed, prev == 0);
++    LiveCompile
++}
++
+ /// Asks the writer to prune, after what it has queued.
+ pub(crate) fn prune_now() {
+     if let Some(store) = store() {

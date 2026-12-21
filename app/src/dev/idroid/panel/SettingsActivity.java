@@ -388,6 +388,9 @@ public final class SettingsActivity extends Activity {
         ui.switchRow(g, getString(R.string.settings_performance),
                 getString(R.string.settings_performance_detail), PerformanceOverlay.enabled(this),
                 (button, checked) -> PerformanceOverlay.setEnabled(this, checked));
+        ui.switchRow(g, getString(R.string.settings_shader_overlay),
+                getString(R.string.settings_shader_overlay_detail), ShaderCompileOverlay.enabled(this),
+                (button, checked) -> ShaderCompileOverlay.setEnabled(this, checked));
         if (current == Device.PHONE)
             row(g, getString(R.string.experiments), getString(R.string.experiments_detail), v -> go(Page.EXPERIMENTS));
         row(g, getString(R.string.settings_feedback), getString(R.string.settings_feedback_detail), v -> feedback());

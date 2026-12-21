@@ -1362,8 +1362,11 @@ uint64_t trap(uint32_t index, const uint64_t* p) {
       if (!local(id, &l)) return static_cast<uint32_t>(kIOReturnNotFound);
       bool read_only = p[1] & 1;
       // A surface the GPU works on in place: its pixels hold what the GPU drew once the lock
-      // is given, and what a CPU writes under it the GPU reads at its next use.
-      if (index == 2 && word(l, kStOnGpu)->load(std::memory_order_relaxed)) gpu::surface_lock(id, read_only);
+      // is given, and what a CPU wrote under a write lock advances cpu_gen once unlocked too
+      // so concurrent GPU readers never cache pre-write/mid-write pixels.
+      if ((index == 2 || (index == 3 && !read_only)) &&
+          word(l, kStOnGpu)->load(std::memory_order_relaxed))
+        gpu::surface_lock(id, read_only);
       uint32_t seed = (index == 3 && !read_only) ? word(l, kStSeed)->fetch_add(1) + 1 : word(l, kStSeed)->load();
       if (p[2]) memcpy(reinterpret_cast<void*>(p[2]), &seed, 4);
       return 0;

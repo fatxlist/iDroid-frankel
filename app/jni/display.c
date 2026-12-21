@@ -203,12 +203,13 @@ static void set_rate(ASurfaceTransaction* t) {
         dlsym(RTLD_DEFAULT, "ASurfaceTransaction_setFrameRate");
   }
   if (!g_layer || g_rate == g_rate_set) return;
+  const int8_t compat = g_rate >= 60.0f ? 1 /* ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_FIXED_SOURCE */
+                                        : 0 /* ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT */;
   if (set_strategy) {
-    set_strategy(t, g_layer->control, g_rate, 0 /* ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT */,
-                 1 /* ANATIVEWINDOW_CHANGE_FRAME_RATE_ALWAYS */);
+    set_strategy(t, g_layer->control, g_rate, compat, 1 /* ANATIVEWINDOW_CHANGE_FRAME_RATE_ALWAYS */);
     g_rate_set = g_rate;
   } else if (set_compat) {
-    set_compat(t, g_layer->control, g_rate, 0 /* ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT */);
+    set_compat(t, g_layer->control, g_rate, compat);
     g_rate_set = g_rate;
   }
 }

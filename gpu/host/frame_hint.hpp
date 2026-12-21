@@ -437,11 +437,12 @@ class FrameHint {
       list->push_back(entry.tid);
     }
     // Hysteresis keeps held active workers ahead of peers unless an unheld worker has >=2x CPU
-    // delta (and >=1 ms), while any active worker immediately evicts an idle held worker (0 ns).
+    // delta (and >=1 ms), and gives held idle workers a 0.5 ms floor so sub-millisecond jitter
+    // does not churn Binder setThreads every 2 seconds.
     auto effective_delta = [&](const ClassifiedThread& w) -> uint64_t {
       const bool held = std::binary_search(tids_.begin(), tids_.end(), w.tid);
       if (!held) return w.cpu_delta;
-      if (w.cpu_delta == 0) return 0;
+      if (w.cpu_delta == 0) return 500000ULL;
       const uint64_t doubled = w.cpu_delta > (UINT64_MAX / 2) ? UINT64_MAX : w.cpu_delta * 2;
       return std::max<uint64_t>(doubled, 1000000ULL);
     };

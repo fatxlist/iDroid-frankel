@@ -74,7 +74,16 @@ final class Gpu {
      * Starts the host and returns ikernel's options for a boot that draws with it; none
      * where there is no host to start. See attempts() for driver and compositor selection.
      */
+    interface ProgressListener {
+        void onProgress(String title, String detail);
+    }
+
     static List<String> start(Context c, File home, PhoneDisplay display, boolean enableCamera) {
+        return start(c, home, display, enableCamera, null);
+    }
+
+    static List<String> start(Context c, File home, PhoneDisplay display, boolean enableCamera,
+                              ProgressListener progress) {
         if (cpuChosen(c) || !supportsHost()) return Collections.emptyList();
         String libs = c.getApplicationInfo().nativeLibraryDir;
         File host = new File(libs, HOST);
@@ -89,6 +98,7 @@ final class Gpu {
             boolean cacheCold = invalidateStaleCache(c, dir, host, bundleDst);
             new File(precompileDir, "force").delete();
             new File(precompileDir, "stop").delete();
+            new File(dir, "compile-status").delete();
             List<Attempt> order = attempts(home);
             if (log.exists() && !log.renameTo(new File(home, "gpu-host.previous.log")))
                 Log.w(TAG, "Cannot rotate GPU host log");
@@ -126,7 +136,7 @@ final class Gpu {
                 Process p = launch(cmd, dir, log, a.small, precompile);
                 // It listens once it has its device: a moment where there is one.
                 if (listens(p, log, from, SOCKET)) {
-                    if (warmPrecompile) waitForPrecompile(p, precompile);
+                    if (warmPrecompile) waitForPrecompile(c, p, precompile, progress);
                     if (a.probe == Probe.YES)
                         Kernel.watchGpu(p, Kernel.generation(), home, early);
                     Log.i(TAG, "the GPU's host is up (" + a.name() + ", " + a.probe + ")");
@@ -276,16 +286,35 @@ final class Gpu {
         return names != null && names.length > 0;
     }
 
-    private static void waitForPrecompile(Process p, File dir) throws InterruptedException {
-        File progress = new File(dir, "progress");
-        long deadline = System.currentTimeMillis() + 45000L;
+    private static void waitForPrecompile(Context c, Process p, File dir, ProgressListener progress)
+            throws InterruptedException {
+        File progressFile = new File(dir, "progress");
+        String title = c.getString(R.string.status_precompiling);
+        if (progress != null)
+            progress.onProgress(title, c.getString(R.string.status_precompiling_preparing));
+        long deadline = System.currentTimeMillis() + 90000L;
         while (p.isAlive() && System.currentTimeMillis() < deadline) {
-            List<String> lines = Kernel.lines(progress);
+            List<String> lines = Kernel.lines(progressFile);
             if (!lines.isEmpty()) {
                 String state = lines.get(0).trim();
                 if (state.startsWith("done ") || state.startsWith("stopped ")) {
                     Log.i(TAG, "precompile warm-up finished: " + state);
+                    if (progress != null) progress.onProgress("", "");
                     return;
+                }
+                if (progress != null && state.startsWith("running ")) {
+                    String[] parts = state.split("\\s+");
+                    if (parts.length >= 3) {
+                        try {
+                            int done = Integer.parseInt(parts[1]);
+                            int total = Integer.parseInt(parts[2]);
+                            if (total > 0) {
+                                int pct = Math.min(100, (int) ((done * 100L) / total));
+                                progress.onProgress(title,
+                                        c.getString(R.string.status_precompiling_progress, done, total, pct));
+                            }
+                        } catch (NumberFormatException ignored) { }
+                    }
                 }
             }
             Thread.sleep(200);
@@ -293,7 +322,8 @@ final class Gpu {
         try {
             new File(dir, "stop").createNewFile();
         } catch (IOException ignored) { }
-        Log.i(TAG, "precompile warm-up capped after 45s");
+        if (progress != null) progress.onProgress("", "");
+        Log.i(TAG, "precompile warm-up capped after 90s");
     }
 
     /** The host started in `dir`, its output added to `log`, its caches (compiled pipelines) under HOME. */

@@ -681,6 +681,65 @@ static bool fill_nv12(CVPixelBufferRef pixel, const uint8_t *luma, const uint8_t
   CVPixelBufferUnlockBaseAddress(pixel, 0);
   return err == kvImageNoError;
 }
+
+static bool fill_bgra(CVPixelBufferRef pixel, const uint8_t *luma, const uint8_t *chroma,
+                      size_t width, size_t height, bool use709, bool fullRange) {
+  static vImage_YpCbCrToARGB tables[4];
+  static bool valid[4];
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{
+    const vImage_YpCbCrToARGBMatrix *matrices[2] = {kvImage_YpCbCrToARGBMatrix_ITU_R_601_4,
+                                                    kvImage_YpCbCrToARGBMatrix_ITU_R_709_2};
+    for (int m = 0; m < 2; ++m) {
+      for (int f = 0; f < 2; ++f) {
+        vImage_YpCbCrPixelRange range = {f ? 0 : 16, 128, f ? 255 : 235, f ? 255 : 240,
+                                        255, 0, 255, 0};
+        valid[m * 2 + f] =
+            vImageConvert_YpCbCrToARGB_GenerateConversion(matrices[m], &range, &tables[m * 2 + f],
+                                                          kvImage420Yp8_CbCr8, kvImageARGB8888, 0) ==
+            kvImageNoError;
+      }
+    }
+  });
+  int key = (use709 ? 2 : 0) + (fullRange ? 1 : 0);
+  if (!valid[key] || CVPixelBufferLockBaseAddress(pixel, 0)) return false;
+  const size_t dstWidth = CVPixelBufferGetWidth(pixel);
+  const size_t dstHeight = CVPixelBufferGetHeight(pixel);
+  size_t cropWidth = width, cropHeight = height;
+  if (width * dstHeight > height * dstWidth)
+    cropWidth = (height * dstWidth / dstHeight) & ~(size_t)1;
+  else if (width * dstHeight < height * dstWidth)
+    cropHeight = (width * dstHeight / dstWidth) & ~(size_t)1;
+  const size_t left = ((width - cropWidth) / 2) & ~(size_t)1;
+  const size_t top = ((height - cropHeight) / 2) & ~(size_t)1;
+  vImage_Buffer srcY = {(void *)(luma + top * width + left), cropHeight, cropWidth, width};
+  vImage_Buffer srcCbCr = {(void *)(chroma + (top / 2) * width + left), cropHeight / 2,
+                           cropWidth / 2, width};
+  vImage_Buffer dst = {CVPixelBufferGetBaseAddress(pixel), dstHeight, dstWidth,
+                       CVPixelBufferGetBytesPerRow(pixel)};
+  const uint8_t bgra[] = {3, 2, 1, 0};
+  vImage_Error err = kvImageNoError;
+  if (cropWidth == dstWidth && cropHeight == dstHeight) {
+    err = vImageConvert_420Yp8_CbCr8ToARGB8888(&srcY, &srcCbCr, &dst, &tables[key], bgra, 255,
+                                              kvImageNoFlags);
+  } else {
+    size_t rowBytes = cropWidth * 4;
+    size_t need = rowBytes * cropHeight;
+    uint8_t *scratch = malloc(need);
+    if (!scratch) {
+      CVPixelBufferUnlockBaseAddress(pixel, 0);
+      return false;
+    }
+    vImage_Buffer tmp = {scratch, cropHeight, cropWidth, rowBytes};
+    err = vImageConvert_420Yp8_CbCr8ToARGB8888(&srcY, &srcCbCr, &tmp, &tables[key], bgra, 255,
+                                              kvImageNoFlags);
+    if (err == kvImageNoError)
+      err = vImageScale_ARGB8888(&tmp, &dst, NULL, kvImageNoFlags);
+    free(scratch);
+  }
+  CVPixelBufferUnlockBaseAddress(pixel, 0);
+  return err == kvImageNoError;
+}
 static bool read_all(int fd, void *out, size_t length) {
   uint8_t *p = out;
   while (length) {
@@ -787,9 +846,11 @@ static void pump(CFTypeRef stream, int fd, uint64_t session, CFStringRef port) {
       @autoreleasepool {
         NSArray *previous = nil;
         bool discard = false;
+        bool rebuilt = false;
         pthread_mutex_lock(&state->lock);
         active = (state->session == session && state->control != 0);
         if (active && (!outputs || state->outputsChanged)) {
+          rebuilt = true;
           previous = outputs;
           outputs = [stream_outputs(state->properties, &state->hasStillOutput, false) retain];
           state->outputsChanged = false;
@@ -839,6 +900,15 @@ static void pump(CFTypeRef stream, int fd, uint64_t session, CFStringRef port) {
         pthread_mutex_unlock(&state->lock);
         [previous release];
         if (!active || reshape) break;
+        if (rebuilt && !discard) {
+          for (NSDictionary *output in outputs) {
+            CVPixelBufferPoolRef op = (CVPixelBufferPoolRef)output[@"BufferPool"];
+            NSDictionary *attrs = op ? (NSDictionary *)CVPixelBufferPoolGetPixelBufferAttributes(op) : nil;
+            OSType fmt = [attrs[(id)kCVPixelBufferPixelFormatTypeKey] unsignedIntValue];
+            fprintf(stderr, "camera-provider output: still=%d fmt=%.4s\n",
+                    [output[@"StillImage"] boolValue], (const char *)&fmt);
+          }
+        }
         if (discard) continue;
         discarded = 0;
         int64_t ts;
@@ -875,17 +945,40 @@ static void pump(CFTypeRef stream, int fd, uint64_t session, CFStringRef port) {
             continue;  // a busy pool must not starve the other consumers
           }
           OSType format = CVPixelBufferGetPixelFormatType(pixel);
-          if ((format != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange &&
-               format != kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) ||
-              !fill_nv12(pixel, luma, chroma, frameWidth, frameHeight)) {
+          bool isFull = (format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange);
+          bool isVideo = (format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
+          bool isBgra = (format == kCVPixelFormatType_32BGRA);
+          bool use709 = frameWidth >= 1280;
+          bool filled = false;
+          if (isFull || isVideo)
+            filled = fill_nv12(pixel, luma, chroma, frameWidth, frameHeight);
+          else if (isBgra)
+            filled = fill_bgra(pixel, luma, chroma, frameWidth, frameHeight, use709, false);
+          if (!filled) {
             CVPixelBufferRelease(pixel);
             continue;
           }
-          CVBufferSetAttachment(pixel, kCVImageBufferYCbCrMatrixKey,
-                                kCVImageBufferYCbCrMatrix_ITU_R_601_4,
+          if (isFull || isVideo)
+            CVBufferSetAttachment(pixel, kCVImageBufferYCbCrMatrixKey,
+                                  use709 ? kCVImageBufferYCbCrMatrix_ITU_R_709_2
+                                         : kCVImageBufferYCbCrMatrix_ITU_R_601_4,
+                                  kCVAttachmentMode_ShouldPropagate);
+          CVBufferSetAttachment(pixel, kCVImageBufferColorPrimariesKey,
+                                kCVImageBufferColorPrimaries_ITU_R_709_2,
+                                kCVAttachmentMode_ShouldPropagate);
+          CVBufferSetAttachment(pixel, kCVImageBufferTransferFunctionKey,
+                                kCVImageBufferTransferFunction_ITU_R_709_2,
                                 kCVAttachmentMode_ShouldPropagate);
           CVBufferSetAttachment(pixel, CFSTR("MetadataDictionary"),
-                                (CFTypeRef) @{@"PortType" : (NSString *)port},
+                                (CFTypeRef) @{@"PortType" : (NSString *)port,
+                                              @"ExposureTime" : @(1.0 / 60.0),
+                                              @"ISOSpeedRating" : @100,
+                                              @"LuxLevel" : @300,
+                                              @"Brightness" : @3.0,
+                                              @"AEAverage" : @128,
+                                              @"FocusPosition" : @128,
+                                              @"SNR" : @30.0,
+                                              @"NormalizedSNR" : @30.0},
                                 kCVAttachmentMode_ShouldPropagate);
           emit(pixel, pts);
           if (output == outputs.firstObject)

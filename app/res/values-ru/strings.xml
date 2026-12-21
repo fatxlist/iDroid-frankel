@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="settings_shader_overlay">Индикатор компиляции шейдеров</string>
+    <string name="settings_shader_overlay_detail">Полупрозрачный текст слева сверху во время компиляции шейдеров</string>
+    <string name="shader_compiling">Компиляция шейдеров…</string>
+    <string name="shader_compiling_count">Компиляция шейдеров (%1$d)…</string>
+    <string name="status_precompiling">Компиляция шейдеров…</string>
+    <string name="status_precompiling_progress">%1$d / %2$d (%3$d%%)</string>
+    <string name="status_precompiling_preparing">Подготовка кэша шейдеров…</string>
+</resources>

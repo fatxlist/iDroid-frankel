@@ -46,6 +46,7 @@ public final class MainActivity extends Activity {
     private PanelView panel;
     private GuestQuickActions quickActions;
     private PerformanceOverlay performance;
+    private ShaderCompileOverlay shaderOverlay;
     private HomeReady homeReady;
     private OrientationLockSync orientationLock;
     private int appliedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED;
@@ -244,6 +245,12 @@ public final class MainActivity extends Activity {
                 android.widget.FrameLayout.LayoutParams.WRAP_CONTENT);
         overlayParams.gravity = android.view.Gravity.TOP | android.view.Gravity.CENTER_HORIZONTAL;
         root.addView(performance, overlayParams);
+        shaderOverlay = new ShaderCompileOverlay(this);
+        android.widget.FrameLayout.LayoutParams shaderParams = new android.widget.FrameLayout.LayoutParams(
+                android.widget.FrameLayout.LayoutParams.WRAP_CONTENT,
+                android.widget.FrameLayout.LayoutParams.WRAP_CONTENT);
+        shaderParams.gravity = android.view.Gravity.TOP | android.view.Gravity.START;
+        root.addView(shaderOverlay, shaderParams);
         setContentView(root);
         if (device == Device.PHONE && hasPip(this)) panel.onLayout(this::updatePip);
         if (Build.VERSION.SDK_INT >= 30) installImmersiveInsetsListener();
@@ -618,9 +625,9 @@ public final class MainActivity extends Activity {
     }
 
     private void syncPerformanceOverlay(boolean inPip) {
-        if (performance == null) return;
         boolean hidden = !resumed || inPip;
-        performance.sync(hidden);
+        if (performance != null) performance.sync(hidden);
+        if (shaderOverlay != null) shaderOverlay.sync(hidden);
     }
     @Override
     public void onPictureInPictureModeChanged(boolean small, android.content.res.Configuration config) {
@@ -792,7 +799,7 @@ public final class MainActivity extends Activity {
                     return;
                 }
                 previous = Kernel.stats;
-                state = Kernel.boot(app);
+                state = Kernel.boot(app, (title, detail) -> panel.setStatus(title, detail));
             }
             // A reconnect skips GuestFiles.install. Never create input for a running guest.
             if (state == Kernel.State.RUNNING && MicLink.available(app)) {

@@ -755,6 +755,13 @@ void test_worker_cpu_delta_and_client_tier() {
   cpu[41] = 1000;
   fake.now += 3000000000LL;
   hint.report(4000000, 16000000);
+  // Tiny sub-0.5 ms jitter on an unheld worker must not evict a held idle worker.
+  size_t set_count = fake.set_to.size();
+  fake.threads.push_back(42);
+  cpu[42] = 100000;
+  fake.now += 3000000000LL;
+  hint.report(4000000, 16000000);
+  check(fake.set_to.size() == set_count, "sub-0.5ms jitter does not churn setThreads");
   const auto& last = fake.set_to.empty() ? fake.made.back() : fake.set_to.back();
   check(std::find(last.begin(), last.end(), 3) != last.end(),
         "kVgpuCore singleton stays in ADPF session");

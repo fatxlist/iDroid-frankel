@@ -671,7 +671,7 @@ void test_compile_thread_deprioritized() {
                           {202, GpuPerf::kCompileNice},
                           {203, GpuPerf::kCompileNice},
                       }),
-        "rvg-compile-* get nice +2, frame threads get nice -8, ambiguous reims-vgpu.grap and age timers stay untouched");
+        "rvg-compile-* get kCompileNice, frame threads get nice -8, ambiguous reims-vgpu.grap and age timers stay untouched");
   // Next scan does not re-apply nice to unchanged compile threads, and a worker initially seen as
   // ambiguous reims-vgpu.grap gets render priority once renamed to rvg-lane-0.
   fake.threads[3].comm = "rvg-lane-0";

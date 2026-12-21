@@ -111,3 +111,4 @@ Runtime-narrow-pass-home-transitions-and-drop-duplic.patch
 Runtime-async-pipeline_binary-disk-writes-pull-scale.patch
 feat-perf-runtime-format-PRs-4075-4099-4108-RGBX8Uno.patch
 fix-format-blend-pass-complete-XChannel-RGBX8Unorm-r.patch
+runtime-expose-ComputePipelineState-writable_buffer_.patch

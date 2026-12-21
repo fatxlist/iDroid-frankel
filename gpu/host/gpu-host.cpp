@@ -3634,10 +3634,12 @@ class Host {
       // Do not charge hidden-display pacing to the frame hint's swap-to-picture duration.
       since_ns = 0;
     }
-    // Follow the physical display's live period when thermal or power caps slow it below the guest rate.
+    // Follow the physical display's live period when thermal or power caps slow it below the guest rate,
+    // but never let transient LTPO dips below 60 Hz relax ADPF below a 60 Hz budget and throttle clocks.
     if (period_ns) {
-      const int64_t clamped = display_clamp_period_ns(static_cast<int64_t>(period_ns),
-                                                      display_out_->display_period_ns());
+      int64_t live_ns = display_out_->display_period_ns();
+      if (period_ns <= 16666667ULL && live_ns > 16666667LL) live_ns = 16666667LL;
+      const int64_t clamped = display_clamp_period_ns(static_cast<int64_t>(period_ns), live_ns);
       if (clamped > 0) period_ns = static_cast<uint64_t>(clamped);
     }
     std::unique_lock<std::mutex> hold(present_lock_);

@@ -971,6 +971,8 @@ int32_t transfer(std::string_view in) {
   iosurface::cpu_reads(s.id);
   iosurface::cpu_writes(d.id);
   copy(s.p, s.base, from, d.p, d.base, to, transform);
+  // Advance cpu_gen/seed after the write completes so concurrent GPU readers never cache mid-copy pixels.
+  iosurface::cpu_writes(d.id);
   ILOG(kMissing, "scaler: %ux%u %s [%g %g %g %g] -> %ux%u %s [%u %u %u %u] transform %u: %llu us",
        unsigned(s.p.width), unsigned(s.p.height), code(s.p.pixel_format).s, from.x, from.y, from.w, from.h,
        unsigned(d.p.width), unsigned(d.p.height), code(d.p.pixel_format).s, to.x, to.y, to.w, to.h, transform,

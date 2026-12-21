@@ -285,6 +285,13 @@
     <string name="settings_turnip_sysmem">Sysmem Fallback</string>
     <string name="settings_performance">Performance overlay</string>
     <string name="settings_performance_detail">Delivered frame rate, screen refresh and guest target</string>
+    <string name="settings_shader_overlay">Shader compilation indicator</string>
+    <string name="settings_shader_overlay_detail">Show a translucent top-left label while shaders compile</string>
+    <string name="shader_compiling">Compiling shaders…</string>
+    <string name="shader_compiling_count">Compiling shaders (%1$d)…</string>
+    <string name="status_precompiling">Compiling shaders…</string>
+    <string name="status_precompiling_progress">%1$d / %2$d (%3$d%%)</string>
+    <string name="status_precompiling_preparing">Preparing shader cache…</string>
     <string name="settings_feedback">Report a problem</string>
     <string name="settings_feedback_detail">On GitHub: a bug report, a question or an idea</string>
     <string name="feedback_prefill">Open bug report with these details</string>
