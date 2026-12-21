@@ -620,7 +620,13 @@ public final class MainActivity extends Activity {
         if (orientation != appliedOrientation) {
             appliedOrientation = orientation;
             panel.setPortraitLocked(orientation == android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
+            int previous = getRequestedOrientation();
             setRequestedOrientation(orientation);
+            android.view.Display display = currentDisplay();
+            android.util.Log.i("iDroid", "orientation window requested=" + orientation
+                    + " previous=" + previous
+                    + " config=" + getResources().getConfiguration().orientation
+                    + " displayRotation=" + (display != null ? display.getRotation() : -1));
         }
     }
 
