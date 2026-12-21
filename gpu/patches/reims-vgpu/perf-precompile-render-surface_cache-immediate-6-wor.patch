@@ -1,0 +1,248 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fatxlist <140213329+fatxlist@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 12:52:21 +0400
+Subject: [PATCH] perf(precompile,render,surface_cache): immediate 6-worker
+ precompile, offset-narrowed CopiedBuffers, sync-carried host_writes_done
+
+Signed-off-by: fatxlist <140213329+fatxlist@users.noreply.github.com>
+---
+ .../src/rt_platform/render.rs                 | 98 +++++++++++++++----
+ crates/reims-vgpu/src/graphics.rs             |  4 +-
+ .../src/graphics/decode/surface_cache.rs      |  3 +
+ 3 files changed, 85 insertions(+), 20 deletions(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/render.rs b/crates/reims-vgpu-vulkan/src/rt_platform/render.rs
+index f45768707641f090ddb6330bae250eabf68d581e..c798ad55d1fd512c2715bf999f458fd23f5125bc 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/render.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/render.rs
+@@ -195,12 +195,12 @@ struct Open {
+     copied_buffers: CopiedBuffers,
+ }
+ 
+-/// Tracks copied buffers bound to vertex/fragment buffer slots (`0..31`) so draws only mark
+-/// slots writable when the active render pipeline can actually write them.
++/// Tracks copied buffers bound to vertex/fragment buffer slots (`0..31`) alongside the lowest
++/// bound offset in this encoder so draws only sync/mark bytes from that offset onward.
+ #[derive(Default)]
+ struct CopiedBuffers {
+-    vertex: [Option<RtObj<RtBuffer>>; 31],
+-    fragment: [Option<RtObj<RtBuffer>>; 31],
++    vertex: [Option<(RtObj<RtBuffer>, u64)>; 31],
++    fragment: [Option<(RtObj<RtBuffer>, u64)>; 31],
+     write_masks: (u32, u32),
+ }
+ 
+@@ -208,9 +208,10 @@ impl CopiedBuffers {
+     /// Record each bind as rt accepts it. A refused bind leaves the previous
+     /// buffer in the slot, including when a multi-buffer bind stops part way.
+     fn bind(
+-        slots: &mut [Option<RtObj<RtBuffer>>; 31],
++        slots: &mut [Option<(RtObj<RtBuffer>, u64)>; 31],
+         index: u32,
+         buffer: Option<&RtObj<RtBuffer>>,
++        offset: u64,
+         used: &Used,
+     ) {
+         let Some(slot) = slots.get_mut(index as usize) else {
+@@ -220,11 +221,36 @@ impl CopiedBuffers {
+             *slot = None;
+             return;
+         };
+-        // A batch can change the offset on every draw. Its first bind already
+-        // covered the whole buffer, including the bytes preceding the offset.
+-        if slot.as_ref().is_none_or(|old| old.id() != buffer.id()) {
+-            used.buffer_read(buffer);
+-            *slot = Some(buffer.clone_ref());
++        let len = buffer.byte_length();
++        let start = offset.min(len);
++        match slot {
++            Some((old, old_offset)) if old.id() == buffer.id() => {
++                if start < *old_offset {
++                    *old_offset = start;
++                    used.buffer_ranges(buffer, false, std::iter::once(start..len));
++                }
++            }
++            _ => {
++                used.buffer_ranges(buffer, false, std::iter::once(start..len));
++                *slot = Some((buffer.clone_ref(), start));
++            }
++        }
++    }
++
++    fn set_offset(
++        slots: &mut [Option<(RtObj<RtBuffer>, u64)>; 31],
++        index: u32,
++        offset: u64,
++        used: &Used,
++    ) {
++        let Some(Some((buffer, old_offset))) = slots.get_mut(index as usize) else {
++            return;
++        };
++        let len = buffer.byte_length();
++        let start = offset.min(len);
++        if start < *old_offset {
++            *old_offset = start;
++            used.buffer_ranges(buffer, false, std::iter::once(start..len));
+         }
+     }
+ 
+@@ -236,8 +262,9 @@ impl CopiedBuffers {
+             while mask != 0 {
+                 let index = mask.trailing_zeros() as usize;
+                 mask &= mask - 1;
+-                if let Some(Some(buffer)) = slots.get(index) {
+-                    used.buffer(buffer);
++                if let Some(Some((buffer, min_off))) = slots.get(index) {
++                    let len = buffer.byte_length();
++                    used.buffer_ranges(buffer, true, std::iter::once((*min_off).min(len)..len));
+                 }
+             }
+         }
+@@ -246,8 +273,9 @@ impl CopiedBuffers {
+     /// Conservatively marks all currently bound copied buffers writable (e.g. for indirect
+     /// command buffer executions that may switch pipelines internally).
+     fn note_all_writes(&self, used: &Used) {
+-        for b in self.vertex.iter().chain(self.fragment.iter()).flatten() {
+-            used.buffer(b);
++        for (b, min_off) in self.vertex.iter().chain(self.fragment.iter()).flatten() {
++            let len = b.byte_length();
++            used.buffer_ranges(b, true, std::iter::once((*min_off).min(len)..len));
+         }
+     }
+ }
+@@ -789,6 +817,7 @@ impl RtRenderEncoder {
+                     &mut copied_buffers.vertex,
+                     index,
+                     buffer,
++                    offset,
+                     self.kept.copies(),
+                 );
+             }
+@@ -803,19 +832,43 @@ impl RtRenderEncoder {
+                     &mut copied_buffers.fragment,
+                     index,
+                     buffer,
++                    offset,
+                     self.kept.copies(),
+                 );
+             }
+             RenderCmd::SetVertexBufferOffset { offset, index } => {
+-                e.set_vertex_buffer_offset(offset, small(index)?)?;
++                let index = small(index)?;
++                e.set_vertex_buffer_offset(offset, index)?;
++                CopiedBuffers::set_offset(
++                    &mut copied_buffers.vertex,
++                    index,
++                    offset,
++                    self.kept.copies(),
++                );
+             }
+             RenderCmd::SetVertexBufferOffsetAttributeStride {
+                 offset,
+                 stride,
+                 index,
+-            } => e.set_vertex_buffer_offset_with_attribute_stride(offset, stride, small(index)?)?,
++            } => {
++                let index = small(index)?;
++                e.set_vertex_buffer_offset_with_attribute_stride(offset, stride, index)?;
++                CopiedBuffers::set_offset(
++                    &mut copied_buffers.vertex,
++                    index,
++                    offset,
++                    self.kept.copies(),
++                );
++            }
+             RenderCmd::SetFragmentBufferOffset { offset, index } => {
+-                e.set_fragment_buffer_offset(offset, small(index)?)?;
++                let index = small(index)?;
++                e.set_fragment_buffer_offset(offset, index)?;
++                CopiedBuffers::set_offset(
++                    &mut copied_buffers.fragment,
++                    index,
++                    offset,
++                    self.kept.copies(),
++                );
+             }
+             RenderCmd::SetVertexBuffers {
+                 buffers,
+@@ -829,6 +882,7 @@ impl RtRenderEncoder {
+                         &mut copied_buffers.vertex,
+                         index,
+                         *buffer,
++                        offset,
+                         self.kept.copies(),
+                     );
+                 }
+@@ -852,6 +906,7 @@ impl RtRenderEncoder {
+                         &mut copied_buffers.vertex,
+                         index,
+                         *buffer,
++                        offset,
+                         self.kept.copies(),
+                     );
+                 }
+@@ -868,6 +923,7 @@ impl RtRenderEncoder {
+                         &mut copied_buffers.fragment,
+                         index,
+                         *buffer,
++                        offset,
+                         self.kept.copies(),
+                     );
+                 }
+@@ -1452,7 +1508,13 @@ impl RtObj<RtRenderEncoder> {
+                     .set_vertex_buffer(buffer, draw.offset, index)
+                     .map_err(Stop::from)?;
+                 if has_copies {
+-                    CopiedBuffers::bind(&mut copied_buffers.vertex, index, draw.buffer, used);
++                    CopiedBuffers::bind(
++                        &mut copied_buffers.vertex,
++                        index,
++                        draw.buffer,
++                        draw.offset,
++                        used,
++                    );
+                     copied_buffers.note_draw_writes(used);
+                 }
+                 Ok(())
+diff --git a/crates/reims-vgpu/src/graphics.rs b/crates/reims-vgpu/src/graphics.rs
+index 48aa84fa1a5b578cd5e66fe4b37c825051b48931..81291b50e169e1ced296e999a407c2645765b360 100644
+--- a/crates/reims-vgpu/src/graphics.rs
++++ b/crates/reims-vgpu/src/graphics.rs
+@@ -5227,13 +5227,13 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+                 reims_vgpu_vulkan::os::lower_this_thread();
+                 precompile::progress("idle", 0, 0, 0);
+                 loop {
+-                    std::thread::sleep(Duration::from_secs(2));
+                     if weak.strong_count() == 0 {
+                         return;
+                     }
+                     if let Some(precompile::Request::Force) = precompile::take_request() {
+                         Self::precompile(&weak);
+                     }
++                    std::thread::sleep(Duration::from_secs(2));
+                 }
+             });
+     }
+@@ -5290,7 +5290,7 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+             }
+         }
+ 
+-        let workers = me.pool.threads().clamp(1, 3);
++        let workers = me.pool.threads().clamp(1, 6);
+         let next_idx = AtomicUsize::new(0);
+         let done_cnt = AtomicUsize::new(0);
+         let made_cnt = AtomicUsize::new(0);
+diff --git a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs b/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
+index f7bac895d2ee481cddf148532bce48622932514b..41907a736d6d4f15df04971dd56383e33735e6ac 100644
+--- a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
++++ b/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
+@@ -14903,6 +14903,9 @@ fn copy_on<P: Platform>(
+                             bytes.to_usize(),
+                         );
+                     }
++                    if bytes > 0 {
++                        pieces[place.piece].host_writes_done(place.at, place.at + bytes);
++                    }
+                 }
+                 let parts = cache.moves([(place.bytes.clone(), place.at)]);
+                 let copied = between::<P>(

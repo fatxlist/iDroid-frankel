@@ -377,9 +377,8 @@ class GpuPerf {
     return false;
   }
 
-  // Draws can wait on first-use compiles. Keep them at normal priority (still
-  // strictly below frame threads' nice -8) so cold shader compiles aren't starved.
-  static constexpr int kCompileNice = 0;
+  // Background shader compiles yield P-cores to active frame threads (nice -8).
+  static constexpr int kCompileNice = 2;
 
   // Whether `comm` is a thread whose work is a frame's: listed by name, because Linux truncates a
   // thread's comm to 15 bytes, and the background compile pool shares the window thread's prefix.

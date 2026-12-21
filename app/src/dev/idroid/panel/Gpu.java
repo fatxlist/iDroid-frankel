@@ -86,7 +86,9 @@ final class Gpu {
         try {
             File bundleDst = new File(home, "root/System/Library/Extensions/reims-graphics.bundle");
             if (!installBundle(c, BUNDLE, bundleDst)) return Collections.emptyList();
-            invalidateStaleCache(c, dir, host, bundleDst);
+            boolean cacheCold = invalidateStaleCache(c, dir, host, bundleDst);
+            new File(precompileDir, "force").delete();
+            new File(precompileDir, "stop").delete();
             List<Attempt> order = attempts(home);
             if (log.exists() && !log.renameTo(new File(home, "gpu-host.previous.log")))
                 Log.w(TAG, "Cannot rotate GPU host log");
@@ -114,7 +116,9 @@ final class Gpu {
                 cmd.add(SOCKET);
                 long from = log.length();
                 File precompile = a.small ? null : precompileDir;
-                if (precompile != null && hasPrecompileEntries(precompile)) {
+                boolean warmPrecompile = precompile != null && cacheCold && hasPrecompileEntries(precompile);
+                if (warmPrecompile) {
+                    new File(precompile, "progress").delete();
                     try {
                         new File(precompile, "force").createNewFile();
                     } catch (IOException ignored) { }
@@ -122,6 +126,7 @@ final class Gpu {
                 Process p = launch(cmd, dir, log, a.small, precompile);
                 // It listens once it has its device: a moment where there is one.
                 if (listens(p, log, from, SOCKET)) {
+                    if (warmPrecompile) waitForPrecompile(p, precompile);
                     if (a.probe == Probe.YES)
                         Kernel.watchGpu(p, Kernel.generation(), home, early);
                     Log.i(TAG, "the GPU's host is up (" + a.name() + ", " + a.probe + ")");
@@ -266,15 +271,29 @@ final class Gpu {
     }
 
     private static boolean hasPrecompileEntries(File dir) {
-        String[] names = dir.list();
-        if (names == null) return false;
-        for (String name : names) {
-            if (!"progress".equals(name) && !"force".equals(name)
-                    && !"stop".equals(name) && !"blobs".equals(name)) {
-                return true;
+        File entries = new File(dir, "entries");
+        String[] names = entries.list();
+        return names != null && names.length > 0;
+    }
+
+    private static void waitForPrecompile(Process p, File dir) throws InterruptedException {
+        File progress = new File(dir, "progress");
+        long deadline = System.currentTimeMillis() + 45000L;
+        while (p.isAlive() && System.currentTimeMillis() < deadline) {
+            List<String> lines = Kernel.lines(progress);
+            if (!lines.isEmpty()) {
+                String state = lines.get(0).trim();
+                if (state.startsWith("done ") || state.startsWith("stopped ")) {
+                    Log.i(TAG, "precompile warm-up finished: " + state);
+                    return;
+                }
             }
+            Thread.sleep(200);
         }
-        return false;
+        try {
+            new File(dir, "stop").createNewFile();
+        } catch (IOException ignored) { }
+        Log.i(TAG, "precompile warm-up capped after 45s");
     }
 
     /** The host started in `dir`, its output added to `log`, its caches (compiled pipelines) under HOME. */
@@ -478,8 +497,8 @@ final class Gpu {
         return allowed;
     }
 
-    /** An APK reinstall can change all the timestamps without changing any GPU code. */
-    private static void invalidateStaleCache(Context c, File dir, File host, File bundleDst) {
+    /** An APK reinstall can change all the timestamps without changing any GPU code. Returns true when cache is cold or reset. */
+    private static boolean invalidateStaleCache(Context c, File dir, File host, File bundleDst) {
         File bundleBin = new File(bundleDst, "reims-graphics");
         if (!bundleBin.exists()) bundleBin = new File(bundleDst, "Contents/MacOS/reims-graphics");
         File apk = new File(c.getApplicationInfo().sourceDir);
@@ -489,7 +508,8 @@ final class Gpu {
                 + "|" + Build.FINGERPRINT;
         File marker = new File(dir, ".cache-version");
         List<String> prev = Kernel.lines(marker);
-        if (prev.size() == 2 && prev.get(1).length() == 44 && fp.equals(prev.get(0))) return;
+        boolean cold = !new File(dir, ".cache/reims-vgpu-rt/g1").isDirectory();
+        if (prev.size() == 2 && prev.get(1).length() == 44 && fp.equals(prev.get(0))) return cold;
         String key = null;
         try {
             key = GpuCacheKey.content(host, bundleBin, Build.FINGERPRINT);
@@ -497,10 +517,12 @@ final class Gpu {
             Log.w(TAG, "cannot verify GPU cache compatibility", e);
         }
         try {
+            if (key == null || prev.size() != 2 || !key.equals(prev.get(1))) cold = true;
             updateCaches(dir, marker, prev, fp, key);
         } catch (IOException e) {
             Log.w(TAG, "GPU cache invalidation incomplete; will retry", e);
         }
+        return cold;
     }
 
     static void updateCaches(File dir, File marker, List<String> prev, String fp, String key) throws IOException {
