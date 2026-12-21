@@ -1,0 +1,256 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fatxlist <140213329+fatxlist@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 21:10:44 +0400
+Subject: [PATCH] perf(graphics): separate compile wait_idle condvar and limit
+ only Finish/Prepass per context (PR #316)
+
+Signed-off-by: fatxlist <140213329+fatxlist@users.noreply.github.com>
+---
+ crates/reims-vgpu/src/graphics/compile.rs | 118 ++++++++++++++--------
+ 1 file changed, 75 insertions(+), 43 deletions(-)
+
+diff --git a/crates/reims-vgpu/src/graphics/compile.rs b/crates/reims-vgpu/src/graphics/compile.rs
+index 9994aa192252b7d1f64f23c3dfcc4e1285844650..cea4d02d659f3cede233f246e500170b2441d053 100644
+--- a/crates/reims-vgpu/src/graphics/compile.rs
++++ b/crates/reims-vgpu/src/graphics/compile.rs
+@@ -236,6 +236,14 @@ pub(crate) enum CompileKind {
+     Prepass,
+ }
+ 
++impl CompileKind {
++    /// Jobs that can spend long stretches in the driver's compiler and share the per-context
++    /// limit so one context cannot starve another context's library or pipeline replies.
++    fn limited(self) -> bool {
++        matches!(self, Self::Finish | Self::Prepass)
++    }
++}
++
+ /// A compile's object: its kind, its id, and the context that created it.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub(crate) struct CompileOf {
+@@ -382,6 +390,7 @@ impl ContextQueue {
+ /// Keep the four-worker pool's three slots for short queues and background contexts.
+ /// A sustained foreground backlog may use the wider pool without taking its last
+ /// worker. Never preempt a running job when the scanout changes.
++#[cfg(test)]
+ fn pipeline_limit(ceiling: usize, foreground: bool, queued: usize) -> usize {
+     if foreground && queued >= 4 {
+         ceiling
+@@ -390,6 +399,15 @@ fn pipeline_limit(ceiling: usize, foreground: bool, queued: usize) -> usize {
+     }
+ }
+ 
++/// A context's running jobs, counted two ways.
++#[derive(Default)]
++struct Running {
++    /// All but pre-passes, for taking turns.
++    compiles: usize,
++    /// Finishes and pre-passes, for the per-context limit.
++    limited: usize,
++}
++
+ /// What the pool's threads share.
+ #[derive(Default)]
+ struct PoolState {
+@@ -398,13 +416,9 @@ struct PoolState {
+     /// The contexts with compiles waiting, in the order they take turns: a context goes to the
+     /// back as a compile of it is taken and as one ends.
+     turns: VecDeque<u32>,
+-    /// The compiles each context has running, its pre-passes' not among them.
+-    running: HashMap<u32, usize>,
+-    /// The threads each context's compiles hold, its pre-passes' among them, and how many its
+-    /// pipelines and pre-passes may bring that to: one thread fewer than the pool's, one at the
+-    /// least (the module doc, "A thread left to the others").
+-    held: HashMap<u32, usize>,
+-    held_most: usize,
++    /// Each context with work running, and how many finishes and pre-passes it may run together.
++    running: HashMap<u32, Running>,
++    per_context: usize,
+     /// The pre-passes' makes running, and the most that run at once: one thread fewer than the
+     /// pool's, one at the least.
+     prepasses_running: usize,
+@@ -429,25 +443,31 @@ impl PoolState {
+         self.queues.values().map(ContextQueue::len).sum()
+     }
+ 
++    /// No queue has a job left and the last job taken has ended.
++    fn idle(&self) -> bool {
++        self.queues.is_empty() && self.running.is_empty() && self.prepasses_running == 0
++    }
++
+     /// The context whose compile of `kind` goes next (the module doc, "Turns"), `None` where none
+-    /// waits that a thread may take now ("A thread left to the others").
++    /// waits that a thread may take now. A finish over its context's limit must not keep an
++    /// eligible job of a lower priority waiting.
+     fn next_of(&self, kind: CompileKind, demanded_finish_only: bool) -> Option<u32> {
+-        let count = |of: &HashMap<u32, usize>, c: &u32| of.get(c).copied().unwrap_or(0);
+         if kind == CompileKind::Prepass && self.prepasses_running >= self.prepasses_most {
+             return None;
+         }
+         let may = |c: &u32| {
+             self.queues.get(c).is_some_and(|q| {
+-                let foreground = self.favoured.is_none_or(|owner| owner == *c);
+                 let has_kind = if demanded_finish_only {
+                     q.holds_demanded_finish()
+                 } else {
+                     q.holds(kind)
+                 };
+                 has_kind
+-                    && (kind == CompileKind::Library
+-                        || count(&self.held, c)
+-                            < pipeline_limit(self.held_most, foreground, q.len()))
++                    && (!kind.limited()
++                        || self
++                            .running
++                            .get(c)
++                            .is_none_or(|n| n.limited < self.per_context))
+             })
+         };
+         self.favoured.filter(may).or_else(|| {
+@@ -455,12 +475,15 @@ impl PoolState {
+                 .iter()
+                 .copied()
+                 .filter(may)
+-                .min_by_key(|c| count(&self.running, c))
++                .min_by_key(|c| self.running.get(c).map_or(0, |n| n.compiles))
+         })
+     }
+ 
+     /// Takes the next compile (the module doc, "Turns"), and counts it running.
+     fn take(&mut self) -> Option<Queued> {
++        if self.queues.is_empty() {
++            return None;
++        }
+         let (kind, demanded_only, context) = [
+             (CompileKind::Library, false),
+             (CompileKind::Finish, true),
+@@ -486,16 +509,19 @@ impl PoolState {
+         } else {
+             self.turns.push_back(context);
+         }
+-        match kind {
+-            CompileKind::Prepass => self.prepasses_running += 1,
+-            CompileKind::Pipeline => {
+-                *self.running.entry(context).or_default() += 1;
++        let n = self.running.entry(context).or_default();
++        if kind == CompileKind::Prepass {
++            self.prepasses_running += 1;
++        } else {
++            n.compiles += 1;
++            if kind == CompileKind::Pipeline {
+                 self.running_pipelines
+                     .insert(queued.of.obj_id, queued.demanded);
+             }
+-            _ => *self.running.entry(context).or_default() += 1,
+         }
+-        *self.held.entry(context).or_default() += 1;
++        if kind.limited() {
++            n.limited += 1;
++        }
+         #[cfg(test)]
+         self.taken.push(context);
+         Some(queued)
+@@ -506,21 +532,20 @@ impl PoolState {
+     fn ended(&mut self, of: CompileOf) {
+         let context = of.context();
+         let kind = of.kind;
+-        let one_fewer = |of: &mut HashMap<u32, usize>| {
+-            if let Some(n) = of.get_mut(&context) {
+-                *n -= 1;
+-                if *n == 0 {
+-                    of.remove(&context);
++        if let Some(n) = self.running.get_mut(&context) {
++            if kind == CompileKind::Prepass {
++                self.prepasses_running = self.prepasses_running.saturating_sub(1);
++            } else {
++                n.compiles = n.compiles.saturating_sub(1);
++                if kind == CompileKind::Pipeline {
++                    self.running_pipelines.remove(&of.obj_id);
+                 }
+             }
+-        };
+-        one_fewer(&mut self.held);
+-        if kind == CompileKind::Prepass {
+-            self.prepasses_running = self.prepasses_running.saturating_sub(1);
+-        } else {
+-            one_fewer(&mut self.running);
+-            if kind == CompileKind::Pipeline {
+-                self.running_pipelines.remove(&of.obj_id);
++            if kind.limited() {
++                n.limited = n.limited.saturating_sub(1);
++            }
++            if n.compiles == 0 && n.limited == 0 {
++                self.running.remove(&context);
+             }
+         }
+         if let Some(at) = self.turns.iter().position(|&c| c == context)
+@@ -536,6 +561,9 @@ impl PoolState {
+ struct Shared {
+     state: Mutex<PoolState>,
+     waiting: Condvar,
++    /// A thread waiting for the pool to empty must not take the wake of the one worker
++    /// left for another context's compile.
++    idle: Condvar,
+     now: Now,
+     pipelines: Overlap,
+ }
+@@ -604,6 +632,7 @@ impl CompilePool {
+         let shared = Arc::new(Shared {
+             state: Mutex::new(PoolState::default()),
+             waiting: Condvar::new(),
++            idle: Condvar::new(),
+             now,
+             pipelines: Overlap::default(),
+         });
+@@ -637,7 +666,7 @@ impl CompilePool {
+         }
+         let mut state = shared.state.lock();
+         state.prepasses_most = prepass_limit(started);
+-        state.held_most = started.saturating_sub(1).max(1);
++        state.per_context = started.saturating_sub(1).max(1);
+         if started == 0 {
+             log::warn!(
+                 target: "reims_vgpu::graphics",
+@@ -662,8 +691,7 @@ impl CompilePool {
+ 
+     /// Whether any compile is queued or running.
+     pub(crate) fn busy(&self) -> bool {
+-        let state = self.shared.state.lock();
+-        state.waiting() > 0 || !state.running.is_empty() || state.prepasses_running > 0
++        !self.shared.state.lock().idle()
+     }
+ 
+     /// Hands `job`, the compile of `of`, to the threads, or gives it back where the pool has
+@@ -843,11 +871,8 @@ impl CompilePool {
+     /// Waits until all queued and running compile jobs have finished.
+     pub(crate) fn wait_idle(&self) {
+         let mut state = self.shared.state.lock();
+-        while state.waiting() > 0
+-            || state.running.values().copied().sum::<usize>() > 0
+-            || state.prepasses_running > 0
+-        {
+-            self.shared.waiting.wait(&mut state);
++        while !state.idle() {
++            self.shared.idle.wait(&mut state);
+         }
+     }
+ 
+@@ -959,9 +984,16 @@ fn run(shared: &Shared, queued: Queued) {
+         made.map_or_else(String::new, |made| format!("; {made}")),
+         parts.unwrap_or_default(),
+     );
+-    shared.state.lock().ended(of);
+-    // Wake waiters (pre-pass limit or snapshot quiesce wait_idle).
++    let idle = {
++        let mut state = shared.state.lock();
++        state.ended(of);
++        state.idle()
++    };
++    // Other workers can take a job held back by either limit.
+     shared.waiting.notify_all();
++    if idle {
++        shared.idle.notify_all();
++    }
+     reims_vgpu_vulkan::os::make_ended(ended.saturating_duration_since(started));
+ }
+ 
