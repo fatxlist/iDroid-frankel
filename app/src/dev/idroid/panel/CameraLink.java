@@ -247,7 +247,7 @@ final class CameraLink implements Closeable {
                 if (initialFps > 0 && wanted != null) break;
             }
             client = new Client(socket, mode == 7, mode == 6, mode == 9);
-            if (initialFps > 0) client.fps = initialFps;
+            if (initialFps > 0) client.fps = normalizeFps(initialFps);
             client.wanted = wanted;
             Client previous;
             synchronized (this) {
@@ -278,7 +278,7 @@ final class CameraLink implements Closeable {
                 // the provider reconnect with a new shape rather than upscale the old stream.
                 if (control.kind == Control.STILL) handler.post(() -> captureStill(active));
                 else if (control.kind == Control.RATE) {
-                    final int fps = control.fps;
+                    final int fps = normalizeFps(control.fps);
                     handler.post(() -> applyFps(active, fps));
                 } else if (control.kind == Control.COUNTS) {
                     String msg = "provider: " + control.read + " frames in, " + control.emitted
@@ -433,7 +433,12 @@ final class CameraLink implements Closeable {
     }
 
     /** Camera handler thread. Android fixes the frame-rate range when a session is configured. */
+    private static int normalizeFps(int fps) {
+        return fps > 45 ? 60 : 30;
+    }
+
     private void applyFps(Client client, int fps) {
+        fps = normalizeFps(fps);
         if (current != client || activeClient != client) return;
         if (client.fps == fps) return;
         invalidateRateMeasurement(client);

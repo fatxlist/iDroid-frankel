@@ -68,3 +68,4 @@ perf-raise-staging-SPARE_BYTES-to-64-MiB-and-unroll-.patch
 feat-perf-vulkan-surface_cache-PRs-4099-4108-announc.patch
 perf-precompile-render-surface_cache-immediate-6-wor.patch
 vulkan-graphics-compute-CopiedBuffers-write-masks-li.patch
+graphics-record-precompile-answers-and-coalesce-host.patch

@@ -93,7 +93,7 @@ static int stream_requested_fps_locked(struct StreamState *state) {
   if (![value isKindOfClass:[NSNumber class]]) return 30;
   int fps = (int)([(NSNumber *)value doubleValue] + 0.5);
   if (fps < 1 || fps > 240) return 30;
-  return fps < 30 ? 30 : fps;
+  return fps > 45 ? 60 : 30;
 }
 
 // The app reads 0x02 and a little-endian 32-bit frame rate: it asks Android's Camera2
@@ -821,10 +821,10 @@ static void pump(CFTypeRef stream, int fd, uint64_t session, CFStringRef port) {
     CMTime base = kCMTimeInvalid;
     // The viewfinder and recorder both retain buffers from this continuous output.
     // Give Live Photo and 60 fps preview enough headroom without unbounded growth.
-    NSDictionary *captureLimits = @{(id)kCVPixelBufferPoolAllocationThresholdKey : @18};
+    NSDictionary *captureLimits = @{(id)kCVPixelBufferPoolAllocationThresholdKey : @24};
     // VT holds source buffers while MediaCodec starts and returns its parameter sets.
     // Allow up to 400 ms more at 30 fps, including the first replies after setup.
-    NSDictionary *startupLimits = @{(id)kCVPixelBufferPoolAllocationThresholdKey : @18};
+    NSDictionary *startupLimits = @{(id)kCVPixelBufferPoolAllocationThresholdKey : @24};
     int drainFrames = 0;
     int discarded = 0;
     while (buf && active) {
@@ -957,8 +957,7 @@ static void pump(CFTypeRef stream, int fd, uint64_t session, CFStringRef port) {
           }
           if (isFull || isVideo)
             CVBufferSetAttachment(pixel, kCVImageBufferYCbCrMatrixKey,
-                                  use709 ? kCVImageBufferYCbCrMatrix_ITU_R_709_2
-                                         : kCVImageBufferYCbCrMatrix_ITU_R_601_4,
+                                  kCVImageBufferYCbCrMatrix_ITU_R_601_4,
                                   kCVAttachmentMode_ShouldPropagate);
           CVBufferSetAttachment(pixel, kCVImageBufferColorPrimariesKey,
                                 kCVImageBufferColorPrimaries_ITU_R_709_2,

@@ -1,0 +1,93 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fatxlist <140213329+fatxlist@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 14:10:22 +0400
+Subject: [PATCH] graphics: record precompile answers and coalesce
+ host_writes_done per staging piece
+
+Signed-off-by: fatxlist <140213329+fatxlist@users.noreply.github.com>
+---
+ crates/reims-vgpu/src/graphics.rs             |  6 +++++
+ .../src/graphics/decode/surface_cache.rs      | 22 +++++++++++++++++--
+ 2 files changed, 26 insertions(+), 2 deletions(-)
+
+diff --git a/crates/reims-vgpu/src/graphics.rs b/crates/reims-vgpu/src/graphics.rs
+index 0b4d3f09ced3e736f91cf09f30afd0e33d91fa17..a56cd04b9549b628157d0003cc90871d4e4067d9 100644
+--- a/crates/reims-vgpu/src/graphics.rs
++++ b/crates/reims-vgpu/src/graphics.rs
+@@ -5443,6 +5443,7 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+         let job = decoder
+             .prepare_pipeline(&message)
+             .map_err(|e| format!("{e:?}"))?;
++        let key = job.key();
+         let (compiled, _) = stage::making(|| compile_refusing::<P>(&self.device, job));
+         // As `store_made`: a handle whose finish failed is kept, and its draws make what it left
+         // at their encode, so it is no warm pipeline.
+@@ -5451,6 +5452,11 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+             (true, false) => Replayed::Unfinished,
+             (true, true) => Replayed::Made,
+         };
++        if matches!(outcome, Replayed::Made)
++            && let Some(key) = key
++        {
++            self.answers.observe(&key, Some(&compiled.reflection));
++        }
+         drop(compiled);
+         Ok(outcome)
+     }
+diff --git a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs b/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
+index 41907a736d6d4f15df04971dd56383e33735e6ac..c9090d7284efd98487d57c08b8d252e527fa4967 100644
+--- a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
++++ b/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
+@@ -13757,10 +13757,18 @@ impl<P: Platform> Drop for OwedRead<P> {
+         if let (Some(now), Some(at)) = (&self.timed, at) {
+             FILLS.took(now, at);
+         }
++        let mut bounds: Vec<(u64, u64)> = vec![(u64::MAX, 0); self.pieces.len()];
+         for place in &self.places {
+             let len = place.bytes.end - place.bytes.start;
+             if len > 0 {
+-                self.pieces[place.piece].host_writes_done(place.at, place.at + len);
++                let b = &mut bounds[place.piece];
++                b.0 = b.0.min(place.at);
++                b.1 = b.1.max(place.at + len);
++            }
++        }
++        for (piece, (start, end)) in self.pieces.iter().zip(bounds) {
++            if start < end {
++                piece.host_writes_done(start, end);
+             }
+         }
+         self.made.land();
+@@ -14886,6 +14894,7 @@ fn copy_on<P: Platform>(
+                 None => false,
+             };
+             let mut from = 0u64;
++            let mut bounds: Vec<(u64, u64)> = vec![(u64::MAX, 0); pieces.len()];
+             for place in &packed.places {
+                 let (run, host, _) = carried.runs[place.of];
+                 let bytes = place.bytes.end - place.bytes.start;
+@@ -14904,7 +14913,9 @@ fn copy_on<P: Platform>(
+                         );
+                     }
+                     if bytes > 0 {
+-                        pieces[place.piece].host_writes_done(place.at, place.at + bytes);
++                        let b = &mut bounds[place.piece];
++                        b.0 = b.0.min(place.at);
++                        b.1 = b.1.max(place.at + bytes);
+                     }
+                 }
+                 let parts = cache.moves([(place.bytes.clone(), place.at)]);
+@@ -14917,6 +14928,13 @@ fn copy_on<P: Platform>(
+                 fold(&mut whole, copied?);
+                 from += bytes;
+             }
++            if !deferred {
++                for (piece, (start, end)) in pieces.iter().zip(bounds) {
++                    if start < end {
++                        piece.host_writes_done(start, end);
++                    }
++                }
++            }
+             moved = true;
+             cache.staged = true;
+             if let (Some(now), Some(at)) = (timed, at) {
