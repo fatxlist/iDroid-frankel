@@ -61,7 +61,7 @@ FrameHint::ThreadKind seam_thread_kind(int32_t tid) {
   for (int32_t frame : g->frame)
     if (frame == tid) return FrameHint::ThreadKind::kFrame;
   for (int32_t vgpu : g->vgpu)
-    if (vgpu == tid) return FrameHint::ThreadKind::kVgpu;
+    if (vgpu == tid) return FrameHint::ThreadKind::kVgpuCore;
   for (int32_t worker : g->workers)
     if (worker == tid) return FrameHint::ThreadKind::kLibrary;
   return FrameHint::ThreadKind::kHost;
@@ -713,6 +713,55 @@ void test_shell_and_refresh() {
   check(fake.targets.size() == 8 && fake.targets.back() == 12000000, "sustained spike boost expires");
 }
 
+void test_worker_cpu_delta_and_client_tier() {
+  check(FrameHint::classify_comm("gpu-client-1") == FrameHint::ThreadKind::kVgpuWorker,
+        "gpu-client-* is classified as kVgpuWorker, not kHost");
+  check(FrameHint::classify_comm("rvg-control") == FrameHint::ThreadKind::kVgpuCore,
+        "rvg-control is classified as kVgpuCore");
+  check(FrameHint::classify_comm("rvg-queue-0") == FrameHint::ThreadKind::kVgpuWorker,
+        "rvg-queue-0 is classified as kVgpuWorker");
+  static std::unordered_map<int32_t, uint64_t> cpu;
+  cpu.clear();
+  Fake fake;
+  g = &fake;
+  fake.self = 1;
+  fake.frame = {2};
+  fake.vgpu = {3};
+  // 1 self + 1 frame + 1 core + 30 idle queues (4..33) = 33 (> 32 cap).
+  fake.threads.push_back(1);
+  fake.threads.push_back(2);
+  fake.threads.push_back(3);
+  for (int32_t t = 4; t <= 33; ++t) {
+    fake.threads.push_back(t);
+    cpu[t] = 1000;
+  }
+  FrameHint::Seams s = test_seams();
+  s.thread_kind = [](int32_t tid) {
+    if (tid == 1) return FrameHint::ThreadKind::kWindow;
+    if (tid == 2) return FrameHint::ThreadKind::kFrame;
+    if (tid == 3) return FrameHint::ThreadKind::kVgpuCore;
+    return FrameHint::ThreadKind::kVgpuWorker;
+  };
+  s.thread_cpu_ns = [](int32_t tid) { return cpu[tid]; };
+  FrameHint hint(seam_say, s, &fake);
+  hint.report(4000000, 16000000);
+  // Add an active client/queue thread (tid 40) with a large CPU delta and rescan.
+  fake.threads.push_back(40);
+  cpu[40] = 50000000;
+  fake.now += 3000000000LL;
+  hint.report(4000000, 16000000);
+  cpu[40] += 50000000;
+  fake.threads.push_back(41);
+  cpu[41] = 1000;
+  fake.now += 3000000000LL;
+  hint.report(4000000, 16000000);
+  const auto& last = fake.set_to.empty() ? fake.made.back() : fake.set_to.back();
+  check(std::find(last.begin(), last.end(), 3) != last.end(),
+        "kVgpuCore singleton stays in ADPF session");
+  check(std::find(last.begin(), last.end(), 40) != last.end(),
+        "high-CPU-delta worker evicts idle held boot queues");
+}
+
 int main() {
   check(frame_hint_period(8333333, 60) == 16666666, "60 Hz guest on 120 Hz panel");
   check(frame_hint_period(16666666, 30) == 33333333, "30 Hz guest on 60 Hz panel");
@@ -743,6 +792,7 @@ int main() {
   test_library_threads_excluded_at_all_counts();
   test_live_tid_retry_on_transient_exit();
   test_concurrent_rename_during_adpf_selection();
+  test_worker_cpu_delta_and_client_tier();
   if (failures) {
     fprintf(stderr, "%d failed\n", failures);
     return 1;

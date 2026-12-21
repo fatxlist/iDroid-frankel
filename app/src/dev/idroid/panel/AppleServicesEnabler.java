@@ -22,11 +22,14 @@ import java.util.Set;
 
 final class AppleServicesEnabler {
     private static final String TAG = "iDroidAppleSvc";
-    private static final String STAMP_PREFIX = "as-v5-sapd:";
+    private static final String STAMP_PREFIX = "as-v6-fp:";
+
+    static final Set<String> FAIRPLAY_LABELS = Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
+            "com.apple.fairplayd.H2",
+            "com.apple.fairplayd.A2"
+    )));
 
     static final Set<String> ENABLE_LABELS = Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
-            "com.apple.fairplayd.H2",
-            "com.apple.fairplayd.A2",
             "com.apple.adid",
             "com.apple.akd",
             "com.apple.appleaccountd",
@@ -50,16 +53,17 @@ final class AppleServicesEnabler {
         File stampFile = new File(xpcDir, ".appleservices.enabled");
         if (!cacheFile.exists() || !origFile.exists()) return;
         final boolean hasSapd = new File(root, "usr/libexec/sapd-ios").isFile();
-        final String wantStamp = STAMP_PREFIX + (hasSapd ? "1\n" : "0\n");
+        final boolean hasFairPlayHook = new File(root, "usr/libexec/liboneios-fairplay.dylib").isFile();
+        final String wantStamp = STAMP_PREFIX + (hasSapd ? "1" : "0") + ":" + (hasFairPlayHook ? "1\n" : "0\n");
         try {
             if (stampFile.exists() && wantStamp.equals(readString(stampFile))) {
                 return;
             }
-            int restored = restoreLaunchdPlist(origFile, cacheFile, hasSapd);
-            int cleared = clearDisabledPlist(new File(root, "private/var/db/com.apple.xpc.launchd/disabled.plist"));
+            int restored = restoreLaunchdPlist(origFile, cacheFile, hasSapd, hasFairPlayHook);
+            int cleared = clearDisabledPlist(new File(root, "private/var/db/com.apple.xpc.launchd/disabled.plist"), hasFairPlayHook);
             writeAtomic(stampFile, wantStamp.getBytes(StandardCharsets.UTF_8));
-            Log.i(TAG, "Apple Services enabled: restored=" + restored + " clearedDisabled=" + cleared + " hasSapd=" + hasSapd);
-            appendJobLog(root, "apple-services: restored " + restored + " daemons in launchd.plist, cleared " + cleared + " in disabled.plist, hasSapd=" + hasSapd + "\n");
+            Log.i(TAG, "Apple Services enabled: restored=" + restored + " clearedDisabled=" + cleared + " hasSapd=" + hasSapd + " hasFairPlayHook=" + hasFairPlayHook);
+            appendJobLog(root, "apple-services: restored " + restored + " daemons in launchd.plist, cleared " + cleared + " in disabled.plist, hasSapd=" + hasSapd + " hasFairPlayHook=" + hasFairPlayHook + "\n");
         } catch (Throwable t) {
             Log.w(TAG, "Failed to enable Apple Services daemons", t);
             appendJobLog(root, "apple-services: error: " + t + "\n");
@@ -76,8 +80,12 @@ final class AppleServicesEnabler {
         }
     }
 
-    @SuppressWarnings("unchecked")
     static int restoreLaunchdPlist(File origFile, File cacheFile, boolean hasSapd) throws IOException {
+        return restoreLaunchdPlist(origFile, cacheFile, hasSapd, false);
+    }
+
+    @SuppressWarnings("unchecked")
+    static int restoreLaunchdPlist(File origFile, File cacheFile, boolean hasSapd, boolean hasFairPlayHook) throws IOException {
         Object origObj = Bplist.read(readBytes(origFile));
         Object curObj = Bplist.read(readBytes(cacheFile));
         if (!(origObj instanceof Map) || !(curObj instanceof Map)) {
@@ -94,12 +102,19 @@ final class AppleServicesEnabler {
         Map<Object, Object> curLds = (Map<Object, Object>) curLdsObj;
 
         int restored = 0;
+        boolean changed = false;
         for (Map.Entry<Object, Object> e : origLds.entrySet()) {
             if (!(e.getValue() instanceof Map)) continue;
             Map<Object, Object> job = (Map<Object, Object>) e.getValue();
             Object lbl = job.get("Label");
             if (!(lbl instanceof String)) continue;
-            if (!ENABLE_LABELS.contains(lbl)) continue;
+            boolean isFairPlay = FAIRPLAY_LABELS.contains(lbl);
+            if (!ENABLE_LABELS.contains(lbl) && !(isFairPlay && hasFairPlayHook)) {
+                if (isFairPlay && curLds.remove(e.getKey()) != null) {
+                    changed = true;
+                }
+                continue;
+            }
 
             Map<Object, Object> clean = new LinkedHashMap<>(job);
             clean.remove("RunAtLoad");
@@ -109,7 +124,6 @@ final class AppleServicesEnabler {
             restored++;
         }
 
-        boolean changed = false;
         if (hasSapd) {
             Map<Object, Object> sapdJob = new LinkedHashMap<>();
             sapdJob.put("Label", "org.idroid.sapd");
@@ -158,17 +172,23 @@ final class AppleServicesEnabler {
         }
     }
 
-    @SuppressWarnings("unchecked")
     static int clearDisabledPlist(File disabledFile) throws IOException {
+        return clearDisabledPlist(disabledFile, false);
+    }
+
+    @SuppressWarnings("unchecked")
+    static int clearDisabledPlist(File disabledFile, boolean hasFairPlayHook) throws IOException {
         if (!disabledFile.exists()) return 0;
         byte[] raw = readBytes(disabledFile);
+        List<String> labels = new ArrayList<>(ENABLE_LABELS);
+        if (hasFairPlayHook) labels.addAll(FAIRPLAY_LABELS);
         if (raw.length >= 8 && raw[0] == 'b' && raw[1] == 'p' && raw[2] == 'l' && raw[3] == 'i'
                 && raw[4] == 's' && raw[5] == 't' && raw[6] == '0' && raw[7] == '0') {
             Object obj = Bplist.read(raw);
             if (!(obj instanceof Map)) return 0;
             Map<Object, Object> map = (Map<Object, Object>) obj;
             int removed = 0;
-            for (String label : ENABLE_LABELS) {
+            for (String label : labels) {
                 if (map.remove(label) != null) removed++;
             }
             if (removed > 0) {
@@ -180,7 +200,7 @@ final class AppleServicesEnabler {
         String xml = new String(raw, StandardCharsets.UTF_8);
         String out = xml;
         int removed = 0;
-        for (String label : ENABLE_LABELS) {
+        for (String label : labels) {
             String pat = "(?s)<key>\\Q" + label + "\\E</key>\\s*<(?:true|false)\\s*/>\\s*";
             String next = out.replaceAll(pat, "");
             if (!next.equals(out)) {

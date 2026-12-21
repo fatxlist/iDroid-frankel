@@ -82,6 +82,7 @@
 #include <algorithm>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 // A 120 Hz panel can still be presenting a 30 or 60 Hz guest. Bound
@@ -104,9 +105,9 @@ class FrameHint {
 
  public:
   // What a thread is, for the fallback ranking: the window that draws the frame, a core
-  // translation/display thread, a frame-critical vGPU control/queue/lane/surface thread, the
-  // host's other threads, and the library's background workers.
-  enum class ThreadKind { kWindow, kFrame, kVgpu, kHost, kLibrary };
+  // translation/display thread, singleton core vGPU control/surface threads, per-queue/lane/client
+  // workers (ranked by CPU delta), the host's other threads, and the library's background workers.
+  enum class ThreadKind { kWindow, kFrame, kVgpuCore, kVgpuWorker, kHost, kLibrary };
 
   // Accept numbered workers and the unnumbered names proposed in #1802.
   static ThreadKind classify_comm(const char* comm) {
@@ -119,10 +120,12 @@ class FrameHint {
         strncmp(comm, "gpu-service", 11) == 0 || strncmp(comm, "display-link", 12) == 0)
       return ThreadKind::kFrame;
     if (strncmp(comm, "rvg-control", 11) == 0 || strncmp(comm, "rvg-refresh", 11) == 0 ||
-        strncmp(comm, "rvg-ring0-", 10) == 0 || matches_worker("rvg-queue", 9) ||
-        matches_worker("rvg-lane", 8) || matches_worker("rvg-helper", 10) ||
+        strncmp(comm, "rvg-ring0-", 10) == 0 || matches_worker("rvg-helper", 10) ||
         strncmp(comm, "rvg-surfaces-", 13) == 0 || strncmp(comm, "rvg-into-pages", 14) == 0)
-      return ThreadKind::kVgpu;
+      return ThreadKind::kVgpuCore;
+    if (matches_worker("rvg-queue", 9) || matches_worker("rvg-lane", 8) ||
+        strncmp(comm, "gpu-client-", 11) == 0)
+      return ThreadKind::kVgpuWorker;
     if (strncmp(comm, "reims-vgpu", 10) == 0 || strncmp(comm, "rvg-", 4) == 0)
       return ThreadKind::kLibrary;
     return ThreadKind::kHost;
@@ -135,6 +138,8 @@ class FrameHint {
     int64_t (*now)() = nullptr;
     int32_t (*self)() = nullptr;
     ThreadKind (*thread_kind)(int32_t tid) = nullptr;
+    // Cumulative CPU time in ns for `tid` (schedstat field 1); 0 on read error.
+    uint64_t (*thread_cpu_ns)(int32_t tid) = nullptr;
     // A guest thread's name, false where the thread is gone: one that is gone or now another's
     // leaves the guest's session.
     bool (*guest_comm)(int32_t tid, char (&comm)[64]) = nullptr;
@@ -246,6 +251,7 @@ class FrameHint {
     if (!seams_.now) seams_.now = &FrameHint::now_ns;
     if (!seams_.self) seams_.self = &FrameHint::self_tid;
     if (!seams_.thread_kind) seams_.thread_kind = &FrameHint::thread_kind;
+    if (!seams_.thread_cpu_ns) seams_.thread_cpu_ns = &FrameHint::proc_thread_cpu_ns;
     if (!seams_.guest_comm) seams_.guest_comm = &FrameHint::any_thread_comm;
   }
 
@@ -256,6 +262,18 @@ class FrameHint {
   }
 
   static int32_t self_tid() { return static_cast<int32_t>(syscall(SYS_gettid)); }
+
+  static uint64_t proc_thread_cpu_ns(int32_t tid) {
+    char path[64], buf[128];
+    snprintf(path, sizeof path, "/proc/self/task/%d/schedstat", tid);
+    const int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    const ssize_t n = read(fd, buf, sizeof buf - 1);
+    close(fd);
+    if (n <= 0) return 0;
+    buf[n] = '\0';
+    return strtoull(buf, nullptr, 10);
+  }
 
   static bool thread_comm(int32_t tid, char (&comm)[64]) {
     char path[48];
@@ -344,22 +362,34 @@ class FrameHint {
     int32_t tid;
     ThreadKind kind;
     bool is_self;
+    uint64_t cpu_delta = 0;
   };
 
   // Eligible threads for an ADPF session: classifies each TID once per scan and excludes
   // ThreadKind::kLibrary background workers (shader compile pool, age timers).
-  std::vector<ClassifiedThread> classify_eligible(const std::vector<int32_t>& source) const {
+  std::vector<ClassifiedThread> classify_eligible(const std::vector<int32_t>& source) {
     std::vector<ClassifiedThread> eligible;
     eligible.reserve(source.size());
+    std::unordered_map<int32_t, uint64_t> next_cpu;
+    next_cpu.reserve(source.size());
     const int32_t self = seams_.self();
     for (int32_t tid : source) {
       if (tid == self) {
-        eligible.push_back({tid, ThreadKind::kWindow, true});
+        eligible.push_back({tid, ThreadKind::kWindow, true, 0});
         continue;
       }
       const ThreadKind kind = seams_.thread_kind(tid);
-      if (kind != ThreadKind::kLibrary) eligible.push_back({tid, kind, false});
+      if (kind == ThreadKind::kLibrary) continue;
+      uint64_t delta = 0;
+      if (kind == ThreadKind::kVgpuWorker && seams_.thread_cpu_ns) {
+        const uint64_t now_cpu = seams_.thread_cpu_ns(tid);
+        next_cpu[tid] = now_cpu;
+        auto it = prev_cpu_ns_.find(tid);
+        if (it != prev_cpu_ns_.end() && now_cpu >= it->second) delta = now_cpu - it->second;
+      }
+      eligible.push_back({tid, kind, false, delta});
     }
+    prev_cpu_ns_ = std::move(next_cpu);
     return eligible;
   }
 
@@ -370,14 +400,13 @@ class FrameHint {
     return tids;
   }
 
-  // Rank eligible threads (excluding kLibrary) using the already-captured classification: the
-  // thread reporting the frame, the window thread that draws it, the core translation/display
-  // threads, the frame-critical vGPU threads, then the host's other threads. Within each group
-  // keep current members ahead of new arrivals, so a new thread of a tier can replace a lower
-  // tier without displacing a peer.
+  // Rank eligible threads (excluding kLibrary): reporter, window, frame, core vGPU singletons,
+  // per-queue/lane/client workers (sorted by descending CPU delta so active threads evict idle
+  // early-boot queues), then other host threads.
   std::vector<int32_t> preferred(const std::vector<ClassifiedThread>& classified) const {
-    std::vector<int32_t> held_window, fresh_window, held_frame, fresh_frame, held_vgpu,
-        fresh_vgpu, held_host, fresh_host;
+    std::vector<int32_t> held_window, fresh_window, held_frame, fresh_frame, held_core,
+        fresh_core, held_host, fresh_host;
+    std::vector<ClassifiedThread> workers;
     std::vector<int32_t> chosen;
     for (const ClassifiedThread& entry : classified) {
       if (entry.is_self) {
@@ -393,9 +422,12 @@ class FrameHint {
         case ThreadKind::kFrame:
           list = held ? &held_frame : &fresh_frame;
           break;
-        case ThreadKind::kVgpu:
-          list = held ? &held_vgpu : &fresh_vgpu;
+        case ThreadKind::kVgpuCore:
+          list = held ? &held_core : &fresh_core;
           break;
+        case ThreadKind::kVgpuWorker:
+          workers.push_back(entry);
+          continue;
         case ThreadKind::kLibrary:
           continue;
         case ThreadKind::kHost:
@@ -404,8 +436,18 @@ class FrameHint {
       }
       list->push_back(entry.tid);
     }
-    for (const auto* list : {&held_window, &fresh_window, &held_frame, &fresh_frame, &held_vgpu,
-                             &fresh_vgpu, &held_host, &fresh_host})
+    std::sort(workers.begin(), workers.end(), [&](const ClassifiedThread& a, const ClassifiedThread& b) {
+      if (a.cpu_delta != b.cpu_delta) return a.cpu_delta > b.cpu_delta;
+      const bool ah = std::binary_search(tids_.begin(), tids_.end(), a.tid);
+      const bool bh = std::binary_search(tids_.begin(), tids_.end(), b.tid);
+      if (ah != bh) return ah;
+      return a.tid < b.tid;
+    });
+    for (const auto* list : {&held_window, &fresh_window, &held_frame, &fresh_frame, &held_core,
+                             &fresh_core})
+      chosen.insert(chosen.end(), list->begin(), list->end());
+    for (const ClassifiedThread& w : workers) chosen.push_back(w.tid);
+    for (const auto* list : {&held_host, &fresh_host})
       chosen.insert(chosen.end(), list->begin(), list->end());
     return chosen;
   }
@@ -554,7 +596,32 @@ class FrameHint {
     }
     if (guest_session_ && seams_.set_threads) {
       if (seams_.set_threads(guest_session_, want.data(), want.size()) != 0) {
-        if (!guest_refused_) say_("the frame hint: iOS's %zu threads were refused", want.size());
+        // Re-prune once in case a guest thread exited between the scan and setThreads.
+        std::vector<int32_t> retry;
+        for (auto it = guests_.begin(); it != guests_.end();) {
+          char comm[64] = {};
+          if (!seams_.guest_comm(it->tid, comm) || it->comm != comm) {
+            it = guests_.erase(it);
+            continue;
+          }
+          retry.push_back(it->tid);
+          ++it;
+        }
+        std::sort(retry.begin(), retry.end());
+        if (retry.empty()) {
+          seams_.close(guest_session_);
+          guest_session_ = nullptr;
+          guest_tids_.clear();
+          guest_refused_ = false;
+          return;
+        }
+        if (retry != want && seams_.set_threads(guest_session_, retry.data(), retry.size()) == 0) {
+          guest_tids_ = std::move(retry);
+          guest_refused_ = false;
+          say_("the frame hint: a session of iOS's %zu threads", guest_tids_.size());
+          return;
+        }
+        if (!guest_refused_) say_("the frame hint: iOS's %zu threads were refused", retry.size());
         guest_refused_ = true;
         return;
       }
@@ -646,6 +713,7 @@ class FrameHint {
   int64_t guest_target_ns_ = 0;
   bool guest_refused_ = false;
   std::vector<int32_t> all_;   // this process's, as last read
+  std::unordered_map<int32_t, uint64_t> prev_cpu_ns_;
   int32_t reporter_ = 0;
   int64_t threads_at_ = -1;     // when they were last read
   int64_t last_report_at_ = -1;

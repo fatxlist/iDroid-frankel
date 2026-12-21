@@ -109,3 +109,4 @@ AIR-decode-pre-3.7-FUNC_CODE_INST_STORE_OLD-code-24-.patch
 Runtime-lock-LazyOwn-free-allow-swizzled-RT-skip-cle.patch
 Runtime-narrow-pass-home-transitions-and-drop-duplic.patch
 Runtime-async-pipeline_binary-disk-writes-pull-scale.patch
+feat-perf-runtime-format-PRs-4075-4099-4108-RGBX8Uno.patch

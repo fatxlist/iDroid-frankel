@@ -65,3 +65,4 @@ graphics-vulkan-parallel-precompile-decode-fast-path.patch
 rt_platform-accept-setProvokingVertexMode-0-MTLProvo.patch
 rt_platform-accept-setProvokingVertexMode-1-MTLProvo.patch
 perf-raise-staging-SPARE_BYTES-to-64-MiB-and-unroll-.patch
+feat-perf-vulkan-surface_cache-PRs-4099-4108-announc.patch
