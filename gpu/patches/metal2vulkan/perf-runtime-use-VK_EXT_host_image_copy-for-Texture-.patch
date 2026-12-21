@@ -1,4 +1,4 @@
-From 9cc9d59ae7969c3bc68720f7c57c8b24a7682c28 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: fatxlist <140213329+fatxlist@users.noreply.github.com>
 Date: Tue, 22 Dec 2026 01:18:37 +0400
 Subject: [PATCH] perf(runtime): use VK_EXT_host_image_copy for
@@ -11,7 +11,7 @@ Signed-off-by: fatxlist <140213329+fatxlist@users.noreply.github.com>
  2 files changed, 99 insertions(+), 4 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/host_copy.rs b/crates/metal2vulkan-runtime/src/host_copy.rs
-index 7c4ef39..6093485 100644
+index 7c4ef3966e583db20489de571cb85cc688935f4d..60934851bdb2f78263b7d9cbe231be1f758b5a04 100644
 --- a/crates/metal2vulkan-runtime/src/host_copy.rs
 +++ b/crates/metal2vulkan-runtime/src/host_copy.rs
 @@ -88,7 +88,6 @@ impl MemoryToImageCopy {
@@ -108,7 +108,7 @@ index 7c4ef39..6093485 100644
 +    }
  }
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index 4114d43..38da73a 100644
+index 4114d4379f679ecc9f2124c6548d3decbc872ad6..38da73a44caa8007c40093fd99a86ad55a7766be 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
 @@ -8303,6 +8303,52 @@ impl Texture {
@@ -164,6 +164,3 @@ index 4114d43..38da73a 100644
          for (start, band) in copy.bands() {
              let stage = core.work.stage(core, band.len(), true)?;
              core.work.upload(
--- 
-2.56.0
-
