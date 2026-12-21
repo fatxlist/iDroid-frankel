@@ -1,0 +1,169 @@
+From 9cc9d59ae7969c3bc68720f7c57c8b24a7682c28 Mon Sep 17 00:00:00 2001
+From: fatxlist <140213329+fatxlist@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 01:18:37 +0400
+Subject: [PATCH] perf(runtime): use VK_EXT_host_image_copy for
+ Texture::get_bytes
+
+Signed-off-by: fatxlist <140213329+fatxlist@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/host_copy.rs | 57 ++++++++++++++++++--
+ crates/metal2vulkan-runtime/src/texture.rs   | 46 ++++++++++++++++
+ 2 files changed, 99 insertions(+), 4 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/host_copy.rs b/crates/metal2vulkan-runtime/src/host_copy.rs
+index 7c4ef39..6093485 100644
+--- a/crates/metal2vulkan-runtime/src/host_copy.rs
++++ b/crates/metal2vulkan-runtime/src/host_copy.rs
+@@ -88,7 +88,6 @@ impl MemoryToImageCopy {
+ /// `VkImageToMemoryCopyEXT`.
+ #[repr(C)]
+ #[derive(Clone, Copy)]
+-#[allow(dead_code)]
+ pub(crate) struct ImageToMemoryCopy {
+     s_type: vk::StructureType,
+     p_next: *const c_void,
+@@ -100,10 +99,31 @@ pub(crate) struct ImageToMemoryCopy {
+     pub(crate) image_extent: vk::Extent3D,
+ }
+ 
++impl ImageToMemoryCopy {
++    pub(crate) fn new(
++        host_pointer: *mut c_void,
++        memory_row_length: u32,
++        memory_image_height: u32,
++        image_subresource: vk::ImageSubresourceLayers,
++        image_offset: vk::Offset3D,
++        image_extent: vk::Extent3D,
++    ) -> ImageToMemoryCopy {
++        ImageToMemoryCopy {
++            s_type: structure(3),
++            p_next: std::ptr::null(),
++            p_host_pointer: host_pointer,
++            memory_row_length,
++            memory_image_height,
++            image_subresource,
++            image_offset,
++            image_extent,
++        }
++    }
++}
++
+ /// `VkCopyImageToMemoryInfoEXT`.
+ #[repr(C)]
+ #[derive(Clone, Copy)]
+-#[allow(dead_code)]
+ pub(crate) struct CopyImageToMemoryInfo {
+     s_type: vk::StructureType,
+     p_next: *const c_void,
+@@ -174,7 +194,6 @@ impl Support {
+         }
+     }
+ 
+-    #[allow(dead_code)]
+     pub(crate) fn src_allows(self, layout: vk::ImageLayout) -> bool {
+         match layout {
+             vk::ImageLayout::GENERAL => self.src_general,
+@@ -226,7 +245,6 @@ pub(crate) type TransitionImageLayoutFn =
+ /// Loaded `VK_EXT_host_image_copy` device entry points.
+ pub(crate) struct HostCopy {
+     pub(crate) copy_memory_to_image: CopyMemoryToImageFn,
+-    #[allow(dead_code)]
+     pub(crate) copy_image_to_memory: CopyImageToMemoryFn,
+     pub(crate) transition_image_layout: TransitionImageLayoutFn,
+ }
+@@ -326,4 +344,35 @@ impl HostCopy {
+         }
+         Ok(())
+     }
++
++    /// Copies `image` in `layout` directly into host memory.
++    ///
++    /// # Safety
++    ///
++    /// `image` belongs to `device`, was created with `IMAGE_USAGE_HOST_TRANSFER`, is in `layout`
++    /// with no pending GPU writes, and `region` points to valid writable host memory for its
++    /// extent.
++    pub(crate) unsafe fn copy_image_to_memory(
++        &self,
++        device: vk::Device,
++        image: vk::Image,
++        layout: vk::ImageLayout,
++        region: &ImageToMemoryCopy,
++    ) -> Result<(), Error> {
++        let info = CopyImageToMemoryInfo {
++            s_type: structure(4),
++            p_next: std::ptr::null(),
++            flags: 0,
++            src_image: image,
++            src_image_layout: layout,
++            region_count: 1,
++            p_regions: region,
++        };
++        // SAFETY: the caller's contract.
++        let r = unsafe { (self.copy_image_to_memory)(device, &info) };
++        if r != vk::Result::SUCCESS {
++            return Err(Error::vulkan("vkCopyImageToMemoryEXT")(r));
++        }
++        Ok(())
++    }
+ }
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 4114d43..38da73a 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -8303,6 +8303,52 @@ impl Texture {
+     fn read_image(&self, bytes: &mut [u8], copy: &Transfer) -> Result<(), Error> {
+         let inner = &self.inner;
+         let core = &inner.core;
++        let image = inner.imaged();
++        let texel_bytes = u64::from(copy.unit.bytes);
++        let align = (copy.unit.bytes as usize).min(4).max(1);
++        if let Some(hc) = &core.host_copy {
++            if image.host_transfer
++                && image.host_homed.load(Ordering::Acquire)
++                && inner.placement().is_none()
++                && inner.copies_own_image()
++                && copy.unit.aspect == vk::ImageAspectFlags::COLOR
++                && copy.unit.block == [1, 1]
++                && core.host_copy_support.src_allows(image.home)
++                && texel_bytes != 0
++                && copy.bytes_per_row % texel_bytes == 0
++                && (copy.images <= 1
++                    || (copy.bytes_per_row > 0 && copy.bytes_per_image % copy.bytes_per_row == 0))
++                && (bytes.as_ptr() as usize) % align == 0
++            {
++                let value = core.work.flush();
++                core.done.wait(core, value)?;
++                let memory_row_length = if copy.bytes_per_row == 0 {
++                    0
++                } else {
++                    (copy.bytes_per_row / texel_bytes) as u32
++                };
++                let memory_image_height = if copy.images <= 1 || copy.bytes_per_image == 0 {
++                    0
++                } else {
++                    (copy.bytes_per_image / copy.bytes_per_row) as u32
++                };
++                let region = crate::host_copy::ImageToMemoryCopy::new(
++                    bytes.as_mut_ptr().cast(),
++                    memory_row_length,
++                    memory_image_height,
++                    copy.placed.layers(copy.unit.aspect),
++                    copy.placed.offset(),
++                    copy.placed.extent(),
++                );
++                // SAFETY: `image` is in `image.home`, created with `IMAGE_USAGE_HOST_TRANSFER`,
++                // prior internal uploads finished above, and `bytes` is valid for `get_bytes`.
++                unsafe {
++                    hc.copy_image_to_memory(core.device.handle(), image.image, image.home, &region)?;
++                }
++                core.counters.copied(copy.len());
++                return Ok(());
++            }
++        }
+         for (start, band) in copy.bands() {
+             let stage = core.work.stage(core, band.len(), true)?;
+             core.work.upload(
+-- 
+2.56.0
+

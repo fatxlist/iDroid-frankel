@@ -1,0 +1,317 @@
+From 935759bae14edcfebed09020b9c2eadd468a5749 Mon Sep 17 00:00:00 2001
+From: fatxlist <140213329+fatxlist@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 00:38:55 +0400
+Subject: [PATCH] perf(vulkan): NEON-vectorize Copied::copy_in_use and
+ Copied::merge_back
+
+Signed-off-by: fatxlist <140213329+fatxlist@users.noreply.github.com>
+---
+ .../src/rt_platform/copied.rs                 | 272 ++++++++++++++++--
+ 1 file changed, 245 insertions(+), 27 deletions(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
+index 2328fd4..7db9682 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
+@@ -2025,18 +2025,11 @@ impl Copied {
+             };
+             // SAFETY: as above. The guest may have written since the fast comparison.
+             unsafe { read_chunk(home, &mut now) };
+-            if now != *was {
++            // SAFETY: `self.copy` holds `CHUNK` writable 8-aligned bytes at `at`.
++            let chunk_written = unsafe { copy_in_chunk(self.copy.as_ptr().add(at), &now, was) };
++            if chunk_written > 0 {
+                 runs.add(chunk);
+-                for (i, (word, was)) in now.iter().zip(was.iter_mut()).enumerate() {
+-                    if word != was {
+-                        // SAFETY: the word lies in the copy's first bytes, the length of the
+-                        // pages, 8-aligned as the copy is.
+-                        let to = unsafe { self.copy.as_ptr().add(at + 8 * i) };
+-                        // SAFETY: as above.
+-                        written += unsafe { store(to, *word, *was, None) };
+-                        *was = *word;
+-                    }
+-                }
++                written += chunk_written;
+             }
+             if give {
+                 #[cfg(test)]
+@@ -2138,22 +2131,8 @@ impl Copied {
+             }
+             // SAFETY: as above.
+             unsafe { read_chunk(self.copy.as_ptr().add(at), &mut gpu) };
+-            if gpu == *was {
+-                continue;
+-            }
+-            // Only changed GPU words can write back. Sample the guest there,
+-            // keeping its concurrent byte edits without copying a whole page.
+-            for (i, (gpu, was)) in gpu.iter().zip(was.iter_mut()).enumerate() {
+-                if gpu != was {
+-                    // SAFETY: the word lies in the mapped pages, aligned to 8 bytes.
+-                    let to = unsafe { self.home.as_ptr().add(at + 8 * i) };
+-                    // SAFETY: as above. Read through a raw pointer as in read_chunk.
+-                    let cpu = unsafe { to.cast::<u64>().read() };
+-                    // SAFETY: the same word is writable while the mapping is held.
+-                    written += unsafe { store(to, *gpu, *was, Some(cpu)) };
+-                    *was = *gpu;
+-                }
+-            }
++            // SAFETY: `self.home` holds `CHUNK` readable/writable 8-aligned bytes at `at`.
++            written += unsafe { merge_back_chunk(self.home.as_ptr().add(at), &gpu, was) };
+         }
+         (written, scanned)
+     }
+@@ -2304,6 +2283,152 @@ unsafe fn chunks_equal(from: *const u8, b: *const u8) -> bool {
+     }
+ }
+ 
++/// Writes changed bytes of `now` into `copy` and updates `was`, returning bytes written.
++///
++/// # Safety
++///
++/// `copy` is `CHUNK` writable 8-aligned bytes.
++unsafe fn copy_in_chunk(copy: *mut u8, now: &[u64; WORDS], was: &mut [u64; WORDS]) -> u64 {
++    #[cfg(target_arch = "aarch64")]
++    {
++        use std::arch::aarch64::{
++            vceqq_u8, vgetq_lane_u64, vld1q_u8, vmaxvq_u8, vminvq_u8, vreinterpretq_u64_u8,
++            vst1q_u8,
++        };
++        const { assert!(CHUNK.is_multiple_of(16)) };
++        let now_ptr = now.as_ptr().cast::<u8>();
++        let was_ptr = was.as_mut_ptr().cast::<u8>();
++        let mut written = 0_u64;
++        let mut off = 0_usize;
++        while off < CHUNK {
++            // SAFETY: `copy`, `now_ptr`, and `was_ptr` hold `CHUNK` bytes; `off + 16 <= CHUNK`.
++            unsafe {
++                let n = vld1q_u8(now_ptr.add(off));
++                let w = vld1q_u8(was_ptr.add(off));
++                let eq = vceqq_u8(n, w);
++                if vminvq_u8(eq) == 0xff {
++                    off += 16;
++                    continue;
++                }
++                if vmaxvq_u8(eq) == 0 {
++                    vst1q_u8(copy.add(off), n);
++                    vst1q_u8(was_ptr.add(off), n);
++                    written += 16;
++                } else {
++                    let n64 = vreinterpretq_u64_u8(n);
++                    let w64 = vreinterpretq_u64_u8(w);
++                    let (n0, w0) = (vgetq_lane_u64::<0>(n64), vgetq_lane_u64::<0>(w64));
++                    if n0 != w0 {
++                        written += store(copy.add(off), n0, w0, None);
++                        was[off / 8] = n0;
++                    }
++                    let (n1, w1) = (vgetq_lane_u64::<1>(n64), vgetq_lane_u64::<1>(w64));
++                    if n1 != w1 {
++                        written += store(copy.add(off + 8), n1, w1, None);
++                        was[off / 8 + 1] = n1;
++                    }
++                }
++            }
++            off += 16;
++        }
++        written
++    }
++    #[cfg(not(target_arch = "aarch64"))]
++    {
++        let mut written = 0_u64;
++        for (i, (word, was)) in now.iter().zip(was.iter_mut()).enumerate() {
++            if word != was {
++                // SAFETY: the word lies in `copy`, 8-aligned.
++                written += unsafe { store(copy.add(8 * i), *word, *was, None) };
++                *was = *word;
++            }
++        }
++        written
++    }
++}
++
++/// Writes back bytes where `gpu` differs from `was` into `home` (preserving concurrent guest CPU
++/// edits that already differ from `was`), and updates `was`. Returns bytes written.
++///
++/// # Safety
++///
++/// `home` is `CHUNK` readable/writable 8-aligned bytes.
++unsafe fn merge_back_chunk(home: *mut u8, gpu: &[u64; WORDS], was: &mut [u64; WORDS]) -> u64 {
++    #[cfg(target_arch = "aarch64")]
++    {
++        use std::arch::aarch64::{
++            vceqq_u8, vgetq_lane_u64, vld1q_u8, vmaxvq_u8, vminvq_u8, vreinterpretq_u64_u8,
++            vst1q_u8,
++        };
++        const { assert!(CHUNK.is_multiple_of(16)) };
++        let gpu_ptr = gpu.as_ptr().cast::<u8>();
++        let was_ptr = was.as_mut_ptr().cast::<u8>();
++        let mut written = 0_u64;
++        let mut off = 0_usize;
++        while off < CHUNK {
++            // SAFETY: `home`, `gpu_ptr`, and `was_ptr` hold `CHUNK` bytes; `off + 16 <= CHUNK`.
++            unsafe {
++                let g = vld1q_u8(gpu_ptr.add(off));
++                let w = vld1q_u8(was_ptr.add(off));
++                let eq_gw = vceqq_u8(g, w);
++                if vminvq_u8(eq_gw) == 0xff {
++                    off += 16;
++                    continue;
++                }
++                let c = vld1q_u8(home.add(off));
++                let eq_cw = vceqq_u8(c, w);
++                // Only write all 16 bytes with NEON when every byte changed on the GPU and no
++                // concurrent guest CPU edit occurred in this 16-byte lane.
++                if vmaxvq_u8(eq_gw) == 0 && vminvq_u8(eq_cw) == 0xff {
++                    vst1q_u8(home.add(off), g);
++                    vst1q_u8(was_ptr.add(off), g);
++                    written += 16;
++                } else {
++                    let g64 = vreinterpretq_u64_u8(g);
++                    let w64 = vreinterpretq_u64_u8(w);
++                    let c64 = vreinterpretq_u64_u8(c);
++                    let (g0, w0, c0) = (
++                        vgetq_lane_u64::<0>(g64),
++                        vgetq_lane_u64::<0>(w64),
++                        vgetq_lane_u64::<0>(c64),
++                    );
++                    if g0 != w0 {
++                        written += store(home.add(off), g0, w0, Some(c0));
++                        was[off / 8] = g0;
++                    }
++                    let (g1, w1, c1) = (
++                        vgetq_lane_u64::<1>(g64),
++                        vgetq_lane_u64::<1>(w64),
++                        vgetq_lane_u64::<1>(c64),
++                    );
++                    if g1 != w1 {
++                        written += store(home.add(off + 8), g1, w1, Some(c1));
++                        was[off / 8 + 1] = g1;
++                    }
++                }
++            }
++            off += 16;
++        }
++        written
++    }
++    #[cfg(not(target_arch = "aarch64"))]
++    {
++        let mut written = 0_u64;
++        for (i, (gpu, was)) in gpu.iter().zip(was.iter_mut()).enumerate() {
++            if gpu != was {
++                // SAFETY: the word lies in the mapped pages, aligned to 8 bytes.
++                let to = unsafe { home.add(8 * i) };
++                // SAFETY: as above. Read through a raw pointer as in read_chunk.
++                let cpu = unsafe { to.cast::<u64>().read() };
++                // SAFETY: the same word is writable while the mapping is held.
++                written += unsafe { store(to, *gpu, *was, Some(cpu)) };
++                *was = *gpu;
++            }
++        }
++        written
++    }
++}
++
+ /// The chunk at `from` read into `into` with a raw copy, as memory others write at any time is
+ /// read.
+ ///
+@@ -3934,4 +4059,97 @@ mod tests {
+         );
+         Ok(())
+     }
++
++    #[test]
++    fn merge_back_and_copy_in_chunks_handle_full_and_partial_conflicts() {
++        // 1. Full 4 KiB GPU writeback with no CPU conflict writes all 4096 bytes.
++        let mut home = chunks(1);
++        let mut gpu = chunks(1);
++        let mut was = chunks(1);
++        let home_bytes: &mut [u8] =
++            unsafe { std::slice::from_raw_parts_mut(home.as_mut_ptr().cast(), CHUNK) };
++        let gpu_bytes: &mut [u8] =
++            unsafe { std::slice::from_raw_parts_mut(gpu.as_mut_ptr().cast(), CHUNK) };
++        let was_bytes: &mut [u8] =
++            unsafe { std::slice::from_raw_parts_mut(was.as_mut_ptr().cast(), CHUNK) };
++        home_bytes.fill(0x11);
++        was_bytes.fill(0x11);
++        gpu_bytes.fill(0x22);
++        let gpu_arr: &[u64; WORDS] = (&*gpu).try_into().expect("WORDS");
++        let was_arr: &mut [u64; WORDS] = (&mut *was).try_into().expect("WORDS");
++        let written = unsafe { merge_back_chunk(home_bytes.as_mut_ptr(), gpu_arr, was_arr) };
++        assert_eq!(written, CHUNK.to_u64());
++        assert!(home_bytes.iter().all(|&b| b == 0x22));
++        assert!(was_bytes.iter().all(|&b| b == 0x22));
++
++        // 2. Mixed 16-byte lane: partial GPU edits + concurrent CPU edits in the same 16B lane.
++        let mut home = chunks(1);
++        let mut gpu = chunks(1);
++        let mut was = chunks(1);
++        let home_bytes: &mut [u8] =
++            unsafe { std::slice::from_raw_parts_mut(home.as_mut_ptr().cast(), CHUNK) };
++        let gpu_bytes: &mut [u8] =
++            unsafe { std::slice::from_raw_parts_mut(gpu.as_mut_ptr().cast(), CHUNK) };
++        let was_bytes: &mut [u8] =
++            unsafe { std::slice::from_raw_parts_mut(was.as_mut_ptr().cast(), CHUNK) };
++        home_bytes.fill(0x10);
++        gpu_bytes.fill(0x10);
++        was_bytes.fill(0x10);
++        // Lane 0 (bytes 0..16): GPU changes 0,1,9; CPU concurrently changes 1,2,10.
++        // Expected: byte 0 = 0xaa (GPU), byte 1 = 0xbb (CPU wins), byte 2 = 0xbc (CPU),
++        //           byte 9 = 0xad (GPU), byte 10 = 0xbe (CPU). Written = 2 (bytes 0 and 9).
++        gpu_bytes[0] = 0xaa;
++        gpu_bytes[1] = 0xac;
++        gpu_bytes[9] = 0xad;
++        home_bytes[1] = 0xbb;
++        home_bytes[2] = 0xbc;
++        home_bytes[10] = 0xbe;
++        // Lane 1 (bytes 16..32): all 16 bytes changed on GPU, byte 20 also edited on CPU.
++        // Must NOT take the NEON full-lane store; byte 20 must keep CPU's 0x77.
++        gpu_bytes[16..32].fill(0xee);
++        home_bytes[20] = 0x77;
++        let gpu_arr: &[u64; WORDS] = (&*gpu).try_into().expect("WORDS");
++        let was_arr: &mut [u64; WORDS] = (&mut *was).try_into().expect("WORDS");
++        let written = unsafe { merge_back_chunk(home_bytes.as_mut_ptr(), gpu_arr, was_arr) };
++        assert_eq!(written, 2 + 15);
++        assert_eq!(home_bytes[0], 0xaa);
++        assert_eq!(home_bytes[1], 0xbb);
++        assert_eq!(home_bytes[2], 0xbc);
++        assert_eq!(home_bytes[9], 0xad);
++        assert_eq!(home_bytes[10], 0xbe);
++        assert_eq!(home_bytes[20], 0x77);
++        assert_eq!(home_bytes[16], 0xee);
++        assert_eq!(home_bytes[31], 0xee);
++        assert_eq!(was_bytes[0], 0xaa);
++        assert_eq!(was_bytes[1], 0xac);
++        assert_eq!(was_bytes[20], 0xee);
++
++        // 3. copy_in_chunk: full lane + partial lane exact byte count and snapshot update.
++        let mut copy = chunks(1);
++        let mut now = chunks(1);
++        let mut was = chunks(1);
++        let copy_bytes: &mut [u8] =
++            unsafe { std::slice::from_raw_parts_mut(copy.as_mut_ptr().cast(), CHUNK) };
++        let now_bytes: &mut [u8] =
++            unsafe { std::slice::from_raw_parts_mut(now.as_mut_ptr().cast(), CHUNK) };
++        let was_bytes: &mut [u8] =
++            unsafe { std::slice::from_raw_parts_mut(was.as_mut_ptr().cast(), CHUNK) };
++        copy_bytes.fill(0x01);
++        now_bytes.fill(0x01);
++        was_bytes.fill(0x01);
++        now_bytes[0..16].fill(0x33); // full 16B change
++        now_bytes[16] = 0x44; // partial change in lane 1
++        now_bytes[25] = 0x55; // partial change in lane 1
++        let now_arr: &[u64; WORDS] = (&*now).try_into().expect("WORDS");
++        let was_arr: &mut [u64; WORDS] = (&mut *was).try_into().expect("WORDS");
++        let written = unsafe { copy_in_chunk(copy_bytes.as_mut_ptr(), now_arr, was_arr) };
++        assert_eq!(written, 16 + 2);
++        assert!(copy_bytes[0..16].iter().all(|&b| b == 0x33));
++        assert_eq!(copy_bytes[16], 0x44);
++        assert_eq!(copy_bytes[25], 0x55);
++        assert_eq!(copy_bytes[17], 0x01);
++        assert!(was_bytes[0..16].iter().all(|&b| b == 0x33));
++        assert_eq!(was_bytes[16], 0x44);
++        assert_eq!(was_bytes[25], 0x55);
++    }
+ }
+-- 
+2.56.0
+

@@ -82,3 +82,4 @@ fix-perf-vulkan-graphics-private-primitives-5.8-PR-4.patch
 fix-perf-vulkan-graphics-warn-log-private-primitives.patch
 perf-graphics-separate-compile-wait_idle-condvar-and.patch
 perf-graphics-wait-for-copies-into-surface-pages-on-.patch
+perf-vulkan-NEON-vectorize-Copied-copy_in_use-and-Co.patch
