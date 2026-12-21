@@ -70,3 +70,11 @@ perf-precompile-render-surface_cache-immediate-6-wor.patch
 vulkan-graphics-compute-CopiedBuffers-write-masks-li.patch
 graphics-record-precompile-answers-and-coalesce-host.patch
 vulkan-bundle-enable-setViewportTransformEnabled-NO-.patch
+bundle-fall-back-to-NSCachesDirectory-NSTemporaryDir.patch
+surface_cache-port-upstream-CopyPool-commit-1245ed2e.patch
+surface_cache-port-upstream-CopyPool-commit-cc2b848e.patch
+surface_cache-port-upstream-CopyPool-commit-1e14d366.patch
+surface_cache-port-upstream-CopyPool-commit-9bfdc123.patch
+surface_cache-port-upstream-CopyPool-commit-b2d5d66e.patch
+surface_cache-port-upstream-CopyPool-commit-8393b632.patch
+surface_cache-port-upstream-CopyPool-commit-ccc475e6.patch

@@ -113,3 +113,4 @@ feat-perf-runtime-format-PRs-4075-4099-4108-RGBX8Uno.patch
 fix-format-blend-pass-complete-XChannel-RGBX8Unorm-r.patch
 runtime-expose-ComputePipelineState-writable_buffer_.patch
 render-runtime-support-viewport_transform_disabled-a.patch
+runtime-invalidate-encoder-facts-when-viewport-trans.patch

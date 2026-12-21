@@ -15,7 +15,7 @@ import (
 
 // Bump whenever the pruning rules change so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v23\n"
+const launchdPruneVersion = "p1-2-v24\n"
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
@@ -174,15 +174,13 @@ var launchdDisabledLabels = []string{
 	"com.apple.Maps.mapspushd",
 	"com.apple.healthd",
 
-	// Screen Time / Family Controls / MDM / Device Configuration.
+	// Screen Time / Family Controls / MDM.
 	"com.apple.ScreenTimeSettingsAgent",
 	"com.apple.UsageTrackingAgent",
 	"com.apple.FamilyControlsAgent",
 	"com.apple.ManagedSettingsAgent",
 	"com.apple.familycircled",
 	"com.apple.askpermissiond",
-	"com.apple.deviceconfigurationd",
-	"com.apple.DeviceConfigurationAgent",
 	"com.apple.appmanagedfeaturesd",
 
 	// Continuity / CarPlay / External Accessories / OTA Assets / Telemetry / Indexers.
@@ -313,6 +311,10 @@ var accountServiceLabels = []string{
 //	in a tight loop when they are disabled, keeping assetsd and launchd spinning on CPU.
 //	Both start on demand only.
 var launchdReenabledLabels = append([]string{
+	// Keep the system and user configuration providers available to profile clients
+	// through their Mach services. They need no eager startup (#3820).
+	"com.apple.deviceconfigurationd",
+	"com.apple.DeviceConfigurationAgent",
 	"com.apple.biomed",
 	"com.apple.spotlight.IndexAgent",
 	"com.apple.homed",

@@ -344,10 +344,9 @@ final class VideoEncoderLink {
 
     private static byte[] parameterSet(MediaFormat format, String name, int type) throws IOException {
         ByteBuffer data = format.getByteBuffer(name);
-        if (data == null || data.remaining() <= 4 || data.order(ByteOrder.BIG_ENDIAN).getInt() != 1 || (data.get(data.position()) & 31) != type)
-            throw new IOException("Invalid AVC " + name);
-        byte[] bytes = new byte[data.remaining()];
-        data.get(bytes);
-        return bytes;
+        if ((data == null || !data.hasRemaining()) && "csd-1".equals(name)) {
+            data = format.getByteBuffer("csd-0");
+        }
+        return AvcProtocol.encoderParameterSet(data, type);
     }
 }
