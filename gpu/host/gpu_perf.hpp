@@ -378,7 +378,7 @@ class GpuPerf {
   }
 
   // Keep live shader compiles at normal priority (frame threads stay nice -8 on P-cores).
-  static constexpr int kCompileNice = 0;
+  static constexpr int kCompileNice = 2;
 
   // Whether `comm` is a thread whose work is a frame's: listed by name, because Linux truncates a
   // thread's comm to 15 bytes, and the background compile pool shares the window thread's prefix.

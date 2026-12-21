@@ -1,0 +1,67 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fatxlist <140213329+fatxlist@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 20:11:37 +0400
+Subject: [PATCH] fix(lower): place PushField::ViewportTransformDisabled before
+ floor tail kinds
+
+Signed-off-by: fatxlist <140213329+fatxlist@users.noreply.github.com>
+---
+ crates/metal2vulkan/src/lower/push.rs   | 19 +++++++++++++++++++
+ crates/metal2vulkan/src/pipeline/sym.rs |  9 +++++----
+ 2 files changed, 24 insertions(+), 4 deletions(-)
+
+diff --git a/crates/metal2vulkan/src/lower/push.rs b/crates/metal2vulkan/src/lower/push.rs
+index d92f0a38138b066e72993cdf5ba079823d3edf3e..3578fed6a2b8b152741531eed63697af6387a60b 100644
+--- a/crates/metal2vulkan/src/lower/push.rs
++++ b/crates/metal2vulkan/src/lower/push.rs
+@@ -989,4 +989,23 @@ mod tests {
+             .expect("placed");
+         assert_eq!(layout.size, 16);
+     }
++
++    #[test]
++    fn viewport_transform_disabled_places_before_slot_bounds_tail() {
++        let bounds = PushField::SlotBounds(slot(Stage::Vertex, 0));
++        let fields = BTreeSet::from([bounds, PushField::ViewportTransformDisabled]);
++        let placement = check(Stage::Vertex, &fields);
++        let offset_of = |want: PushField| {
++            placement
++                .fields
++                .iter()
++                .find(|f| f.field == want)
++                .map(|f| match f.loc {
++                    PushLoc::Push { offset } => offset,
++                    PushLoc::ArgumentTable { offset } => panic!("{want:?} spilled to {offset}"),
++                })
++                .expect("placed")
++        };
++        assert!(offset_of(PushField::ViewportTransformDisabled) < offset_of(bounds));
++    }
+ }
+diff --git a/crates/metal2vulkan/src/pipeline/sym.rs b/crates/metal2vulkan/src/pipeline/sym.rs
+index cd6b1499b6cd630d1bb7720d0e46d06055fb179e..551bbf1bbe75f36327ebc28ef8989198f208d705 100644
+--- a/crates/metal2vulkan/src/pipeline/sym.rs
++++ b/crates/metal2vulkan/src/pipeline/sym.rs
+@@ -642,6 +642,11 @@ pub enum PushField {
+     /// the bits of two `f32`s, `[znear, zfar - znear]` of the draw's viewport 0, the position's z
+     /// the function stores being `znear * w + (zfar - znear) * z`.
+     DepthRangeFold,
++    /// Under `LoweringInputs::viewport_transform_disabled`, two `f32`s' bits (`2.0 / fb_w`,
++    /// `2.0 / fb_h`) used to map window-space `[[position]]` back to NDC for a pass with the
++    /// viewport transform disabled. Placed before the floor's tail kinds (`ZeroAddress`,
++    /// `SlotBounds`, `TailWord`) so push struct members are emitted in strictly increasing order.
++    ViewportTransformDisabled,
+     /// The draw's layout for a vertex function compiled in the primitive ID's de-indexed form
+     /// (`LoweringInputs::primitive_id_indices`), a `uvec4`, of a draw run from vertex 0: 0, the
+     /// index count, the first instance, and the base vertex. Stream position `p = VertexIndex`
+@@ -747,10 +752,6 @@ pub enum PushField {
+     /// it zero with the stage's other fields, so the test never holds. No placement lists it
+     /// among its fields: it is the push-block member at `PushPlacement::tail_word`.
+     TailWord,
+-    /// Under `LoweringInputs::viewport_transform_disabled`, two `f32`s' bits (`2.0 / fb_w`,
+-    /// `2.0 / fb_h`) used to map window-space `[[position]]` back to NDC for a pass with the
+-    /// viewport transform disabled.
+-    ViewportTransformDisabled,
+ }
+ 
+ /// The offset past `PushField::ZeroAddress` of the device's fence word: one `u32`, at a multiple of
