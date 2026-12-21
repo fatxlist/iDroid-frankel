@@ -628,3 +628,109 @@ func TestMigrateBacklightControl(t *testing.T) {
 		t.Errorf("driver ID %v", id)
 	}
 }
+
+func TestClampBacklightEDRHeadroom(t *testing.T) {
+	const oneFixed = uint32(1 << 16)
+	dt := &dtNode{
+		props: []dtProp{{name: "model", data: []byte("iPhone14,7\x00")}},
+		children: []*dtNode{{
+			name: "backlight",
+			props: []dtProp{
+				{name: "name", data: []byte("backlight\x00")},
+				{name: "LmaxProduct", data: u32(500 << 16)},
+				{name: "EDRPotentialHeadroom", data: u32(8 << 16)},
+				{name: "EDRReferenceHeadroom", data: u32(12 << 16)},
+			},
+		}},
+	}
+	reg := buildRegistry(dt, false)
+	bl := find(reg, "backlight")
+	if bl == nil {
+		t.Fatal("missing backlight node")
+	}
+	for _, key := range []string{"EDRPotentialHeadroom", "EDRReferenceHeadroom"} {
+		v, _ := bl.props.get(key)
+		d, ok := v.(vData)
+		if !ok || len(d) != 4 || le.Uint32(d) != oneFixed {
+			t.Fatalf("%s = %v, want 1.0", key, v)
+		}
+	}
+	if v, _ := bl.props.get("LmaxProduct"); v == nil || le.Uint32(v.(vData)) != 500<<16 {
+		t.Fatalf("LmaxProduct altered: %v", v)
+	}
+
+	// Sub-1.0, exact-1.0, and missing keys remain untouched.
+	props := vDict{
+		{"EDRPotentialHeadroom", vData(u32(oneFixed / 2))},
+		{"EDRReferenceHeadroom", vData(u32(oneFixed))},
+	}
+	clampBacklightEDRHeadroom(&props)
+	if got := le.Uint32(func() vData { v, _ := props.get("EDRPotentialHeadroom"); return v.(vData) }()); got != oneFixed/2 {
+		t.Fatalf("sub-1.0 modified: %d", got)
+	}
+	if got := le.Uint32(func() vData { v, _ := props.get("EDRReferenceHeadroom"); return v.(vData) }()); got != oneFixed {
+		t.Fatalf("exact-1.0 modified: %d", got)
+	}
+	missing := vDict{}
+	clampBacklightEDRHeadroom(&missing)
+
+	// Legacy registry migration without retained DeviceTree clamps headroom and bumps stamp to 10.
+	dir := t.TempDir()
+	legacy := &regNode{
+		name: "Root", class: "IORegistryEntry", planes: 3, id: 1,
+		children: []*regNode{
+			{name: "J427", class: "AppleARMPE", planes: 1, id: 2},
+			{name: "device-tree", class: "IOService", planes: 2, id: 3, children: []*regNode{
+				{name: "backlight", class: "IOService", planes: 2, id: 4, props: vDict{
+					{"LmaxProduct", vData(u32(500 << 16))},
+					{"EDRPotentialHeadroom", vData(u32(8 << 16))},
+					{"EDRReferenceHeadroom", vData(u32(12 << 16))},
+				}},
+			}},
+		},
+	}
+	if err := os.WriteFile(filepath.Join(dir, registryFile), serializeRegistry(nodeValue(legacy)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, registryStamp), []byte("9\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := migrateRegistry(dir); err != nil {
+		t.Fatalf("migrateRegistry: %v", err)
+	}
+	stamp, err := os.ReadFile(filepath.Join(dir, registryStamp))
+	if err != nil || string(stamp) != registryVersion {
+		t.Fatalf("stamp = %q (err %v), want %q", stamp, err, registryVersion)
+	}
+	migrated, err := readRegistry(filepath.Join(dir, registryFile))
+	if err != nil {
+		t.Fatalf("readRegistry: %v", err)
+	}
+	found := false
+	var check func(v value)
+	check = func(v value) {
+		n, ch, ok := registryNodes(v)
+		if !ok {
+			return
+		}
+		if nm, _ := n.get("name"); nm == vStr("backlight") {
+			found = true
+			p, _ := n.get("props")
+			d := p.(vDict)
+			for _, k := range []string{"EDRPotentialHeadroom", "EDRReferenceHeadroom"} {
+				val, _ := d.get(k)
+				if le.Uint32(val.(vData)) != oneFixed {
+					t.Fatalf("migrated %s = %d, want %d", k, le.Uint32(val.(vData)), oneFixed)
+				}
+			}
+			return
+		}
+		for _, c := range ch {
+			check(c)
+		}
+	}
+	check(migrated)
+	if !found {
+		t.Fatal("migrated backlight node not found")
+	}
+}

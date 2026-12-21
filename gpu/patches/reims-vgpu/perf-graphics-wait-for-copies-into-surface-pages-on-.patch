@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fatxlist <140213329+fatxlist@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 22:40:07 +0400
+Subject: [PATCH] perf(graphics): wait for copies into surface pages on
+ surface_worker instead of ring 0 (PR #294)
+
+Signed-off-by: fatxlist <140213329+fatxlist@users.noreply.github.com>
+---
+ crates/reims-vgpu/src/graphics.rs | 8 +++++---
+ 1 file changed, 5 insertions(+), 3 deletions(-)
+
+diff --git a/crates/reims-vgpu/src/graphics.rs b/crates/reims-vgpu/src/graphics.rs
+index 10aee49f8496944435f47cb7ca637187c8531caf..f61fd575234f6a2bc6d11ae3be9c1e37aaf0be66 100644
+--- a/crates/reims-vgpu/src/graphics.rs
++++ b/crates/reims-vgpu/src/graphics.rs
+@@ -4074,14 +4074,16 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+         // After the no-copy buffers being made over the block it describes again, which see it as
+         // before, and whose make on the surface worker would else wait for it, behind them there.
+         self.pages_buffers.wait(pages.block_offset);
+-        // After the copies of a released block's device cache into the same pages, which would
+-        // land over what the new block's buffers write.
+-        (self.decoder()).wait_copies_into(pages.block_offset, &runs);
+         let me = Arc::clone(self);
+         let block = pages.block_offset;
+         let job = move |mut settle: Settle| -> Option<Job> {
+             // Its debug line times ring 0's wait before the begin from it.
+             settle.asked = begun;
++            // After the copies of a released block's device cache into the same pages, which would
++            // land over what the new block's buffers write. Wait on the surface worker rather than
++            // stalling ring 0 for unrelated contexts; runs before `reset_gate` so a reset cannot
++            // wait on this wait.
++            (me.decoder()).wait_copies_into(block, &runs);
+             let wants_address = answer.wants_address();
+             let (status, at, answer) = {
+                 let _carried = me.reset_gate.read_recursive();

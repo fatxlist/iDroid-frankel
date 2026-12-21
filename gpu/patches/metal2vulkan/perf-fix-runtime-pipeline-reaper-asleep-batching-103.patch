@@ -1,0 +1,594 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fatxlist <140213329+fatxlist@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 22:40:07 +0400
+Subject: [PATCH] perf,fix(runtime,pipeline): reaper asleep batching (#103),
+ stepped push_end key (#114), 32-bit YCbCr chroma (#117)
+
+Signed-off-by: fatxlist <140213329+fatxlist@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/reaper.rs     |  81 ++++++++----
+ crates/metal2vulkan/src/pipeline/compile.rs   |  59 ++++++---
+ .../metal2vulkan/src/pipeline/compile/api.rs  |  39 +++++-
+ .../src/pipeline/own/converted.rs             | 117 +++++++++++++++---
+ 4 files changed, 234 insertions(+), 62 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/reaper.rs b/crates/metal2vulkan-runtime/src/reaper.rs
+index 0c3388039282f1c9dd604199f5396c668a7af371..ff79f98c40398c6a11460ac84986261fd09b2038 100644
+--- a/crates/metal2vulkan-runtime/src/reaper.rs
++++ b/crates/metal2vulkan-runtime/src/reaper.rs
+@@ -28,6 +28,9 @@ use std::time::Instant;
+ pub(crate) struct Reaper {
+     state: Mutex<State>,
+     changed: Condvar,
++    /// For the device tests: the wakes [`Reaper::give`] made.
++    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
++    pub(crate) wakes: std::sync::atomic::AtomicU64,
+     /// The device's counters: a free or a released image queued counts in
+     /// [`Gauges::releases_waiting`](crate::Gauges::releases_waiting) until the reaper has done
+     /// it.
+@@ -41,6 +44,9 @@ struct State {
+     /// The deadline the stop gives the reaper's last write of the pipeline cache's blob
+     /// ([`Caches::last_write`](crate::cache::Caches::last_write)): a quiesce's; None for none.
+     until: Option<Instant>,
++    /// The reaper waits on [`Reaper::changed`] and no job given since has woken it. A job given
++    /// while the reaper is awake needs no wake: it takes the whole queue before it waits again.
++    asleep: bool,
+ }
+ 
+ pub(crate) enum Job {
+@@ -146,8 +152,11 @@ impl Reaper {
+                 jobs: VecDeque::new(),
+                 stop: false,
+                 until: None,
++                asleep: false,
+             }),
+             changed: Condvar::new(),
++            #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
++            wakes: std::sync::atomic::AtomicU64::new(0),
+             counters,
+         }
+     }
+@@ -158,8 +167,17 @@ impl Reaper {
+         if !matches!(job, Job::Teardown(_) | Job::ResetRecorder(_)) {
+             self.counters.rise(Gauge::ReleasesWaiting);
+         }
+-        lock(&self.state).jobs.push_back(job);
+-        self.changed.notify_one();
++        let wake = {
++            let mut state = lock(&self.state);
++            state.jobs.push_back(job);
++            std::mem::take(&mut state.asleep)
++        };
++        if wake {
++            #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
++            self.wakes
++                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++            self.changed.notify_one();
++        }
+     }
+ 
+     /// A free or a released image [`Reaper::give`] queued is done: its objects' gauges fell
+@@ -453,7 +471,8 @@ pub(crate) fn free(core: &Core, object: Free) {
+ 
+ /// What the reaper does next.
+ enum Next {
+-    Job(Job),
++    /// Every job queued, in the order given.
++    Jobs(VecDeque<Job>),
+     /// Look at the pipeline cache, creation being quiet.
+     Look,
+     /// Write a lowering, refusal or record to the store.
+@@ -463,6 +482,29 @@ enum Next {
+     End(Option<Instant>),
+ }
+ 
++/// Does one job the reaper was given.
++fn do_job(core: &Arc<Core>, job: Job) {
++    let reaper = &core.reaper;
++    match job {
++        Job::Free(object) => {
++            free(core, object);
++            reaper.done();
++        }
++        Job::Released(image, bytes) => {
++            if let Some(image) = image.upgrade() {
++                // Where this is the image's last holder, it goes here, after the work lock.
++                let held = Held::Texture(image);
++                core.work.release(core, &held, bytes);
++            }
++            reaper.done();
++        }
++        Job::ResetRecorder(recorder) => {
++            core.recorders.give_back(core, recorder);
++        }
++        Job::Teardown(teardown) => teardown(core),
++    }
++}
++
+ /// The reaper thread, until it is stopped and its queue is empty: the pipeline cache first.
+ pub(crate) fn run(core: Arc<Core>) {
+     // SAFETY: the caches are the core's device's.
+@@ -472,8 +514,8 @@ pub(crate) fn run(core: Arc<Core>) {
+         let next = {
+             let mut state = lock(&reaper.state);
+             loop {
+-                if let Some(job) = state.jobs.pop_front() {
+-                    break Next::Job(job);
++                if !state.jobs.is_empty() {
++                    break Next::Jobs(std::mem::take(&mut state.jobs));
+                 }
+                 // Before the end, so a teardown writes every lowering handed over.
+                 if let Some((file, bytes)) = core.caches.next_write() {
+@@ -483,34 +525,29 @@ pub(crate) fn run(core: Arc<Core>) {
+                     break Next::End(state.until);
+                 }
+                 // A creation that ends after this read sets its mark and then pokes under the
+-                // lock, which this thread holds until it waits.
+-                state = match core.caches.look_in(host_time()) {
+-                    Some(due) if due.is_zero() => break Next::Look,
++                // lock, which this thread holds until it waits. A job given meanwhile sees the
++                // reaper asleep, under the same lock, and wakes it.
++                let due = core.caches.look_in(host_time());
++                if due.is_some_and(|due| due.is_zero()) {
++                    break Next::Look;
++                }
++                state.asleep = true;
++                state = match due {
+                     Some(due) => match reaper.changed.wait_timeout(state, due) {
+                         Ok((state, _)) => state,
+                         Err(poisoned) => poisoned.into_inner().0,
+                     },
+                     None => (reaper.changed.wait(state)).unwrap_or_else(PoisonError::into_inner),
+                 };
++                state.asleep = false;
+             }
+         };
+         match next {
+-            Next::Job(Job::Free(object)) => {
+-                free(&core, object);
+-                reaper.done();
+-            }
+-            Next::Job(Job::Released(image, bytes)) => {
+-                if let Some(image) = image.upgrade() {
+-                    // Where this is the image's last holder, it goes here, after the work lock.
+-                    let held = Held::Texture(image);
+-                    core.work.release(&core, &held, bytes);
++            Next::Jobs(jobs) => {
++                for job in jobs {
++                    do_job(&core, job);
+                 }
+-                reaper.done();
+-            }
+-            Next::Job(Job::ResetRecorder(recorder)) => {
+-                core.recorders.give_back(&core, recorder);
+             }
+-            Next::Job(Job::Teardown(teardown)) => teardown(&core),
+             // SAFETY: the caches are the core's device's.
+             Next::Look => unsafe { core.caches.look(&core.device, &core.counters) },
+             Next::Write(file, bytes) => core.caches.write_kept(&file, &bytes, &core.counters),
+diff --git a/crates/metal2vulkan/src/pipeline/compile.rs b/crates/metal2vulkan/src/pipeline/compile.rs
+index 9a1b3375d23a6e97773c4ab47e15e798bf7b749a..263ecc7264f89577491239b9029566a7c4eaf491 100644
+--- a/crates/metal2vulkan/src/pipeline/compile.rs
++++ b/crates/metal2vulkan/src/pipeline/compile.rs
+@@ -960,7 +960,8 @@ struct Kept {
+     answers: Vec<StageAnswer>,
+     /// The module decodes every ask over the same bitcode copies instead of reading again.
+     decodes: Vec<KeptDecode>,
+-    /// Cached `vertex_push_end` results keyed by vertex [`FunctionCompileKey`].
++    /// Cached `vertex_push_end` results keyed by vertex [`FunctionCompileKey`] and pre-elision
++    /// stepped attributes.
+     push_ends: Vec<KeptPushEnd>,
+     bytes: u64,
+     made: u64,
+@@ -981,9 +982,11 @@ struct Kept {
+ }
+ 
+ /// One cached vertex push-end placement of [`StageEntries`], keyed by the vertex stage's
+-/// [`FunctionCompileKey`], with what computing it charged.
++/// [`FunctionCompileKey`] and pre-elision `PerInstance`/`Constant` stepped attributes, with what
++/// computing it charged.
+ struct KeptPushEnd {
+     vertex_key: FunctionCompileKey,
++    stepped: Vec<u32>,
+     push_end: u32,
+     spent: Spent,
+ }
+@@ -1269,23 +1272,24 @@ impl StageEntries {
+             .map_or((0, 0), |k| (k.orders_made, k.orders_found))
+     }
+ 
+-    /// The vertex stage's fragment push base under `vertex_key`: the one computed before, charged
+-    /// to `m` what computing it charged, else computed now under `m` and kept. A refusal is not
+-    /// kept: the next ask computes it again.
++    /// The vertex stage's fragment push base under `(vertex_key, stepped)`: the one computed
++    /// before, charged to `m` what computing it charged, else computed now under `m` and kept. A
++    /// refusal is not kept: the next ask computes it again.
+     pub(crate) fn push_end(
+         &self,
+         vertex_key: FunctionCompileKey,
++        stepped: &[u32],
+         m: &mut Meter,
+         compute: impl FnOnce(&mut Meter) -> Result<u32, Error>,
+     ) -> Result<u32, Error> {
+         let lock = || self.kept.lock().unwrap_or_else(|e| e.into_inner());
+-        if let Some((end, spent)) = lock().take_push_end(&vertex_key) {
++        if let Some((end, spent)) = lock().take_push_end(&vertex_key, stepped) {
+             m.spend(spent)?;
+             return Ok(end);
+         }
+         let (end, spent) = m.measured(compute)?;
+         let mut kept = lock();
+-        if let Some((theirs, _)) = kept.take_push_end(&vertex_key) {
++        if let Some((theirs, _)) = kept.take_push_end(&vertex_key, stepped) {
+             return Ok(theirs);
+         }
+         #[cfg(test)]
+@@ -1294,6 +1298,7 @@ impl StageEntries {
+         }
+         kept.push_ends.push(KeptPushEnd {
+             vertex_key,
++            stepped: stepped.to_vec(),
+             push_end: end,
+             spent,
+         });
+@@ -1311,13 +1316,17 @@ impl StageEntries {
+ }
+ 
+ impl Kept {
+-    /// The vertex push-end placement for `vertex_key`, made the most recently used, with what
+-    /// computing it charged: `None` where none is held.
+-    fn take_push_end(&mut self, vertex_key: &FunctionCompileKey) -> Option<(u32, Spent)> {
++    /// The vertex push-end placement for `(vertex_key, stepped)`, made the most recently used,
++    /// with what computing it charged: `None` where none is held.
++    fn take_push_end(
++        &mut self,
++        vertex_key: &FunctionCompileKey,
++        stepped: &[u32],
++    ) -> Option<(u32, Spent)> {
+         let at = self
+             .push_ends
+             .iter()
+-            .position(|entry| entry.vertex_key == *vertex_key)?;
++            .position(|entry| entry.vertex_key == *vertex_key && entry.stepped == stepped)?;
+         let entry = self.push_ends.remove(at);
+         let found = (entry.push_end, entry.spent);
+         self.push_ends.push(entry);
+@@ -3524,7 +3533,7 @@ mod push_end_tests {
+         let budget = Budget::standard();
+         let mut m1 = Meter::new(&budget);
+         let got = entries
+-            .push_end(key(1), &mut m1, |m| {
++            .push_end(key(1), &[], &mut m1, |m| {
+                 m.tick(10)?;
+                 m.charge(2048)?;
+                 m.release(1024);
+@@ -3537,7 +3546,9 @@ mod push_end_tests {
+         // Cache hit must not rerun the closure and must charge identical work and ledger peak.
+         let mut m2 = Meter::new(&budget);
+         let hit = entries
+-            .push_end(key(1), &mut m2, |_| unreachable!("cached push_end recomputed"))
++            .push_end(key(1), &[], &mut m2, |_| {
++                unreachable!("cached push_end recomputed")
++            })
+             .expect("cached hit");
+         assert_eq!(hit, 32);
+         assert_eq!(entries.push_ends(), (1, 1));
+@@ -3545,38 +3556,46 @@ mod push_end_tests {
+         assert_eq!(m2.ledger_peak(), m1.ledger_peak());
+         assert_eq!(m2.ledger(), m1.ledger());
+ 
++        // Different pre-elision stepped attributes must not share the cached push_end.
++        let mut m3 = Meter::new(&budget);
++        let other = entries
++            .push_end(key(1), &[2], &mut m3, |_| Ok(40))
++            .expect("stepped miss");
++        assert_eq!(other, 40);
++        assert_eq!(entries.push_ends(), (2, 1));
++
+         // Tighter work or ledger bounds must fail identically on cached replay.
+         let mut low_work = Meter::with_caps(&budget, 5, 4096);
+         assert!(matches!(
+-            entries.push_end(key(1), &mut low_work, |_| unreachable!()),
++            entries.push_end(key(1), &[], &mut low_work, |_| unreachable!()),
+             Err(Error::LimitExceeded(Limit::WorkUnits))
+         ));
+         let mut low_bytes = Meter::with_caps(&budget, 100, 1024);
+         assert!(matches!(
+-            entries.push_end(key(1), &mut low_bytes, |_| unreachable!()),
++            entries.push_end(key(1), &[], &mut low_bytes, |_| unreachable!()),
+             Err(Error::LimitExceeded(Limit::LedgerBytes))
+         ));
+ 
+         // Refusals are not cached.
+         let mut m_err = Meter::new(&budget);
+         assert!(entries
+-            .push_end(key(2), &mut m_err, |_| {
++            .push_end(key(2), &[], &mut m_err, |_| {
+                 Err(Error::LimitExceeded(Limit::WorkUnits))
+             })
+             .is_err());
+         let retry = entries
+-            .push_end(key(2), &mut Meter::new(&budget), |_| Ok(48))
++            .push_end(key(2), &[], &mut Meter::new(&budget), |_| Ok(48))
+             .expect("retry after refusal");
+         assert_eq!(retry, 48);
+ 
+         // Filling past KEPT_PUSH_ENDS evicts the least-recently-used key (2, after key(1) was touched).
+-        let _ = entries.push_end(key(1), &mut Meter::new(&budget), |_| unreachable!());
++        let _ = entries.push_end(key(1), &[], &mut Meter::new(&budget), |_| unreachable!());
+         for i in 0..KEPT_PUSH_ENDS {
+             let k = key(10 + i);
+             let val = u32::try_from(i).expect("small test bound") * 4;
+             assert_eq!(
+                 entries
+-                    .push_end(k, &mut Meter::new(&budget), |_| Ok(val))
++                    .push_end(k, &[], &mut Meter::new(&budget), |_| Ok(val))
+                     .expect("fill"),
+                 val
+             );
+@@ -3584,7 +3603,7 @@ mod push_end_tests {
+         // key(1) had to be evicted since KEPT_PUSH_ENDS unique keys were inserted after it.
+         let mut recomputed = false;
+         let after_evict = entries
+-            .push_end(key(1), &mut Meter::new(&budget), |_| {
++            .push_end(key(1), &[], &mut Meter::new(&budget), |_| {
+                 recomputed = true;
+                 Ok(32)
+             })
+diff --git a/crates/metal2vulkan/src/pipeline/compile/api.rs b/crates/metal2vulkan/src/pipeline/compile/api.rs
+index 89c682ff29d9cde5ebc456ef9f1c641d2b9a05f6..f4523e0c0c1c3e578c2c948b7e9bfe8b0100013b 100644
+--- a/crates/metal2vulkan/src/pipeline/compile/api.rs
++++ b/crates/metal2vulkan/src/pipeline/compile/api.rs
+@@ -380,8 +380,43 @@ impl Device {
+                     let s = stage_inputs(f, p, from(), entries, &mut Meter::new(b))?;
+                     let key = self.function_compile_key(f, &s.inputs);
+                     // The fragment function's push fields follow the vertex function's on the
+-                    // floor, as `render_pipeline` compiles them.
+-                    let end = entries.push_end(key, &mut Meter::new(b), |m| {
++                    // floor, as `render_pipeline` compiles them. Key on the pre-elision
++                    // fixed-function stepped attributes too so budget replay matches whichever
++                    // descriptor ran first without missing on unread or pulled attributes.
++                    let stepped: Vec<u32> = s
++                        .inputs
++                        .vertex_fetch
++                        .as_ref()
++                        .zip(d.vertex_descriptor.as_ref())
++                        .map(|(projection, vd)| {
++                            projection
++                                .attributes
++                                .iter()
++                                .filter(|(_, f)| {
++                                    use crate::pipeline::lower_inputs::VertexFetch;
++                                    matches!(
++                                        f,
++                                        VertexFetch::FixedFunction
++                                            | VertexFetch::SignedFixedFunction
++                                    )
++                                })
++                                .filter(|(idx, _)| {
++                                    vd.attributes
++                                        .get(idx)
++                                        .and_then(|attr| vd.layouts.get(&attr.buffer_index))
++                                        .is_some_and(|l| {
++                                            matches!(
++                                                l.step_function,
++                                                crate::metal::VertexStepFunction::PerInstance
++                                                    | crate::metal::VertexStepFunction::Constant
++                                            )
++                                        })
++                                })
++                                .map(|(&idx, _)| idx)
++                                .collect()
++                        })
++                        .unwrap_or_default();
++                    let end = entries.push_end(key, &stepped, &mut Meter::new(b), |m| {
+                         vertex_push_end(f, p, from(), entries, m)
+                     })?;
+                     (key, Some(s.inputs), s.writes, s.varyings, s.uniform, end)
+diff --git a/crates/metal2vulkan/src/pipeline/own/converted.rs b/crates/metal2vulkan/src/pipeline/own/converted.rs
+index 9e5ec11c24367dfe566e37dcf4a2a8cab98ffed1..a1f6ee043e34be57255a30cd99284683febe07f7 100644
+--- a/crates/metal2vulkan/src/pipeline/own/converted.rs
++++ b/crates/metal2vulkan/src/pipeline/own/converted.rs
+@@ -143,6 +143,18 @@ fn k32s(fb: &mut FunctionBuilder<'_>, i32_: TypeId, v: i32) -> BResult<Value> {
+     fb.module().const_value(c)
+ }
+ 
++/// The largest step of a channel (`bind::ycbcr_store`): `RoundEven(2048 h)` of `h` in `[0, 1]`.
++const LAST_STEP: i64 = 2048;
++
++/// Whether the products and all partial sums of this row fit in an `i32`, including the
++/// rounding term. For a 4:2:0 chroma mean each of the four sums is shifted down by at
++/// least 14 bits before addition, and the rounding term there is at most 128.
++fn narrow(row: StoreRow) -> bool {
++    let weights: i64 = row.weights.iter().map(|w| w.abs() * LAST_STEP).sum();
++    let reach = (row.offset << row.shift).abs() + weights + (1 << (row.shift - 1));
++    reach <= i64::from(i32::MAX)
++}
++
+ /// The types and constants the store's arithmetic takes.
+ #[derive(Clone, Copy)]
+ struct Arith {
+@@ -156,12 +168,25 @@ struct Arith {
+ }
+ 
+ impl Arith {
++    /// Whether this row needs 64-bit arithmetic ([`narrow`]).
++    fn wide(&self, row: usize) -> bool {
++        !narrow(self.rows[row])
++    }
++
++    /// The constant `v` of the row's integer type ([`narrow`]).
++    fn k(&self, fb: &mut FunctionBuilder<'_>, row: usize, v: i64) -> BResult<Value> {
++        match self.wide(row) {
++            true => k64s(fb, self.i64_, v),
++            false => k32s(fb, self.i32_, v as i32),
++        }
++    }
++
+     /// Each channel's step of `texel`: clamped to `[0, 1]` (a NaN 0), `RoundEven(2048 h)`, as an
+-    /// `i64`.
++    /// `i32`.
+     fn steps(&self, fb: &mut FunctionBuilder<'_>, texel: Value) -> BResult<[Value; 3]> {
+         let zero = f32_value(fb, self.f32_, 0.0)?;
+         let one = f32_value(fb, self.f32_, 1.0)?;
+-        let scale = f32_value(fb, self.f32_, 2048.0)?;
++        let scale = f32_value(fb, self.f32_, LAST_STEP as f32)?;
+         let mut steps = [texel; 3];
+         for (c, step) in steps.iter_mut().enumerate() {
+             let v = fb.composite_extract(texel, &[c as u32])?;
+@@ -169,39 +194,46 @@ impl Arith {
+             let v = fb.glsl(GlslOp::NMin, &[v, one])?;
+             let v = fb.binary(BinOp::FMul, v, scale)?;
+             let v = fb.glsl(GlslOp::RoundEven, &[v])?;
+-            let v = fb.convert(ConvOp::ConvertFToS, v, self.i32_)?;
+-            *step = fb.convert(ConvOp::SConvert, v, self.i64_)?;
++            *step = fb.convert(ConvOp::ConvertFToS, v, self.i32_)?;
+         }
+         Ok(steps)
+     }
+ 
+     /// Row `row`'s sum over `steps`, before its rounding term: `(offset << shift) + weights .
+-    /// steps`.
++    /// steps`, of the row's integer type.
+     fn sum(&self, fb: &mut FunctionBuilder<'_>, row: usize, steps: [Value; 3]) -> BResult<Value> {
+         let r = self.rows[row];
+-        let mut sum = k64s(fb, self.i64_, r.offset << r.shift)?;
++        let mut sum = self.k(fb, row, r.offset << r.shift)?;
+         for (weight, step) in r.weights.into_iter().zip(steps) {
+-            let weight = k64s(fb, self.i64_, weight)?;
++            let weight = self.k(fb, row, weight)?;
++            let step = match self.wide(row) {
++                true => fb.convert(ConvOp::SConvert, step, self.i64_)?,
++                false => step,
++            };
+             let term = fb.binary(BinOp::IMul, weight, step)?;
+             sum = fb.binary(BinOp::IAdd, sum, term)?;
+         }
+         Ok(sum)
+     }
+ 
+-    /// `(value + add) >> shift` (arithmetic), clamped to the codes, as the `float` a plane's
+-    /// texel takes: the code over `2^8 - 1`, or its 10-bit word over `2^16 - 1`.
++    /// `(value + add) >> shift` (arithmetic) of row `row`'s integer type, clamped to the codes,
++    /// as the `float` a plane's texel takes: the code over `2^8 - 1`, or its 10-bit word over
++    /// `2^16 - 1`.
+     fn texel_value(
+         &self,
+         fb: &mut FunctionBuilder<'_>,
++        row: usize,
+         value: Value,
+-        add: i64,
+-        shift: u32,
++        (add, shift): (i64, u32),
+     ) -> BResult<Value> {
+-        let add = k64s(fb, self.i64_, add)?;
+-        let shift = k64s(fb, self.i64_, i64::from(shift))?;
++        let add = self.k(fb, row, add)?;
++        let shift = self.k(fb, row, i64::from(shift))?;
+         let v = fb.binary(BinOp::IAdd, value, add)?;
+         let v = fb.binary(BinOp::ShiftRightArithmetic, v, shift)?;
+-        let v = fb.convert(ConvOp::SConvert, v, self.i32_)?;
++        let v = match self.wide(row) {
++            true => fb.convert(ConvOp::SConvert, v, self.i32_)?,
++            false => v,
++        };
+         let low = k32s(fb, self.i32_, 0)?;
+         let high = k32s(fb, self.i32_, (1 << self.bits) - 1)?;
+         let code = fb.glsl(GlslOp::SClamp, &[v, low, high])?;
+@@ -218,7 +250,7 @@ impl Arith {
+     fn code(&self, fb: &mut FunctionBuilder<'_>, row: usize, steps: [Value; 3]) -> BResult<Value> {
+         let shift = self.rows[row].shift;
+         let sum = self.sum(fb, row, steps)?;
+-        self.texel_value(fb, sum, 1 << (shift - 1), shift)
++        self.texel_value(fb, row, sum, (1 << (shift - 1), shift))
+     }
+ 
+     /// Row `row`'s 4:2:0 code of a group's four texels' `steps`, as the plane's `float`: each
+@@ -230,14 +262,14 @@ impl Arith {
+         group: &[[Value; 3]; 4],
+     ) -> BResult<Value> {
+         let f = mean_bits(self.bits);
+-        let down = k64s(fb, self.i64_, i64::from(self.rows[row].shift - f))?;
+-        let mut total = k64s(fb, self.i64_, 0)?;
++        let down = self.k(fb, row, i64::from(self.rows[row].shift - f))?;
++        let mut total = self.k(fb, row, 0)?;
+         for &steps in group {
+             let sum = self.sum(fb, row, steps)?;
+             let floored = fb.binary(BinOp::ShiftRightArithmetic, sum, down)?;
+             total = fb.binary(BinOp::IAdd, total, floored)?;
+         }
+-        self.texel_value(fb, total, 1 << (f + 1), f + 2)
++        self.texel_value(fb, row, total, (1 << (f + 1), f + 2))
+     }
+ 
+     /// `ivec2(x, y)` of unsigned `x` and `y`.
+@@ -442,6 +474,7 @@ pub(super) fn ycbcr_store(planes: ConvertedPlanes) -> BResult<TypedModule> {
+ #[cfg(test)]
+ mod tests {
+     use super::{ycbcr_store, ConvertedLayout, ConvertedPlanes};
++    use crate::bind::ycbcr_store::store_rows;
+     use crate::metal::format::{YCbCrMatrix, YCbCrRange};
+     use crate::metal::PixelFormat;
+     use crate::pipeline::{own_kernel, OwnKernel};
+@@ -485,6 +518,53 @@ mod tests {
+         }
+     }
+ 
++    /// Check the products the kernel emits. Only the full-range luma weights need 64 bits,
++    /// and those are nonnegative. In particular no negative chroma weight gets a wide multiply.
++    fn check_products(planes: ConvertedPlanes) {
++        use crate::spirv::ir::{BinOp, Inst, Type, ValueOrigin};
++        use std::collections::BTreeSet;
++
++        let module = ycbcr_store(planes).expect("the module");
++        let mut wide = BTreeSet::new();
++        for node in module.blocks().iter().flat_map(|b| &b.insts) {
++            let Inst::Binary {
++                op: BinOp::IMul,
++                a,
++                b,
++                ..
++            } = node.inst
++            else {
++                continue;
++            };
++            for input in [a, b] {
++                let value = module.value(input).expect("a factor");
++                let ValueOrigin::Const(c) = value.origin else {
++                    continue;
++                };
++                let ty = module.types().get(value.ty).expect("a type");
++                if matches!(
++                    ty,
++                    Type::Int {
++                        width: 64,
++                        signed: true
++                    }
++                ) {
++                    let weight = module.consts().scalar_bits(c).expect("a weight").0 as i64;
++                    assert!(weight >= 0, "{planes:?}: wide product by {weight}");
++                    wide.insert(weight);
++                }
++            }
++        }
++        let want = match planes.range {
++            YCbCrRange::Video => BTreeSet::new(),
++            YCbCrRange::Full => {
++                let rows = store_rows(planes.range, planes.matrix, planes.layout.bits());
++                BTreeSet::from(rows[0].weights)
++            }
++        };
++        assert_eq!(wide, want, "{planes:?}");
++    }
++
+     /// The store kernel of each layout, range and matrix is valid SPIR-V (the owned verifier and
+     /// `spirv-val`) on every committed profile, and the public function makes it there.
+     #[test]
+@@ -504,6 +584,7 @@ mod tests {
+                         range,
+                         matrix,
+                     };
++                    check_products(planes);
+                     for (stem, profile) in &profiles {
+                         let module = ycbcr_store(planes).expect("the module");
+                         if let Err(e) = crate::spirv::testing::check_valid(module, profile) {
