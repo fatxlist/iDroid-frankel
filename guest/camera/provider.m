@@ -900,15 +900,6 @@ static void pump(CFTypeRef stream, int fd, uint64_t session, CFStringRef port) {
         pthread_mutex_unlock(&state->lock);
         [previous release];
         if (!active || reshape) break;
-        if (rebuilt && !discard) {
-          for (NSDictionary *output in outputs) {
-            CVPixelBufferPoolRef op = (CVPixelBufferPoolRef)output[@"BufferPool"];
-            NSDictionary *attrs = op ? (NSDictionary *)CVPixelBufferPoolGetPixelBufferAttributes(op) : nil;
-            OSType fmt = [attrs[(id)kCVPixelBufferPixelFormatTypeKey] unsignedIntValue];
-            fprintf(stderr, "camera-provider output: still=%d fmt=%.4s\n",
-                    [output[@"StillImage"] boolValue], (const char *)&fmt);
-          }
-        }
         if (discard) continue;
         discarded = 0;
         int64_t ts;
@@ -945,6 +936,12 @@ static void pump(CFTypeRef stream, int fd, uint64_t session, CFStringRef port) {
             continue;  // a busy pool must not starve the other consumers
           }
           OSType format = CVPixelBufferGetPixelFormatType(pixel);
+          if (rebuilt) {
+            char fourcc[5] = {(char)(format >> 24), (char)(format >> 16), (char)(format >> 8),
+                              (char)format, 0};
+            fprintf(stderr, "camera-provider output: still=%d fmt=%s %zux%zu\n",
+                    still, fourcc, CVPixelBufferGetWidth(pixel), CVPixelBufferGetHeight(pixel));
+          }
           bool isFull = (format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange);
           bool isVideo = (format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
           bool isBgra = (format == kCVPixelFormatType_32BGRA);
