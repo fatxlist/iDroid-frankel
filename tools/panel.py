@@ -22,6 +22,7 @@ Several commands can follow each other: `swipe ... shot after.png` (a shot after
 action waits a moment for the screen to settle). `listen` stands alone: the speaker has
 its own socket (`adb forward tcp:27043 tcp:27043`), served once the audio server is up.
 """
+import math
 import os
 import socket
 import struct
@@ -139,7 +140,15 @@ def touch(s, phase, x, y, finger=0):
 
 
 def panel_port():
-    return int(os.environ.get("IDROID_PANEL_PORT", "27042"))
+    """The panel port, or a message saying which setting cannot be one."""
+    value = os.environ.get("IDROID_PANEL_PORT", "27042")
+    try:
+        port = int(value)
+    except ValueError:
+        sys.exit(f"IDROID_PANEL_PORT={value!r}: not a port number")
+    if not 1 <= port <= 65535:
+        sys.exit(f"IDROID_PANEL_PORT={value}: not a port number")
+    return port
 
 
 def argument(argv, i):
@@ -157,6 +166,14 @@ def numbers(argv, i, count):
         return [float(v) for v in argv[i + 1:i + 1 + count]]
     except ValueError:
         sys.exit(__doc__)
+
+
+def positions(argv, i, count):
+    """The `count` positions across the panel the command at `i` needs, or the usage text."""
+    values = numbers(argv, i, count)
+    if not all(math.isfinite(v) and 0 <= v <= 1 for v in values):
+        sys.exit(__doc__)
+    return values
 
 
 def listen(path, seconds):
@@ -213,7 +230,6 @@ def _listen(s, path, seconds):
         # IDAU32 is IEEE float. Keep listen's WAV output signed PCM16 for test-audio.sh.
         # A non-finite sample (NaN, infinity) is written as silence.
         import array
-        import math
         pcm = array.array("h", (min(32767, max(-32768, round(x * 32768))) if math.isfinite(x) else 0
                                 for x, in struct.iter_unpack("<f", out)))
         if sys.byteorder != "little":
@@ -229,8 +245,13 @@ def _listen(s, path, seconds):
 
 
 def main(argv):
-    if argv[:1] == ["listen"] and len(argv) >= 2:
-        listen(argv[1], float(argv[2]) if len(argv) > 2 else 5)
+    if argv[:1] == ["listen"]:
+        if len(argv) not in (2, 3):
+            sys.exit(__doc__)
+        seconds = numbers(argv, 1, 1)[0] if len(argv) == 3 else 5
+        if not math.isfinite(seconds) or seconds <= 0:
+            sys.exit(__doc__)
+        listen(argv[1], seconds)
         return
     s = socket.create_connection(("127.0.0.1", panel_port()))
     try:
@@ -265,18 +286,22 @@ def _run_panel(s, argv):
             print(f"{path}: frame {seq}, {w}x{h} ({frames.count} received), panel {'on' if frames.on else 'off'}")
             i += 2
         elif cmd == "tap":
-            x, y = numbers(argv, i, 2)
+            x, y = positions(argv, i, 2)
             touch(s, 0, x, y)
             time.sleep(0.08)
             touch(s, 2, x, y)
             acted = True
             i += 3
         elif cmd == "swipe":
-            x1, y1, x2, y2 = numbers(argv, i, 4)
+            x1, y1, x2, y2 = positions(argv, i, 4)
             i += 5
             dur = 0.3
-            if i < len(argv) and argv[i].replace(".", "").isdigit():
-                dur = float(argv[i])
+            # A duration if this looks like a number, so a bad one is refused before the
+            # gesture is sent; otherwise it is the next command.
+            if i < len(argv) and argv[i] and all(c in "+-0123456789." for c in argv[i]):
+                dur = numbers(argv, i - 1, 1)[0]
+                if not math.isfinite(dur) or dur <= 0:
+                    sys.exit(__doc__)
                 i += 1
             steps = max(2, int(dur / 0.016))
             touch(s, 0, x1, y1)
@@ -343,6 +368,8 @@ def _run_panel(s, argv):
             every = 1
             if i < len(argv) and argv[i].isdigit():
                 every = int(argv[i])
+                if every == 0:
+                    sys.exit(__doc__)
                 i += 1
             with frames.cond:
                 kept, frames.keep = frames.keep or [], None
@@ -350,7 +377,10 @@ def _run_panel(s, argv):
                 write_png(f"{out}/frame-{seq:05d}.png", w, h, px)
             print(f"{out}: {len(kept)} frames, {len(kept[::every])} saved")
         elif cmd == "sleep":
-            time.sleep(numbers(argv, i, 1)[0])
+            seconds = numbers(argv, i, 1)[0]
+            if not math.isfinite(seconds) or seconds < 0:
+                sys.exit(__doc__)
+            time.sleep(seconds)
             i += 2
         else:
             sys.exit(__doc__)
