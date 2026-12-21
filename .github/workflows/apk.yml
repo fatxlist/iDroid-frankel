@@ -18,32 +18,83 @@ env:
   NDK_VERSION: 29.0.14206865
 
 jobs:
-  camera-guest:
-    runs-on: macos-15
-    timeout-minutes: 15
+  ios-kept:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      key: ${{ steps.key.outputs.key }}
+      hit: ${{ steps.kept.outputs.cache-hit }}
     steps:
       - uses: actions/checkout@v7
+      - id: key
+        run: |
+          INPUTS=$(git ls-files -s -- guest/camera guest/store scripts/build-camera.sh \
+            scripts/build-store.sh scripts/build-gpu.sh gpu/env.sh gpu/sources.lock \
+            gpu/patches/reims-vgpu gpu/bundle)
+          [ -n "$INPUTS" ]
+          echo "key=ios-guest-v1-$(printf '%s\n' "$INPUTS" | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v6
+        id: kept
+        with:
+          path: build/ios-guest
+          key: ${{ steps.key.outputs.key }}
+          lookup-only: true
+
+  camera-guest:
+    needs: ios-kept
+    if: needs.ios-kept.outputs.hit != 'true'
+    runs-on: macos-15-intel
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Select Xcode
+        run: |
+          XCODE=$(ls -d /Applications/Xcode_2*.app 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -n "$XCODE" ]; then
+            echo "DEVELOPER_DIR=$XCODE/Contents/Developer" >> "$GITHUB_ENV"
+            export DEVELOPER_DIR="$XCODE/Contents/Developer"
+          fi
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
 
       - name: Build ISP.mediacapture
         run: scripts/build-camera.sh
 
-      - uses: actions/upload-artifact@v7
-        with:
-          name: isp-mediacapture
-          path: build/camera/ISP.mediacapture
-          if-no-files-found: error
-
       - name: Build AnisetteClient.dylib
         run: scripts/build-store.sh
 
+      - name: Build reims-graphics.bundle
+        run: |
+          scripts/gpu-sources.sh reims-vgpu
+          IOS_MIN=16.0 JOBS=$(sysctl -n hw.ncpu) scripts/build-gpu.sh bundle
+
+      - name: Pack iOS guest assets
+        run: |
+          mkdir -p build/ios-guest
+          tar -cf build/ios-guest/ios-guest.tar -C build \
+            camera/ISP.mediacapture \
+            store/AnisetteClient.dylib \
+            gpu/bundle/reims-graphics.bundle
+          ls -lh build/ios-guest/ios-guest.tar
+
+      - uses: actions/cache/save@v6
+        with:
+          path: build/ios-guest
+          key: ${{ needs.ios-kept.outputs.key }}
+
       - uses: actions/upload-artifact@v7
         with:
-          name: store-guest
-          path: build/store/AnisetteClient.dylib
+          name: ios-guest
+          path: build/ios-guest/ios-guest.tar
+          retention-days: 1
           if-no-files-found: error
 
   build:
-    needs: [camera-guest]
+    needs: [ios-kept, camera-guest]
+    if: >-
+      !cancelled() && needs.ios-kept.result == 'success'
+      && (needs.camera-guest.result == 'success' || needs.camera-guest.result == 'skipped')
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -171,17 +222,27 @@ jobs:
           [ ! -f build/guest-installer/share/Payload/Install.app/Install ] || \
             chmod +x build/guest-installer/share/Payload/Install.app/Install
 
-      - name: Freshly built ISP.mediacapture (multi-lens 60fps 4K30 Live Photo)
-        uses: actions/download-artifact@v5
+      - name: Restore cached iOS guest assets
+        if: needs.ios-kept.outputs.hit == 'true'
+        uses: actions/cache/restore@v6
         with:
-          name: isp-mediacapture
-          path: build/camera
+          path: build/ios-guest
+          key: ${{ needs.ios-kept.outputs.key }}
+          fail-on-cache-miss: true
 
-      - name: Freshly built AnisetteClient.dylib (App Store Anisette/SP client)
+      - name: Download freshly built iOS guest assets
+        if: needs.ios-kept.outputs.hit != 'true'
         uses: actions/download-artifact@v5
         with:
-          name: store-guest
-          path: build/store
+          name: ios-guest
+          path: build/ios-guest
+
+      - name: Unpack freshly built iOS guest assets
+        run: |
+          rm -rf build/gpu/bundle/reims-graphics.bundle
+          mkdir -p build/camera build/store build/gpu/bundle
+          tar -xf build/ios-guest/ios-guest.tar -C build
+          chmod +x build/gpu/bundle/reims-graphics.bundle/reims-graphics
 
       - name: GPU library
         if: steps.gpu-dist.outputs.cache-hit != 'true'
