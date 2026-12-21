@@ -160,6 +160,7 @@ func migrateRegistry(dir string) error {
 		platform.set("children", services)
 		singleFramebufferLayer(v)
 		addBacklightControl(v, next)
+		fillZeroDeviceTreeProps(v, fills)
 		return writeRegistryAndStamp(dir, v, registryVersion)
 	}
 	return fmt.Errorf("registry has no AppleARMPE node")
@@ -228,5 +229,34 @@ func addBacklightControl(v value, next *ids) {
 	}
 	for _, child := range children {
 		addBacklightControl(child, next)
+	}
+}
+
+// fillZeroDeviceTreeProps populates all-zero non-placeholder iBoot properties on
+// IODeviceTree nodes (planes == 2) when migrating legacy registries without a retained
+// DeviceTree, preserving non-zero values and key order.
+func fillZeroDeviceTreeProps(v value, f map[string][]byte) {
+	node, children, ok := registryNodes(v)
+	if !ok {
+		return
+	}
+	if planes, _ := node.get("planes"); planes == vNum(2) {
+		if props, idx := node.get("props"); idx >= 0 {
+			if d, ok := props.(vDict); ok {
+				for i, e := range d {
+					b, ok := e.v.(vData)
+					if !ok || len(b) == 0 || !isAllZero(b) {
+						continue
+					}
+					if rep, ok := f[e.k]; ok {
+						d[i].v = vData(rep)
+					}
+				}
+				node[idx].v = d
+			}
+		}
+	}
+	for _, child := range children {
+		fillZeroDeviceTreeProps(child, f)
 	}
 }
