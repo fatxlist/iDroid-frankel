@@ -198,7 +198,7 @@ final class CameraLink implements Closeable {
             if (socket.getPeerCredentials().getUid() != android.os.Process.myUid()) return;
             // A UHD frame is 12.4 MB; with the default 224 KB buffer the sender blocks and wakes
             // the guest some sixty times per frame, which stretches the copy past a frame interval.
-            socket.setSendBufferSize(1024 * 1024);
+            socket.setSendBufferSize(4 * 1024 * 1024);
             socket.setReceiveBufferSize(4 * 1024 * 1024);
             socket.setSoTimeout(5000);
             InputStream in = new LocalSocketInput(socket.getInputStream());
@@ -227,7 +227,7 @@ final class CameraLink implements Closeable {
             try {
                 android.system.Os.setsockoptTimeval(socket.getFileDescriptor(),
                         android.system.OsConstants.SOL_SOCKET, android.system.OsConstants.SO_SNDTIMEO,
-                        android.system.StructTimeval.fromMillis(3000));
+                        android.system.StructTimeval.fromMillis(10000));
             } catch (android.system.ErrnoException e) {
                 Log.w("iDroidCamera", "Cannot set frame send timeout", e);
             }
@@ -1431,11 +1431,8 @@ final class CameraLink implements Closeable {
             Range<Integer> range = supportedFpsRange(sourceInfo, fps);
             if (range != null) builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, range);
         }
-        // Above 30 fps the HAL sharpens a single frame's noise into bright rims (at 30 fps it
-        // sharpens a picture denoised over several frames): ask for the frame unsharpened and
-        // let the guest add a mild sharpening. A still keeps the camera's own.
-        if (fps > 30 && template != CameraDevice.TEMPLATE_STILL_CAPTURE)
-            builder.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_OFF);
+        // Keep Pixel 10 HAL edge sharpening active above 30 fps so provider.m's pump thread
+        // does not stall on scalar CPU luma sharpening every 16.6 ms frame.
         if (torchOn) builder.set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_TORCH);
         builder.addTarget(target);
         return builder.build();
