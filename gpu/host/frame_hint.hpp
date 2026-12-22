@@ -101,7 +101,13 @@ class FrameHint {
   using SetThreads = int (*)(void* session, const pid_t* tids, size_t size);
   using MaxThreads = int (*)(void* manager);
   using NotifyWorkloadIncrease = int (*)(void* session, bool cpu, bool gpu, const char* debug_name);
+  using NotifyWorkloadReset = int (*)(void* session, bool cpu, bool gpu, const char* debug_name);
+  using ReportActual2 = int (*)(void* session, void* work_duration);
+  using WorkDurationCreate = void* (*)();
+  using WorkDurationRelease = void (*)(void* work_duration);
+  using WorkDurationSetInt64 = void (*)(void* work_duration, int64_t nanos);
   using PreferredRate = int64_t (*)(void* manager);
+  static constexpr int64_t kWorkloadResetGapNs = 100'000'000;  // 100 ms pause resets PowerHAL model
 
  public:
   // What a thread is, for the fallback ranking: the window that draws the frame, a core
@@ -158,8 +164,23 @@ class FrameHint {
     SetThreads set_threads = nullptr;
     MaxThreads max_threads = nullptr;
     NotifyWorkloadIncrease notify_workload_increase = nullptr;
+    NotifyWorkloadReset notify_workload_reset = nullptr;
+    ReportActual2 report2 = nullptr;
+    WorkDurationCreate work_duration_create = nullptr;
+    WorkDurationRelease work_duration_release = nullptr;
+    WorkDurationSetInt64 work_duration_set_start = nullptr;
+    WorkDurationSetInt64 work_duration_set_total = nullptr;
+    WorkDurationSetInt64 work_duration_set_cpu = nullptr;
+    // Never load/call AWorkDuration_setActualGpuDurationNanos (Pixel PowerHAL drops hints when gpu_ns > cpu_ns).
     PreferredRate preferred_rate = nullptr;  // negative where the power HAL has no sessions
   };
+
+  ~FrameHint() {
+    if (work_duration_ && seams_.work_duration_release) {
+      seams_.work_duration_release(work_duration_);
+      work_duration_ = nullptr;
+    }
+  }
 
   // `say` writes a line of the host's log.
   explicit FrameHint(void (*say)(const char* fmt, ...)) : say_(say) { defaults(); }
@@ -204,17 +225,34 @@ class FrameHint {
         seams_.update_target(guest_session_, effective_target) == 0)
       guest_target_ns_ = effective_target;
     int64_t reported_ns = actual_ns;
-    const bool resume = last_report_at_ >= 0 && now - last_report_at_ > kIdleGapNs;
+    const int64_t gap_ns = last_report_at_ >= 0 ? now - last_report_at_ : -1;
+    const bool resume = gap_ns > kIdleGapNs;
+    const bool reset_gap = gap_ns > kWorkloadResetGapNs;
     if (resume) reported_ns = std::max(actual_ns, effective_target * 2);
     last_report_at_ = now;
     const bool refresh_drop_spike = spike && effective_target > target_ns_;
+    const int64_t start_ns = now > actual_ns ? now - actual_ns : 1;
+    const bool use_report2 = seams_.report2 && seams_.work_duration_create &&
+                             seams_.work_duration_release && seams_.work_duration_set_start &&
+                             seams_.work_duration_set_total && seams_.work_duration_set_cpu;
+    if (use_report2 && !work_duration_) work_duration_ = seams_.work_duration_create();
     for (void* session : {session_, guest_session_}) {
       if (!session) continue;
-      if (resume && seams_.notify_workload_increase)
+      if (reset_gap && seams_.notify_workload_reset) {
+        seams_.notify_workload_reset(session, true, true, resume ? "idroid-resume" : "idroid-pause");
+      } else if (resume && seams_.notify_workload_increase) {
         seams_.notify_workload_increase(session, true, true, "idroid-resume");
-      else if (refresh_drop_spike && seams_.notify_workload_increase)
+      } else if (refresh_drop_spike && seams_.notify_workload_increase) {
         seams_.notify_workload_increase(session, true, true, "idroid-refresh-drop");
-      seams_.report(session, reported_ns);
+      }
+      if (use_report2 && work_duration_) {
+        seams_.work_duration_set_start(work_duration_, start_ns);
+        seams_.work_duration_set_total(work_duration_, reported_ns);
+        seams_.work_duration_set_cpu(work_duration_, reported_ns);
+        if (seams_.report2(session, work_duration_) != 0) seams_.report(session, reported_ns);
+      } else {
+        seams_.report(session, reported_ns);
+      }
     }
     note(now, actual_ns, drawn);
   }
@@ -331,11 +369,23 @@ class FrameHint {
     seams_.set_threads = reinterpret_cast<SetThreads>(dlsym(lib, "APerformanceHint_setThreads"));
     seams_.preferred_rate =
         reinterpret_cast<PreferredRate>(dlsym(lib, "APerformanceHint_getPreferredUpdateRateNanos"));
+    // Introduced in API 35 (reportActualWorkDuration2 / AWorkDuration).
+    seams_.report2 = reinterpret_cast<ReportActual2>(dlsym(lib, "APerformanceHint_reportActualWorkDuration2"));
+    seams_.work_duration_create = reinterpret_cast<WorkDurationCreate>(dlsym(lib, "AWorkDuration_create"));
+    seams_.work_duration_release = reinterpret_cast<WorkDurationRelease>(dlsym(lib, "AWorkDuration_release"));
+    seams_.work_duration_set_start =
+        reinterpret_cast<WorkDurationSetInt64>(dlsym(lib, "AWorkDuration_setWorkPeriodStartTimestampNanos"));
+    seams_.work_duration_set_total =
+        reinterpret_cast<WorkDurationSetInt64>(dlsym(lib, "AWorkDuration_setActualTotalDurationNanos"));
+    seams_.work_duration_set_cpu =
+        reinterpret_cast<WorkDurationSetInt64>(dlsym(lib, "AWorkDuration_setActualCpuDurationNanos"));
     // Introduced in API 36.
     seams_.max_threads =
         reinterpret_cast<MaxThreads>(dlsym(lib, "APerformanceHint_getMaxGraphicsPipelineThreadsCount"));
     seams_.notify_workload_increase = reinterpret_cast<NotifyWorkloadIncrease>(
         dlsym(lib, "APerformanceHint_notifyWorkloadIncrease"));
+    seams_.notify_workload_reset =
+        reinterpret_cast<NotifyWorkloadReset>(dlsym(lib, "APerformanceHint_notifyWorkloadReset"));
     if (!get_manager || !seams_.create || !seams_.update_target || !seams_.report || !seams_.close) {
       say_("the frame hint: this Android has no performance hints");
       return false;
@@ -723,6 +773,7 @@ class FrameHint {
   bool unsupported_ = false;  // the power HAL has no hint sessions: nothing more is tried
   void* manager_ = nullptr;
   void* session_ = nullptr;
+  void* work_duration_ = nullptr;
   std::vector<int32_t> tids_;  // the session's, sorted
   struct Guest {
     int32_t tid;

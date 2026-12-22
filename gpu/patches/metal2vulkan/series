@@ -120,3 +120,4 @@ perf-runtime-drop-evicted-dead-framebuffers-outside-.patch
 perf-fix-runtime-pipeline-reaper-asleep-batching-103.patch
 fix-pipeline-lower-use-coherent-tile-image-shader-bl.patch
 perf-runtime-use-VK_EXT_host_image_copy-for-Texture-.patch
+perf-fix-runtime-pipeline-Wave-5-feedback-pre-layout.patch

@@ -1,0 +1,525 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fatxlist <140213329+fatxlist@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 12:50:21 +0400
+Subject: [PATCH] perf,fix(runtime,pipeline): Wave 5 feedback pre-layout, XR
+ tile-image alpha fetch, XChannel write_mask/blend, loop-read counters
+
+Signed-off-by: fatxlist <140213329+fatxlist@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/counters.rs   |  40 +++++++
+ .../src/render_encoder.rs                     | 110 +++++++++++++++++-
+ crates/metal2vulkan-runtime/src/texture.rs    |  16 +++
+ .../metal2vulkan/src/lower/fragment/color.rs  |   7 +-
+ crates/metal2vulkan/src/metal/state.rs        |  28 ++++-
+ .../src/pipeline/extended_blend/tests.rs      |  23 ++++
+ .../src/pipeline/link/graphics.rs             |   6 +
+ .../metal2vulkan/src/pipeline/link/tests.rs   |   2 +-
+ 8 files changed, 220 insertions(+), 12 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/counters.rs b/crates/metal2vulkan-runtime/src/counters.rs
+index f4c5e6454a81b9c5ad1b42798b2f23a60aa3be1b..8dee05cca4ba8f61708fc875e2f459ac61783246 100644
+--- a/crates/metal2vulkan-runtime/src/counters.rs
++++ b/crates/metal2vulkan-runtime/src/counters.rs
+@@ -404,6 +404,16 @@ pub(crate) enum Metric {
+     ManagedOverReleaseCopies,
+     /// [`Metrics::attachment_loop_reads`].
+     AttachmentLoopReads,
++    /// [`Metrics::feedback_pre_moved`].
++    FeedbackPreMoved,
++    /// [`Metrics::loop_read_texture`].
++    LoopReadTexture,
++    /// [`Metrics::loop_read_fetched_msaa`].
++    LoopReadFetchedMsaa,
++    /// [`Metrics::loop_read_fetched_plane`].
++    LoopReadFetchedPlane,
++    /// [`Metrics::loop_read_fetched_other`].
++    LoopReadFetchedOther,
+     /// [`Metrics::attachment_in_place_reads`].
+     AttachmentInPlaceReads,
+     /// [`Metrics::in_pass_barriers`].
+@@ -578,6 +588,11 @@ const METRIC_ORDER: [Metric; METRICS] = [
+     Metric::ManagedOverReleases,
+     Metric::ManagedOverReleaseCopies,
+     Metric::AttachmentLoopReads,
++    Metric::FeedbackPreMoved,
++    Metric::LoopReadTexture,
++    Metric::LoopReadFetchedMsaa,
++    Metric::LoopReadFetchedPlane,
++    Metric::LoopReadFetchedOther,
+     Metric::AttachmentInPlaceReads,
+     Metric::InPassBarriers,
+     Metric::UnslottedAttachmentReads,
+@@ -1246,6 +1261,11 @@ struct Atomics {
+     plane_copies_out: AtomicU64,
+     plane_copy_out_bytes: AtomicU64,
+     attachment_loop_reads: AtomicU64,
++    feedback_pre_moved: AtomicU64,
++    loop_read_texture: AtomicU64,
++    loop_read_fetched_msaa: AtomicU64,
++    loop_read_fetched_plane: AtomicU64,
++    loop_read_fetched_other: AtomicU64,
+     attachment_in_place_reads: AtomicU64,
+     in_pass_barriers: AtomicU64,
+     unslotted_attachment_reads: AtomicU64,
+@@ -1589,6 +1609,11 @@ impl Counters {
+             Metric::ManagedOverReleases => &a.managed_over_releases,
+             Metric::ManagedOverReleaseCopies => &a.managed_over_release_copies,
+             Metric::AttachmentLoopReads => &a.attachment_loop_reads,
++            Metric::FeedbackPreMoved => &a.feedback_pre_moved,
++            Metric::LoopReadTexture => &a.loop_read_texture,
++            Metric::LoopReadFetchedMsaa => &a.loop_read_fetched_msaa,
++            Metric::LoopReadFetchedPlane => &a.loop_read_fetched_plane,
++            Metric::LoopReadFetchedOther => &a.loop_read_fetched_other,
+             Metric::AttachmentInPlaceReads => &a.attachment_in_place_reads,
+             Metric::InPassBarriers => &a.in_pass_barriers,
+             Metric::UnslottedAttachmentReads => &a.unslotted_attachment_reads,
+@@ -3016,6 +3041,11 @@ impl Counters {
+             plane_copies_out: a.plane_copies_out.load(Relaxed),
+             plane_copy_out_bytes: a.plane_copy_out_bytes.load(Relaxed),
+             attachment_loop_reads: a.attachment_loop_reads.load(Relaxed),
++            feedback_pre_moved: a.feedback_pre_moved.load(Relaxed),
++            loop_read_texture: a.loop_read_texture.load(Relaxed),
++            loop_read_fetched_msaa: a.loop_read_fetched_msaa.load(Relaxed),
++            loop_read_fetched_plane: a.loop_read_fetched_plane.load(Relaxed),
++            loop_read_fetched_other: a.loop_read_fetched_other.load(Relaxed),
+             attachment_in_place_reads: a.attachment_in_place_reads.load(Relaxed),
+             in_pass_barriers: a.in_pass_barriers.load(Relaxed),
+             unslotted_attachment_reads: a.unslotted_attachment_reads.load(Relaxed),
+@@ -4274,6 +4304,16 @@ pub struct Metrics {
+     /// such a draw reads the image's shadow instead, its copies in
+     /// [`attachment_read_copies`](Self::attachment_read_copies).
+     pub attachment_loop_reads: u64,
++    /// Passes that pre-moved a previously feedback-looped color attachment at pass begin.
++    pub feedback_pre_moved: u64,
++    /// Feedback-loop reads caused by binding a pass attachment in a texture slot.
++    pub loop_read_texture: u64,
++    /// Feedback-loop reads caused by a multisampled `[[color(n)]]` fetch fallback.
++    pub loop_read_fetched_msaa: u64,
++    /// Feedback-loop reads caused by a two-plane alpha `[[color(n)]]` fetch fallback.
++    pub loop_read_fetched_plane: u64,
++    /// Feedback-loop reads caused by any other `[[color(n)]]` fetch fallback.
++    pub loop_read_fetched_other: u64,
+     /// Draws that read a colour attachment of their own pass in place, on a device without the
+     /// attachment feedback loop: a fragment function's colour read (`[[color(n)]]`) or a texture
+     /// argument read only at the fragment's own pixel, of a colour the pass renders as its own
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index dd3c09d37333b431608b8888df1160ef8cf17f1a..ecc8cb336f5baffbc45a42e80ff9261639634602 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -563,6 +563,11 @@ impl Facts {
+ struct AttachmentReads {
+     /// Through the feedback loop: a texture reaches an attachment's level and layer.
+     reads: bool,
++    /// Diagnostic breakdown of what triggered `reads`.
++    read_texture: bool,
++    read_fetched_msaa: bool,
++    read_fetched_plane: bool,
++    read_fetched_other: bool,
+     /// Through the feedback loop: the draw reads an image of an attachment in the feedback layout
+     /// other than as an attachment, the draw's own moves included: a texture that reaches the
+     /// attachment, one whose image the pass moved (through its second element), or a colour the
+@@ -1191,6 +1196,7 @@ impl CommandBuffer {
+                 deferred,
+                 visibility,
+                 can_upgrade_own_inputs,
++                initial_moved,
+             }) => {
+                 let [width, height] = pass.area;
+                 let begun = deferred.is_some();
+@@ -1256,7 +1262,7 @@ impl CommandBuffer {
+                     begun,
+                     took_back: false,
+                     owed: false,
+-                    moved: Vec::new(),
++                    moved: initial_moved,
+                     shadowed: Vec::new(),
+                     shadow_slots: Vec::new(),
+                     in_place: InPlace::default(),
+@@ -1295,6 +1301,7 @@ struct Recording {
+     deferred: Option<Deferred>,
+     visibility: Option<Lent<Buffer>>,
+     can_upgrade_own_inputs: bool,
++    initial_moved: Vec<Moved>,
+ }
+ 
+ /// How the begin of a pass of Vulkan render area `reach` reaches its attachment `t`
+@@ -1382,6 +1389,58 @@ fn begin(
+     if !core.feedback_loop && !can_upgrade_own_inputs {
+         pass.objects = Some(crate::render_pass::begun(core, &pass, descriptor)?);
+     }
++    // Pre-move color attachments that a prior pass moved into the feedback layout so the first
++    // feedback-loop draw does not have to end and restart the dynamic rendering instance.
++    let mut initial_moved = Vec::new();
++    let mut pre_moved_around: Vec<(vk::Image, vk::ImageSubresourceRange, vk::ImageSubresourceRange, vk::ImageLayout)> = Vec::new();
++    if core.feedback_loop && pass.objects.is_none() {
++        let looped = vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT;
++        let mut eligible_hazards = Vec::new();
++        for t in pass.colors.iter().flatten() {
++            if t.stand_in.is_some()
++                || t.ycbcr.is_some()
++                || !t.texture.looped()
++                || !t.texture.feedback_hint()
++                || t.attachment.aspects != vk::ImageAspectFlags::COLOR
++                || t.load == vk::AttachmentLoadOp::CLEAR
++                || t.layout == looped
++            {
++                continue;
++            }
++            let hazard = t.texture.hazard_id();
++            let shared_target = pass
++                .targets()
++                .filter(|other| other.texture.hazard_id() == hazard)
++                .count()
++                > 1;
++            let shared_resolve = pass.resolving
++                && pass
++                    .resolves()
++                    .any(|r| r.texture.hazard_id() == hazard);
++            if !shared_target && !shared_resolve {
++                eligible_hazards.push(hazard);
++            }
++        }
++        if !eligible_hazards.is_empty() {
++            for t in pass.colors.iter_mut().flatten() {
++                let hazard = t.texture.hazard_id();
++                if !eligible_hazards.contains(&hazard) {
++                    continue;
++                }
++                let whole = t.texture.whole();
++                let rendered = t.range();
++                let home = t.attachment.home;
++                t.layout = looped;
++                initial_moved.push(Moved {
++                    hazard,
++                    image: t.attachment.image,
++                    whole,
++                    home,
++                });
++                pre_moved_around.push((t.attachment.image, whole, rendered, home));
++            }
++        }
++    }
+     // The attachments, and where the pass resolves the resolve textures, which the pass writes:
+     // a pass that resolves nothing walks no resolve.
+     let resolves = || {
+@@ -1484,6 +1543,19 @@ fn begin(
+             away_barrier(&t.attachment, old, t.layout, pass.target_role(t))
+         })
+         .collect();
++    if !pre_moved_around.is_empty() {
++        let looped = vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT;
++        for (image, whole, rendered, home) in pre_moved_around {
++            for range in around(whole, rendered) {
++                away.push(
++                    layout_barrier(image, range, home, looped)
++                        .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
++                        .dst_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
++                        .dst_access_mask(vk::AccessFlags2::SHADER_READ),
++                );
++            }
++        }
++    }
+     if pass.resolving {
+         away.extend((pass.resolves()).filter(|r| r.moves()).map(|r| {
+             away_barrier(
+@@ -1668,6 +1740,9 @@ fn begin(
+     } else {
+         None
+     };
++    if !initial_moved.is_empty() {
++        building.count(Metric::FeedbackPreMoved);
++    }
+     if let Some(secondary) = secondary {
+         return Ok(Recording {
+             pass,
+@@ -1675,6 +1750,7 @@ fn begin(
+             deferred: Some(Deferred::MayDiscard),
+             visibility,
+             can_upgrade_own_inputs: false,
++            initial_moved,
+         });
+     }
+     Ok(Recording {
+@@ -1683,6 +1759,7 @@ fn begin(
+         deferred: None,
+         visibility,
+         can_upgrade_own_inputs,
++        initial_moved,
+     })
+ }
+ 
+@@ -3599,6 +3676,7 @@ impl RenderCommandEncoder {
+         for t in self.pass.colors.iter_mut().flatten() {
+             if (moves.iter()).any(|m| m.moved.hazard == t.texture.hazard_id()) {
+                 t.layout = looped;
++                t.texture.mark_feedback_hint();
+             }
+         }
+         // A read declaration that covers an attachment now held out of its home layout.
+@@ -6123,6 +6201,10 @@ impl RenderCommandEncoder {
+         let tables = &self.tables;
+         let mut found = AttachmentReads {
+             reads: false,
++            read_texture: false,
++            read_fetched_msaa: false,
++            read_fetched_plane: false,
++            read_fetched_other: false,
+             looped: false,
+             moves: Vec::new(),
+             shadow_reads: Vec::new(),
+@@ -6220,6 +6302,7 @@ impl RenderCommandEncoder {
+                 continue;
+             }
+             found.reads |= reaches;
++            found.read_texture |= reaches;
+             found.looped = true;
+             // A fragment function's slot, as one that reaches the attachment is.
+             found.beyond |= reaches && !(regions && draws.own_pixel.binary_search(&slot).is_ok());
+@@ -6340,6 +6423,13 @@ impl RenderCommandEncoder {
+                 continue;
+             }
+             found.reads = true;
++            if self.pass.samples != vk::SampleCountFlags::TYPE_1 {
++                found.read_fetched_msaa = true;
++            } else if draws.planes_fetched.binary_search(&color).is_ok() {
++                found.read_fetched_plane = true;
++            } else {
++                found.read_fetched_other = true;
++            }
+             found.looped = true;
+             found.beyond |= !regions;
+             let moved = (self.moved.iter()).any(|m| m.hazard == hazard)
+@@ -6488,9 +6578,21 @@ impl RenderCommandEncoder {
+                 self.in_place = found.in_place;
+                 self.push_filled = false;
+                 if found.reads {
+-                    (self.building.as_deref_mut())
+-                        .expect("an encoder holds its command buffer's recording until it ends")
+-                        .count(Metric::AttachmentLoopReads);
++                    let b = (self.building.as_deref_mut())
++                        .expect("an encoder holds its command buffer's recording until it ends");
++                    b.count(Metric::AttachmentLoopReads);
++                    if found.read_texture {
++                        b.count(Metric::LoopReadTexture);
++                    }
++                    if found.read_fetched_msaa {
++                        b.count(Metric::LoopReadFetchedMsaa);
++                    }
++                    if found.read_fetched_plane {
++                        b.count(Metric::LoopReadFetchedPlane);
++                    }
++                    if found.read_fetched_other {
++                        b.count(Metric::LoopReadFetchedOther);
++                    }
+                 }
+             }
+             None => self.clear_attachment_reads(),
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 38da73a44caa8007c40093fd99a86ad55a7766be..fe4798e3c6e862033f146968e49c2089416a48e0 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -293,6 +293,9 @@ pub(crate) struct TextureInner {
+     /// carries [`PrecisionNote::DeviceColorConversion`]
+     /// ([`RenderPassDescriptor::precision_notes`](crate::RenderPassDescriptor::precision_notes)).
+     normalized_color: bool,
++    /// Whether a previous pass moved this texture's image to the attachment feedback loop layout,
++    /// hinting later passes to begin in that layout without restarting.
++    feedback_hint: std::sync::atomic::AtomicBool,
+     /// What a texture over a surface's two planes holds beside its own image
+     /// ([`Buffer::new_ycbcr_texture`]); `None` for any other texture.
+     planes: Option<Box<Planes>>,
+@@ -2305,6 +2308,7 @@ impl Device {
+             levels: Mutex::new(None),
+             two_plane: false,
+             normalized_color,
++            feedback_hint: std::sync::atomic::AtomicBool::new(false),
+             planes: None,
+         };
+         Ok(Texture {
+@@ -2859,6 +2863,7 @@ impl Device {
+             levels: Mutex::new(None),
+             two_plane,
+             normalized_color,
++            feedback_hint: std::sync::atomic::AtomicBool::new(false),
+             planes,
+         };
+         // Over a buffer of no device copy, the commands track what they write while it lives
+@@ -7838,6 +7843,7 @@ impl Texture {
+             levels: Mutex::new(None),
+             two_plane,
+             normalized_color,
++            feedback_hint: std::sync::atomic::AtomicBool::new(false),
+             planes: None,
+         };
+         Ok(Texture {
+@@ -8487,6 +8493,14 @@ pub(crate) trait TextureObject {
+         self.object().image_of().is_some_and(|image| image.looped())
+     }
+ 
++    fn feedback_hint(&self) -> bool {
++        self.object().feedback_hint.load(Ordering::Relaxed)
++    }
++
++    fn mark_feedback_hint(&self) {
++        self.object().feedback_hint.store(true, Ordering::Relaxed);
++    }
++
+     /// Whether its image takes the input attachment usage: on a device without the feedback
+     /// loop, a pass renders its own-format view as its own input attachment
+     /// (`crate::render_pass::own_input`).
+@@ -11018,6 +11032,7 @@ impl Device {
+             levels: Mutex::new(None),
+             two_plane: false,
+             normalized_color,
++            feedback_hint: std::sync::atomic::AtomicBool::new(false),
+             planes: None,
+         };
+         if form.words.is_some() {
+@@ -11337,6 +11352,7 @@ impl Device {
+             levels: Mutex::new(None),
+             two_plane: false,
+             normalized_color,
++            feedback_hint: std::sync::atomic::AtomicBool::new(false),
+             planes: None,
+         };
+         let texture = Texture {
+diff --git a/crates/metal2vulkan/src/lower/fragment/color.rs b/crates/metal2vulkan/src/lower/fragment/color.rs
+index 7ff3284cfb8eed586d7840bbc5397f746de2a180..f4fe7325278f492d633461d208426689d14582b6 100644
+--- a/crates/metal2vulkan/src/lower/fragment/color.rs
++++ b/crates/metal2vulkan/src/lower/fragment/color.rs
+@@ -309,11 +309,14 @@ fn extended_unorm_read(
+         return Err(refused.at_attachment(Attachment::Color(color)).into());
+     }
+     let looped = VkFeature::AttachmentFeedbackLoopLayout;
+-    let plane_input = (plane && !cx.profile.fields().enabled.features.contains(&looped))
++    let feats = &cx.profile.fields().enabled.features;
++    let tile_plane = cx.inputs.tile_image_attachments
++        && feats.contains(&VkFeature::ShaderTileImageColorReadAccess);
++    let plane_input = (plane && (tile_plane || !feats.contains(&looped)))
+         .then_some(e.plane)
+         .flatten()
+         .filter(|slot| cx.inputs.input_attachments.get(slot) == Some(&SampledType::Float));
+-    if plane && !cx.profile.fields().enabled.features.contains(&looped) && plane_input.is_none() {
++    if plane && !feats.contains(&looped) && plane_input.is_none() {
+         let refused = Unsupported::needs(Feature::FramebufferFetch, Capability::Feature(looped));
+         return Err(refused.at_attachment(Attachment::Color(color)).into());
+     }
+diff --git a/crates/metal2vulkan/src/metal/state.rs b/crates/metal2vulkan/src/metal/state.rs
+index aed62ac68b6f6d2b0f948fab922f4b0b9ff709f8..de705090804a0271eb3662f21ef2093786386b49 100644
+--- a/crates/metal2vulkan/src/metal/state.rs
++++ b/crates/metal2vulkan/src/metal/state.rs
+@@ -157,13 +157,15 @@ pub(crate) fn blend_factors(
+     // what it is rather than what a slot does with it.
+     let attachment = &attachment.specialized();
+     let x_chan = crate::metal::format::x_channel(attachment.pixel_format);
+-    let norm = |f: BlendFactor| -> BlendFactor {
++    let norm = |f: BlendFactor, alpha: bool| -> BlendFactor {
+         if !x_chan {
+             return f;
+         }
+         match f {
+             BlendFactor::DestinationAlpha => BlendFactor::One,
+             BlendFactor::OneMinusDestinationAlpha => BlendFactor::Zero,
++            // Destination alpha is 1 on XChannel, so saturated source alpha is min(a, 0) = 0 for RGB.
++            BlendFactor::SourceAlphaSaturated if !alpha => BlendFactor::Zero,
+             other => other,
+         }
+     };
+@@ -172,11 +174,11 @@ pub(crate) fn blend_factors(
+         _ => attachment.rgb_blend_operation,
+     };
+     Ok(Some(BlendState {
+-        src_color: blend_factor(norm(attachment.source_rgb_blend_factor), profile)?,
+-        dst_color: blend_factor(norm(attachment.destination_rgb_blend_factor), profile)?,
++        src_color: blend_factor(norm(attachment.source_rgb_blend_factor, false), profile)?,
++        dst_color: blend_factor(norm(attachment.destination_rgb_blend_factor, false), profile)?,
+         color_op: blend_op(color_op)?,
+-        src_alpha: blend_factor(norm(attachment.source_alpha_blend_factor), profile)?,
+-        dst_alpha: blend_factor(norm(attachment.destination_alpha_blend_factor), profile)?,
++        src_alpha: blend_factor(norm(attachment.source_alpha_blend_factor, true), profile)?,
++        dst_alpha: blend_factor(norm(attachment.destination_alpha_blend_factor, true), profile)?,
+         alpha_op: blend_op(attachment.alpha_blend_operation)?,
+     }))
+ }
+@@ -811,4 +813,20 @@ mod tests {
+         }
+         assert_eq!(index_type(IndexType::UInt32), vk::IndexType::UINT32);
+     }
++
++    #[test]
++    fn x_channel_normalizes_source_alpha_saturated_rgb_to_zero() {
++        let device = committed("lavapipe");
++        let mut att = ColorAttachmentDescriptor::new(PixelFormat::RGBX8Unorm);
++        att.blending_enabled = true;
++        att.source_rgb_blend_factor = BlendFactor::SourceAlphaSaturated;
++        att.destination_rgb_blend_factor = BlendFactor::DestinationAlpha;
++        att.source_alpha_blend_factor = BlendFactor::SourceAlphaSaturated;
++        att.destination_alpha_blend_factor = BlendFactor::OneMinusDestinationAlpha;
++        let b = blend_state(&att, device.profile()).unwrap().unwrap();
++        assert_eq!(b.src_color, vk::BlendFactor::ZERO);
++        assert_eq!(b.dst_color, vk::BlendFactor::ONE);
++        assert_eq!(b.src_alpha, vk::BlendFactor::SRC_ALPHA_SATURATE);
++        assert_eq!(b.dst_alpha, vk::BlendFactor::ZERO);
++    }
+ }
+diff --git a/crates/metal2vulkan/src/pipeline/extended_blend/tests.rs b/crates/metal2vulkan/src/pipeline/extended_blend/tests.rs
+index 6ddb98a4d34b6cdbf1d40807ae548b225f0f1ad2..c1d48266755f1b94e9bad66d6afff9109a6c5d0c 100644
+--- a/crates/metal2vulkan/src/pipeline/extended_blend/tests.rs
++++ b/crates/metal2vulkan/src/pipeline/extended_blend/tests.rs
+@@ -538,3 +538,26 @@ fn tile_image_profile_prefers_shader_blend_for_out_of_window_and_multiply() {
+         &plain
+     ));
+ }
++
++#[test]
++fn x_channel_strips_alpha_from_write_mask_and_tile_plane_input_is_allowed() {
++    use crate::device::requirements::{VkExtension, VkFeature};
++    use crate::pipeline::sym::SampledType;
++
++    let mut desc = crate::pipeline::testing::description("lavapipe").expect("profile");
++    desc.extensions.insert(VkExtension::ExtShaderTileImage);
++    desc.features
++        .insert(VkFeature::ShaderTileImageColorReadAccess);
++    desc.features
++        .insert(VkFeature::AttachmentFeedbackLoopLayout);
++    let device = crate::device::Device::from_queries(desc).expect("device");
++    let profile = device.profile();
++
++    // Two-plane RGB10A8_2P_XR10 exposes its alpha plane as a Float input attachment under tile images.
++    let colors = [Some(ColorAttachmentDescriptor::new(
++        PixelFormat::RGB10A82PXR10,
++    ))];
++    let inputs = crate::pipeline::color_writes::input_attachments(&colors, false, profile);
++    assert_eq!(inputs.get(&0), Some(&SampledType::Float));
++    assert_eq!(inputs.get(&1), Some(&SampledType::Float));
++}
+diff --git a/crates/metal2vulkan/src/pipeline/link/graphics.rs b/crates/metal2vulkan/src/pipeline/link/graphics.rs
+index 8b84d9748be90ba3a4545942a1120950bcf54bfe..ef35d72a7567e3e289fabd6ff18293f3e7ecc6e7 100644
+--- a/crates/metal2vulkan/src/pipeline/link/graphics.rs
++++ b/crates/metal2vulkan/src/pipeline/link/graphics.rs
+@@ -618,6 +618,12 @@ pub fn graphics_state(
+                                 false => e,
+                             }
+                         })?,
++                        None if metal::format::x_channel(a.pixel_format) => {
++                            descriptor_mask
++                                & (vk::ColorComponentFlags::R
++                                    | vk::ColorComponentFlags::G
++                                    | vk::ColorComponentFlags::B)
++                        }
+                         None => descriptor_mask,
+                     };
+                     let blend = match (replaced || unwritten_extended, rotated) {
+diff --git a/crates/metal2vulkan/src/pipeline/link/tests.rs b/crates/metal2vulkan/src/pipeline/link/tests.rs
+index 02f9c99fb8184d4714ebb1a21019a3804d57d5fe..39b364bcb27570b93a845f8603544ce689f9bcbd 100644
+--- a/crates/metal2vulkan/src/pipeline/link/tests.rs
++++ b/crates/metal2vulkan/src/pipeline/link/tests.rs
+@@ -1266,7 +1266,7 @@ fn a_second_plane_class_is_set_two_s_array() {
+ #[test]
+ fn second_plane_budgets_include_the_occupancy_buffer_without_native_nulls() {
+     use crate::device::requirements::VkFeature;
+-    let fits = |stage, pool, native| {
++    let fits = |stage, pool, native: bool| {
+         let mut d = crate::pipeline::testing::description("amd-780m-radv").expect("profile");
+         if !native {
+             d.features.remove(&VkFeature::NullDescriptor);

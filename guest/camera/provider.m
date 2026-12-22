@@ -950,14 +950,15 @@ static void pump(CFTypeRef stream, int fd, uint64_t session, CFStringRef port) {
           if (isFull || isVideo)
             filled = fill_nv12(pixel, luma, chroma, frameWidth, frameHeight);
           else if (isBgra)
-            filled = fill_bgra(pixel, luma, chroma, frameWidth, frameHeight, use709, false);
+            filled = fill_bgra(pixel, luma, chroma, frameWidth, frameHeight, use709, true);
           if (!filled) {
             CVPixelBufferRelease(pixel);
             continue;
           }
           if (isFull || isVideo)
             CVBufferSetAttachment(pixel, kCVImageBufferYCbCrMatrixKey,
-                                  kCVImageBufferYCbCrMatrix_ITU_R_601_4,
+                                  use709 ? kCVImageBufferYCbCrMatrix_ITU_R_709_2
+                                         : kCVImageBufferYCbCrMatrix_ITU_R_601_4,
                                   kCVAttachmentMode_ShouldPropagate);
           CVBufferSetAttachment(pixel, kCVImageBufferColorPrimariesKey,
                                 kCVImageBufferColorPrimaries_ITU_R_709_2,

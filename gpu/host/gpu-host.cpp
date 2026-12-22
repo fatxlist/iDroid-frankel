@@ -4055,16 +4055,7 @@ int main(int argc, char** argv) {
   }
   memcpy(addr.sun_path, path, len);
   socklen_t addr_len = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + len);
-  if (path[0] == '@')
-    addr.sun_path[0] = 0;
-  else
-    unlink(path);
-  int listener = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
-  if (listener < 0 || bind(listener, reinterpret_cast<sockaddr*>(&addr), addr_len) != 0 ||
-      listen(listener, 64) != 0) {
-    say("cannot listen on %s: %s", path, strerror(errno));
-    return 1;
-  }
+  if (path[0] == '@') addr.sun_path[0] = 0;
   // SIGUSR1 (the rings) and SIGUSR2 (the threads) are taken by one thread that waits for them
   // (blocked in every other since exit_on_sigterm; one sent before then waits for it).
   sigset_t dump_set;
@@ -4078,6 +4069,14 @@ int main(int argc, char** argv) {
   static DisplayOut display(say);
   if (relay && !display.start(mode_width, mode_height, relay)) relay = nullptr;
   if (!host.start(relay ? &display : nullptr, surface_ram_mib << 20)) return 1;
+  // Bind and listen only after host.start() succeeds so clients never connect early (#981).
+  if (path[0] != '@') unlink(path);
+  int listener = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+  if (listener < 0 || bind(listener, reinterpret_cast<sockaddr*>(&addr), addr_len) != 0 ||
+      listen(listener, 64) != 0) {
+    say("cannot listen on %s: %s", path, strerror(errno));
+    return 1;
+  }
   started.store(true);
   std::thread([dump_set] {
     for (int sig;;)

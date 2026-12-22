@@ -769,6 +769,66 @@ void test_worker_cpu_delta_and_client_tier() {
         "high-CPU-delta worker evicts idle held boot queues");
 }
 
+void test_workload_reset_and_report2() {
+  static int reset_calls = 0;
+  static int inc_calls = 0;
+  static int report2_calls = 0;
+  static int report1_calls = 0;
+  static int report2_rc = 0;
+  static int64_t wd_start = 0, wd_total = 0, wd_cpu = 0;
+  struct FakeWd {};
+  static FakeWd wd;
+  reset_calls = inc_calls = report2_calls = report1_calls = 0;
+  report2_rc = 0;
+  wd_start = wd_total = wd_cpu = 0;
+  Fake fake;
+  g = &fake;
+  fake.self = 1;
+  fake.threads = {1, 2};
+  fake.now = 1000000000LL;
+  FrameHint::Seams s = test_seams();
+  s.notify_workload_reset = [](void*, bool cpu, bool gpu, const char*) {
+    if (cpu && gpu) ++reset_calls;
+    return 0;
+  };
+  s.notify_workload_increase = [](void*, bool cpu, bool gpu, const char*) {
+    if (cpu && gpu) ++inc_calls;
+    return 0;
+  };
+  s.work_duration_create = []() -> void* { return &wd; };
+  s.work_duration_release = [](void*) {};
+  s.work_duration_set_start = [](void*, int64_t ns) { wd_start = ns; };
+  s.work_duration_set_total = [](void*, int64_t ns) { wd_total = ns; };
+  s.work_duration_set_cpu = [](void*, int64_t ns) { wd_cpu = ns; };
+  s.report2 = [](void*, void*) {
+    ++report2_calls;
+    return report2_rc;
+  };
+  s.report = [](void*, int64_t) {
+    ++report1_calls;
+    return 0;
+  };
+  FrameHint hint(seam_say, s, &fake);
+  hint.report(4000000, 16000000);
+  check(reset_calls == 0, "first frame does not fire workload reset");
+  check(report2_calls == 1 && report1_calls == 0, "report2 used when available");
+  check(wd_start == 1000000000LL - 4000000 && wd_total == 4000000 && wd_cpu == 4000000,
+        "report2 receives start, total, and cpu durations");
+  // Continuous 16 ms frame: no reset.
+  fake.now += 16000000LL;
+  hint.report(4000000, 16000000);
+  check(reset_calls == 0, "continuous frames do not fire workload reset");
+  // 120 ms pause (>100 ms, <=250 ms): fires notifyWorkloadReset.
+  fake.now += 120000000LL;
+  hint.report(5000000, 16000000);
+  check(reset_calls == 1, "pause >100ms fires notifyWorkloadReset");
+  // Falling back when report2 returns non-zero.
+  report2_rc = -1;
+  fake.now += 16000000LL;
+  hint.report(5000000, 16000000);
+  check(report1_calls == 1, "report2 failure falls back to reportActualWorkDuration");
+}
+
 int main() {
   check(frame_hint_period(8333333, 60) == 16666666, "60 Hz guest on 120 Hz panel");
   check(frame_hint_period(16666666, 30) == 33333333, "30 Hz guest on 60 Hz panel");
@@ -800,6 +860,7 @@ int main() {
   test_live_tid_retry_on_transient_exit();
   test_concurrent_rename_during_adpf_selection();
   test_worker_cpu_delta_and_client_tier();
+  test_workload_reset_and_report2();
   if (failures) {
     fprintf(stderr, "%d failed\n", failures);
     return 1;

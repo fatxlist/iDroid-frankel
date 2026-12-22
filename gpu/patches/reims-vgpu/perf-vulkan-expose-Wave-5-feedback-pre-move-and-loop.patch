@@ -1,0 +1,40 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fatxlist <140213329+fatxlist@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 12:50:23 +0400
+Subject: [PATCH] perf(vulkan): expose Wave 5 feedback pre-move and loop-read
+ breakdown counters
+
+Signed-off-by: fatxlist <140213329+fatxlist@users.noreply.github.com>
+---
+ crates/reims-vgpu-vulkan/src/rt_platform/device.rs | 11 +++++++++++
+ 1 file changed, 11 insertions(+)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+index c22ff5b070d1fa37e87bfc9958c9f16ae1536e74..ed4a26b07006b68a0243551ff0b2a3e3714f6821 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+@@ -1170,6 +1170,12 @@ pub const HOME_MOVES_CODE: &str = "rt-home-moves";
+ /// (`Metrics::attachment_loop_reads`), an amount on the counts line ([`fold_metrics`]).
+ pub const ATTACHMENT_LOOP_READS_CODE: &str = "rt-attachment-loop-reads";
+ 
++pub const FEEDBACK_PRE_MOVED_CODE: &str = "rt-feedback-pre-moved";
++pub const LOOP_READ_TEXTURE_CODE: &str = "rt-loop-read-texture";
++pub const LOOP_READ_FETCHED_MSAA_CODE: &str = "rt-loop-read-fetched-msaa";
++pub const LOOP_READ_FETCHED_PLANE_CODE: &str = "rt-loop-read-fetched-plane";
++pub const LOOP_READ_FETCHED_OTHER_CODE: &str = "rt-loop-read-fetched-other";
++
+ /// The code of the draws that read a colour attachment of their own pass in place on a device
+ /// without the attachment feedback loop, through the input attachment the pass renders it as, with
+ /// nothing copied (`Metrics::attachment_in_place_reads`), an amount on the counts line
+@@ -2018,6 +2024,11 @@ fn folded_counts(m: &rt::Metrics) -> [(&'static str, u64); FOLDED_METRICS] {
+         (LEVEL_FIELD_COMMANDS_CODE, m.level_field_commands),
+         (HEAP_MOVES_CODE, m.heap_moves),
+         (ATTACHMENT_LOOP_READS_CODE, m.attachment_loop_reads),
++        (FEEDBACK_PRE_MOVED_CODE, m.feedback_pre_moved),
++        (LOOP_READ_TEXTURE_CODE, m.loop_read_texture),
++        (LOOP_READ_FETCHED_MSAA_CODE, m.loop_read_fetched_msaa),
++        (LOOP_READ_FETCHED_PLANE_CODE, m.loop_read_fetched_plane),
++        (LOOP_READ_FETCHED_OTHER_CODE, m.loop_read_fetched_other),
+         (ATTACHMENT_IN_PLACE_READS_CODE, m.attachment_in_place_reads),
+         (IN_PASS_BARRIERS_CODE, m.in_pass_barriers),
+         (ATTACHMENT_READ_COPIES_CODE, m.attachment_read_copies),
