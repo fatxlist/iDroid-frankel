@@ -36,6 +36,7 @@
 #include "qos_policy.h"
 #include "sem.h"
 #include "shm.h"
+#include "signals.h"
 #include "threads.h"
 #include "gen/trap_names.inc"
 
@@ -1385,7 +1386,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     }
     case B_select: case B_select_nocancel: case B_pselect: case B_pselect_nocancel: {
       // (nd, fd_set* in, ou, ex, timeout): timeval for select, timespec (and a signal
-      // mask, not applied) for pselect. The sets are bit arrays in both systems.
+      // mask) for pselect. The sets are bit arrays in both systems.
       int nd = static_cast<int>(a[0]);
       if (nd < 0 || nd > 4096) { *out = Sys::fail(d::EINVAL_); return true; }
       bool ps = n == B_pselect || n == B_pselect_nocancel;
@@ -1427,7 +1428,11 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       }
       struct pollfd* fds = heap_fds.empty() ? stack_fds : heap_fds.data();
       int r;
-      {
+      if (ps && a[5]) {
+        uint32_t mask;
+        if (!copy_in(&mask, a[5], sizeof mask)) { *out = Sys::fail(d::EFAULT_); return true; }
+        r = guest_masked_poll(c.th, mask, fds, nfds, timeout);
+      } else {
         threads::BlockingGuard bg(timeout != 0);
         r = poll(fds, nfds, timeout);
       }
