@@ -461,7 +461,7 @@ final class AudioLink {
                                     long aheadFrames = written - played;
                                     int pad = AudioIdlePolicy.silencePadFrames(aheadFrames, holdKeepFrames);
                                     if (pad > 0) {
-                                        writeFully(track, pcm, cushion, pad * frame);
+                                        writeFully(track, cushion, pad * frame);
                                         written += pad;
                                     }
                                     s.setSoTimeout(idlePolicy.nextWaitMs(now, AudioIdlePolicy.HOLD_CHUNK_MS));
