@@ -125,3 +125,4 @@ fix-perf-runtime-Wave-6-interrupt-dynamic-state-rese.patch
 Runtime-reuse-idle-long-allocations-with-1-4-slack-3.patch
 perf-spirv-add-Volcanic-Type-4-intra-block-FP32-FP16.patch
 perf-fix-runtime-pipeline_binary-internal-cache-cont.patch
+fix-runtime-serialize-PowerVR-dynamic-rendering-begi.patch
