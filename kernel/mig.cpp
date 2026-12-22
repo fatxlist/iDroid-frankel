@@ -978,7 +978,7 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       uint32_t name = 0, disp = MACH_MSG_TYPE_MOVE_SEND;
       int which = arg<int32_t>(rq, 4);
       int kr = 0;
-      if (which == 3) name = ipc::kobject_port(Kobj::kIoMain, 0);  // HOST_IO_MAIN_PORT
+      if (which == 3) name = ipc::io_main_port();  // HOST_IO_MAIN_PORT
       else kr = ipc::host_special_get(which, &name);
       n = kr ? r.simple(kr) : r.ports(&name, &disp, 1);
       return 0;
@@ -1217,8 +1217,7 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       return 0;
     }
     case gen::MIG_host_get_io_main: {
-      // A new send right each time (names cached across fork would be stale).
-      uint32_t name = ipc::kobject_port(Kobj::kIoMain, 0), disp = MACH_MSG_TYPE_MOVE_SEND;
+      uint32_t name = ipc::io_main_port(), disp = MACH_MSG_TYPE_MOVE_SEND;
       n = r.ports(&name, &disp, 1);
       return 0;
     }

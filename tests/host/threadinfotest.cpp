@@ -71,6 +71,7 @@ int current_task() { return 0; }
 int32_t pid_of_task(int) { return getpid(); }
 uint32_t task_port_name(int, int32_t) { return 0; }
 int host_special_get(int, uint32_t*) { return 4; }
+uint32_t io_main_port() { return 0; }
 int host_special_set(int, uint32_t) { return 0; }
 int special_port_get(int, int, uint32_t*) { return 4; }
 int special_port_set(int, int, uint32_t) { return 0; }
