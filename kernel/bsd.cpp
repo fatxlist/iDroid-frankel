@@ -1851,6 +1851,12 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_fstatat64: {
       char hp[path::kMax];
       if (static_cast<uint32_t>(a[3]) & ~d::AT_STAT_FLAGS_) return Sys::fail(d::EINVAL_);
+      // AT_FDONLY: XNU stats the descriptor and ignores the name (which may be NULL).
+      if (a[3] & 0x400) {
+        if (static_cast<int32_t>(a[0]) == -2 /*AT_FDCWD*/) return Sys::fail(d::EBADF_);
+        uint64_t args[2] = {a[0], a[2]};
+        return bsd(c, B_fstat64, args);
+      }
       bool follow = !(a[3] & d::AT_SYMLINK_NOFOLLOW_);
       struct stat st;
       bool have_st = false;

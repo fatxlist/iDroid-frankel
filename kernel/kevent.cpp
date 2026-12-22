@@ -1141,6 +1141,7 @@ int apply(int kq, const Kev& c) {
     if (ctrl == 0x40000000u) k.kev.fflags &= ff;        // NOTE_FFAND
     else if (ctrl == 0x80000000u) k.kev.fflags |= ff;   // NOTE_FFOR
     else if (ctrl == 0xc0000000u) k.kev.fflags = ff;    // NOTE_FFCOPY
+    k.kev.data = c.data;
     if (c.fflags & NOTE_TRIGGER) activate(i);
   }
   if (c.flags & EV_DISABLE) k.enabled = false;
@@ -1217,6 +1218,7 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
       k.active = false;
       break;
     case EVFILT_USER:
+      out->data = k.kev.data;
       if (k.kev.flags & EV_CLEAR) k.active = false;
       break;
     case EVFILT_READ:

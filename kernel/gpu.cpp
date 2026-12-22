@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <initializer_list>
 #include <map>
 #include <mutex>
@@ -445,7 +446,15 @@ Conn take_connection(uint32_t* generation, bool require_open = false, bool allow
   }
   const int fd = dial();
   if (fd < 0) {
-    logf("ikernel: the GPU's host at %s is gone (errno %d)", g_host.c_str(), errno);
+    const int error = errno;
+    if (error == ECONNREFUSED) {
+      static std::atomic<uint32_t> refusals{0};
+      const uint32_t count = refusals.fetch_add(1, std::memory_order_relaxed) + 1;
+      if (std::has_single_bit(count))
+        logf("ikernel: the GPU's host at %s is gone (errno %d), refusals so far: %u", g_host.c_str(), error, count);
+    } else {
+      logf("ikernel: the GPU's host at %s is gone (errno %d)", g_host.c_str(), error);
+    }
     return Conn{-1, nullptr, 0};
   }
   {

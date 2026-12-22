@@ -787,6 +787,10 @@ bool is_early_shed_appex(const char* path) {
   const std::string_view gp(path);
   const size_t appex = gp.find(".appex/");
   if (appex == std::string_view::npos || is_webkit_helper(gp)) return false;
+  // On iOS, PhotosPosterProvider.appex serves interactive photo-wallpaper selection,
+  // editing, and active custom photo wallpapers: spare it from early widget jetsam.
+  if (gp.starts_with("/System/Library/ExtensionKit/Extensions/PhotosPosterProvider.appex/"))
+    return false;
   const size_t slash = gp.rfind('/', appex);
   const std::string_view bundle =
       (slash == std::string_view::npos) ? gp.substr(0, appex) : gp.substr(slash + 1, appex - slash - 1);
