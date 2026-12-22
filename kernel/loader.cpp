@@ -9,6 +9,7 @@
 #include <sys/mman.h>
 #include <sys/random.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -436,6 +437,100 @@ uint64_t alloc_trampoline_near(uint64_t lo, uint64_t hi, uint64_t len, uint64_t 
   return alloc_trampoline_near_range(lo, hi, len, vm::kSharedRegionBase, vm::kNestingStart, span);
 }
 
+constexpr unsigned kMfdCloexec = 0x0001u;
+constexpr unsigned kMfdExec = 0x0010u;
+
+// Allocates a trampoline via dual-mapped memfd_create (RW + RX) to avoid SELinux execmod,
+// falling back to anonymous mmap + mprotect if memfd/MFD_EXEC/MAP_SHARED RX is unavailable.
+struct ExecTrampoline {
+  int fd = -1;
+  void* rw = nullptr;
+  void* rx = nullptr;
+  uint64_t rx_addr = 0;
+  uint64_t len = 0;
+  bool dual = false;
+
+  bool begin(uint64_t addr, uint64_t size, const char* name) {
+    rx_addr = addr;
+    len = size;
+    fd = static_cast<int>(syscall(SYS_memfd_create, name, kMfdCloexec | kMfdExec));
+    if (fd < 0 && errno == EINVAL)
+      fd = static_cast<int>(syscall(SYS_memfd_create, name, kMfdCloexec));
+    if (fd >= 0 && ftruncate(fd, static_cast<off_t>(len)) == 0) {
+      rw = mmap(nullptr, len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+      if (rw != MAP_FAILED) {
+        dual = true;
+        return true;
+      }
+      rw = nullptr;
+    }
+    if (fd >= 0) {
+      close(fd);
+      fd = -1;
+    }
+    void* mem = mmap(reinterpret_cast<void*>(addr), len, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    if (mem == MAP_FAILED) return false;
+    rw = mem;
+    return true;
+  }
+
+  bool commit() {
+    if (dual) {
+      rx = mmap(reinterpret_cast<void*>(rx_addr), len, PROT_READ | PROT_EXEC,
+                MAP_SHARED | MAP_FIXED, fd, 0);
+      if (rx != MAP_FAILED) {
+        __builtin___clear_cache(reinterpret_cast<char*>(rx_addr),
+                                reinterpret_cast<char*>(rx_addr + len));
+        munmap(rw, len);
+        rw = nullptr;
+        close(fd);
+        fd = -1;
+        return true;
+      }
+      // Fall back to anonymous RW->RX copy if shared RX mapping is rejected.
+      void* anon = mmap(reinterpret_cast<void*>(rx_addr), len, PROT_READ | PROT_WRITE,
+                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+      if (anon == MAP_FAILED) {
+        abort();
+        return false;
+      }
+      memcpy(anon, rw, len);
+      munmap(rw, len);
+      rw = anon;
+      close(fd);
+      fd = -1;
+      dual = false;
+      rx = nullptr;
+    }
+    __builtin___clear_cache(reinterpret_cast<char*>(rx_addr),
+                            reinterpret_cast<char*>(rx_addr + len));
+    if (mprotect(rw, len, PROT_READ | PROT_EXEC) != 0) {
+      abort();
+      return false;
+    }
+    rx = rw;
+    rw = nullptr;
+    return true;
+  }
+
+  void abort() {
+    if (rw) {
+      munmap(rw, len);
+      rw = nullptr;
+    }
+    if (rx) {
+      munmap(rx, len);
+      rx = nullptr;
+    }
+    if (fd >= 0) {
+      close(fd);
+      fd = -1;
+    }
+    dual = false;
+  }
+};
+
 // Builds a userspace fast-svc trampoline page at `tramp` (size `tramp_len`) for `sites`.
 // Layout:
 //   +0x00..+0x17: shared 6-insn dispatcher (saves x15, loads pc_table[i] into fast_uc.pc, br host)
@@ -448,11 +543,11 @@ bool emit_svc_trampoline(uint64_t tramp, uint64_t tramp_len, const std::vector<u
   uint64_t need = pc_table_off + sites.size() * 8;
   if (need > tramp_len || pc_table_off - 4 >= (1ull << 20)) return false;
 
-  void* mem = mmap(reinterpret_cast<void*>(tramp), tramp_len, PROT_READ | PROT_WRITE,
-                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
-  if (mem == MAP_FAILED) return false;
+  ExecTrampoline tr;
+  if (!tr.begin(tramp, tramp_len, "idroid-fast-svc")) return false;
 
-  auto* w = reinterpret_cast<uint32_t*>(tramp);
+  auto* w = static_cast<uint32_t*>(tr.rw);
+  auto* rw_base = static_cast<uint8_t*>(tr.rw);
   constexpr uint32_t kOffTmp15 = static_cast<uint32_t>(__builtin_offsetof(ThreadHost, tmp_x15));
   constexpr uint32_t kOffTmp16 = static_cast<uint32_t>(__builtin_offsetof(ThreadHost, tmp_x16));
   constexpr uint32_t kOffFastPc = static_cast<uint32_t>(__builtin_offsetof(ThreadHost, fast_uc) +
@@ -466,27 +561,23 @@ bool emit_svc_trampoline(uint64_t tramp, uint64_t tramp_len, const std::vector<u
   w[4] = 0x58000000u | (2u << 5) | 16u;  // ldr x16, [pc, #8] (+0x18)
   w[5] = 0xD61F0200u;  // br x16
   uint64_t host_entry = reinterpret_cast<uint64_t>(&idroid_fast_svc_entry);
-  memcpy(reinterpret_cast<void*>(tramp + 0x18), &host_entry, 8);
+  memcpy(rw_base + 0x18, &host_entry, 8);
 
   for (size_t i = 0; i < sites.size(); ++i) {
     uint64_t t_addr = tramp + 0x20 + i * 16;
-    uint32_t* tw = reinterpret_cast<uint32_t*>(t_addr);
+    auto* tw = reinterpret_cast<uint32_t*>(rw_base + 0x20 + i * 16);
     tw[0] = kMrsTpidrEl0 | 17u;  // mrs x17, tpidr_el0
     tw[1] = 0xF9000000u | ((kOffTmp16 / 8) << 10) | (17u << 5) | 16u;  // str x16, [x17, #TH_TMP16]
     tw[2] = 0xD2800000u | (static_cast<uint32_t>(i) << 5) | 16u;  // movz x16, #i
     if (!encode_b(t_addr + 12, tramp, &tw[3])) {
-      munmap(mem, tramp_len);
+      tr.abort();
       return false;
     }
     uint64_t ret_pc = sites[i] + 4;
-    memcpy(reinterpret_cast<void*>(tramp + pc_table_off + i * 8), &ret_pc, 8);
+    memcpy(rw_base + pc_table_off + i * 8, &ret_pc, 8);
   }
 
-  __builtin___clear_cache(reinterpret_cast<char*>(tramp), reinterpret_cast<char*>(tramp + tramp_len));
-  if (mprotect(mem, tramp_len, PROT_READ | PROT_EXEC) != 0) {
-    munmap(mem, tramp_len);
-    return false;
-  }
+  if (!tr.commit()) return false;
   vm::mark(tramp, tramp_len, true);
   return true;
 }
@@ -519,11 +610,10 @@ bool is_tsd_read(uint32_t insn) {
 }
 
 // B to the stub and back, changing only the original destination register.
-bool emit_tsd_read(uint32_t* stub, uint64_t site, uint32_t rd, uint32_t* branch) {
+bool emit_tsd_read(uint32_t* stub, uint64_t stub_addr, uint64_t site, uint32_t rd, uint32_t* branch) {
   constexpr uint32_t off = __builtin_offsetof(ThreadHost, tsd);
   static_assert(off % 8 == 0 && off / 8 < 4096);
-  const uint64_t at = reinterpret_cast<uint64_t>(stub);
-  if (!encode_b(site, at, branch) || !encode_b(at + 8, site + 4, &stub[2])) return false;
+  if (!encode_b(site, stub_addr, branch) || !encode_b(stub_addr + 8, site + 4, &stub[2])) return false;
   stub[0] = kMrsTpidrEl0 | rd;                                 // mrs xN, tpidr_el0
   stub[1] = 0xF9400000u | ((off / 8) << 10) | (rd << 5) | rd;  // ldr xN, [xN, #tsd]
   return true;
@@ -546,20 +636,21 @@ void patch_tsd_reads(vm::Range text) {
     ILOG(kLoad, "no room for TSD stubs near %#llx", (unsigned long long)text.lo);
     return;
   }
-  void* mem = mmap(reinterpret_cast<void*>(addr), len, PROT_READ | PROT_WRITE,
-                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
-  if (mem == MAP_FAILED) return;
-  auto* stub = static_cast<uint32_t*>(mem);
+  ExecTrampoline tr;
+  if (!tr.begin(addr, len, "idroid-tsd-stubs")) return;
+  auto* stub = static_cast<uint32_t*>(tr.rw);
+  uint64_t stub_addr = addr;
   for (auto& [pc, word] : patches) {
     const uint32_t rd = word;
-    if (!emit_tsd_read(stub, pc, rd, &word)) {
+    if (!emit_tsd_read(stub, stub_addr, pc, rd, &word)) {
+      tr.abort();
       vm::release(addr, len);
       return;
     }
     stub += 3;
+    stub_addr += 12;
   }
-  __builtin___clear_cache(static_cast<char*>(mem), reinterpret_cast<char*>(stub));
-  if (mprotect(mem, len, PROT_READ | PROT_EXEC) != 0) {
+  if (!tr.commit()) {
     vm::release(addr, len);
     return;
   }

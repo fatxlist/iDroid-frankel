@@ -123,3 +123,5 @@ perf-runtime-use-VK_EXT_host_image_copy-for-Texture-.patch
 perf-fix-runtime-pipeline-Wave-5-feedback-pre-layout.patch
 fix-perf-runtime-Wave-6-interrupt-dynamic-state-rese.patch
 Runtime-reuse-idle-long-allocations-with-1-4-slack-3.patch
+perf-spirv-add-Volcanic-Type-4-intra-block-FP32-FP16.patch
+perf-fix-runtime-pipeline_binary-internal-cache-cont.patch

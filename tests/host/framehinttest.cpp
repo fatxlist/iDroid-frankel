@@ -829,6 +829,47 @@ void test_workload_reset_and_report2() {
   check(report1_calls == 1, "report2 failure falls back to reportActualWorkDuration");
 }
 
+void test_compile_spike_hint() {
+  static int spike_calls = 0;
+  static bool spike_cpu = false, spike_gpu = true;
+  static std::string spike_name;
+  spike_calls = 0;
+  spike_cpu = false;
+  spike_gpu = true;
+  spike_name.clear();
+  Fake fake;
+  g = &fake;
+  fake.self = 1;
+  fake.threads = {1, 2};
+  fake.now = 1000000000LL;
+  FrameHint::Seams s = test_seams();
+  s.notify_workload_spike = [](void*, bool cpu, bool gpu, const char* name) {
+    ++spike_calls;
+    spike_cpu = cpu;
+    spike_gpu = gpu;
+    spike_name = name ? name : "";
+    return 0;
+  };
+  FrameHint hint(seam_say, s, &fake);
+  // Before session creation: no-op.
+  hint.notify_compile_spike();
+  check(spike_calls == 0, "compile spike is a no-op before session exists");
+  // Create session.
+  hint.report(4000000, 16000000);
+  hint.notify_compile_spike();
+  check(spike_calls == 1 && spike_cpu && !spike_gpu && spike_name == "idroid-shader-compile",
+        "compile spike fires CPU-only hint with debug name");
+  // Coalesced within 100 ms.
+  fake.now += 50000000LL;
+  hint.notify_compile_spike();
+  check(spike_calls == 1, "compile spike coalesces within 100 ms");
+  // Fires again after 100 ms.
+  fake.now += 60000000LL;
+  hint.notify_compile_spike("idroid-custom-compile");
+  check(spike_calls == 2 && spike_name == "idroid-custom-compile",
+        "compile spike fires again after 100 ms");
+}
+
 int main() {
   check(frame_hint_period(8333333, 60) == 16666666, "60 Hz guest on 120 Hz panel");
   check(frame_hint_period(16666666, 30) == 33333333, "30 Hz guest on 60 Hz panel");
@@ -861,6 +902,7 @@ int main() {
   test_concurrent_rename_during_adpf_selection();
   test_worker_cpu_delta_and_client_tier();
   test_workload_reset_and_report2();
+  test_compile_spike_hint();
   if (failures) {
     fprintf(stderr, "%d failed\n", failures);
     return 1;

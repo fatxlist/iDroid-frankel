@@ -1,0 +1,126 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fatxlist <140213329+fatxlist@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 18:14:08 +0400
+Subject: [PATCH] perf(copied): add 2-in-8 hot-chunk tracker to skip
+ double-read on streaming buffers
+
+Signed-off-by: fatxlist <140213329+fatxlist@users.noreply.github.com>
+---
+ .../src/rt_platform/copied.rs                 | 65 ++++++++++++++++++-
+ 1 file changed, 62 insertions(+), 3 deletions(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
+index 7db9682f9625eeaeb8d7fd1d55c0d9abe16921c1..8e073ccb8f4184752e64da100721db861e93a56b 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
+@@ -1779,6 +1779,10 @@ mod base {
+         given: Box<[bool]>,
+         /// How many chunks were given theirs.
+         made: usize,
++        /// Per-chunk 8-sync write history (bit 0 = most recent sync wrote).
++        /// 2+ writes in the last 8 syncs promotes a chunk to hot, skipping the
++        /// pre-compare read pass; 8 consecutive quiet syncs cools it back down.
++        hot_hist: Box<[u8]>,
+     }
+ 
+     impl Base {
+@@ -1795,13 +1799,31 @@ mod base {
+             let mut given = Vec::new();
+             given.try_reserve_exact(chunks).ok()?;
+             given.resize(chunks, false);
++            let mut hot_hist = Vec::new();
++            hot_hist.try_reserve_exact(chunks).ok()?;
++            hot_hist.resize(chunks, 0);
+             Some(Base {
+                 words: words.into_boxed_slice(),
+                 given: given.into_boxed_slice(),
+                 made: 0,
++                hot_hist: hot_hist.into_boxed_slice(),
+             })
+         }
+ 
++        /// True when `chunk` was written in at least 2 of the last 8 syncs.
++        pub(super) fn is_hot(&self, chunk: usize) -> bool {
++            self.hot_hist
++                .get(chunk)
++                .is_some_and(|h| h.count_ones() >= 2)
++        }
++
++        /// Record whether `chunk` had guest writes during this sync.
++        pub(super) fn note_sync(&mut self, chunk: usize, wrote: bool) {
++            if let Some(h) = self.hot_hist.get_mut(chunk) {
++                *h = (*h << 1) | u8::from(wrote);
++            }
++        }
++
+         /// How many chunks it is of.
+         #[cfg(test)]
+         pub(super) fn chunks(&self) -> usize {
+@@ -2004,13 +2026,15 @@ impl Copied {
+             let (home, copy) = unsafe {
+                 (self.home.as_ptr().add(at), self.copy.as_ptr().add(at))
+             };
++            let is_hot = base.is_hot(chunk);
+             let snapshot = base.of(chunk);
+-            if !give {
+-                // A read-only chunk without a snapshot still agrees with the GPU
+-                // copy. Compare in place before materializing a 4 KiB scratch copy.
++            if !give && !is_hot {
++                // A cold read-only chunk usually agrees with the GPU copy.
++                // Compare in place before materializing a 4 KiB scratch copy.
+                 let old = snapshot.as_ref().map_or(copy.cast_const(), |v| v.as_ptr().cast());
+                 // SAFETY: old points to a full snapshot or the mapped copy above.
+                 if unsafe { chunks_equal(home, old) } {
++                    base.note_sync(chunk, false);
+                     continue;
+                 }
+             }
+@@ -2027,6 +2051,7 @@ impl Copied {
+             unsafe { read_chunk(home, &mut now) };
+             // SAFETY: `self.copy` holds `CHUNK` writable 8-aligned bytes at `at`.
+             let chunk_written = unsafe { copy_in_chunk(self.copy.as_ptr().add(at), &now, was) };
++            base.note_sync(chunk, chunk_written > 0);
+             if chunk_written > 0 {
+                 runs.add(chunk);
+                 written += chunk_written;
+@@ -3100,6 +3125,40 @@ mod tests {
+         Ok(())
+     }
+ 
++    #[test]
++    fn hot_chunk_tracker_promotes_on_two_in_eight_and_cools_after_eight_quiet() -> Result<(), &'static str> {
++        let mut base = Base::new(2).ok_or("base")?;
++        assert!(!base.is_hot(0));
++        // 1 write stays cold.
++        base.note_sync(0, true);
++        assert!(!base.is_hot(0));
++        // 2nd write within 8 syncs promotes to hot.
++        base.note_sync(0, false);
++        base.note_sync(0, true);
++        assert!(base.is_hot(0));
++        assert!(!base.is_hot(1));
++        // 8 quiet syncs demote back to cold.
++        for _ in 0..8 {
++            base.note_sync(0, false);
++        }
++        assert!(!base.is_hot(0));
++
++        // End-to-end sync through a promoted hot chunk matches cold behavior.
++        let len = CHUNK;
++        let mut pages = chunks(1);
++        let home = NonNull::new(pages.as_mut_ptr().cast::<u8>()).ok_or("pages")?;
++        let copied = unsafe { copy_of(home, len, Kind::Merges) }.ok_or("copy")?;
++        pages[0] = 0x11;
++        assert_eq!(copied.copy_in(std::iter::once(0..1)).0, 8);
++        pages[0] = 0x22;
++        assert_eq!(copied.copy_in(std::iter::once(0..1)).0, 8);
++        assert!(copied.base.lock().is_hot(0));
++        pages[0] = 0x33;
++        assert_eq!(copied.copy_in(std::iter::once(0..1)).0, 8);
++        assert_eq!(bytes(copied.copy, 8), [0x33, 0, 0, 0, 0, 0, 0, 0]);
++        Ok(())
++    }
++
+     /// A chunk takes its base from the pages' bytes its commit's compare read, which the copy took,
+     /// not from the pages read again: a write of the guest's into the pages between the compare
+     /// and the give is not in the copy after that commit, a completion whose work wrote nothing

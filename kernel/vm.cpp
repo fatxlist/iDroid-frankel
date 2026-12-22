@@ -439,6 +439,18 @@ namespace {
 // with `target_prot` in one atomic mremap step so concurrent threads executing in the same
 // 16 KiB page never fault and Android SELinux FILE__EXECMOD denials on dirtied app_data_file
 // pages are avoided. Never used on MAP_SHARED mappings so shared alias coherence is preserved.
+constexpr int kMembarrierCmdPrivateExpeditedSyncCore = (1 << 5);
+constexpr int kMembarrierCmdRegisterPrivateExpeditedSyncCore = (1 << 6);
+
+void sync_core_icache() {
+  static std::once_flag once;
+  static bool registered = false;
+  std::call_once(once, [] {
+    registered = syscall(SYS_membarrier, kMembarrierCmdRegisterPrivateExpeditedSyncCore, 0, 0) == 0;
+  });
+  if (registered) syscall(SYS_membarrier, kMembarrierCmdPrivateExpeditedSyncCore, 0, 0);
+}
+
 bool promote_private_exec_anon(void* at, uint64_t addr, uint64_t len, int target_prot) {
   void* copy = mmap(nullptr, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   if (copy == MAP_FAILED) return false;
@@ -449,6 +461,7 @@ bool promote_private_exec_anon(void* at, uint64_t addr, uint64_t len, int target
     return false;
   }
   __builtin___clear_cache(reinterpret_cast<char*>(addr), reinterpret_cast<char*>(addr + len));
+  sync_core_icache();
   return true;
 }
 
@@ -523,6 +536,7 @@ bool write_code(uint64_t addr, const void* bytes, size_t n, bool cache_kept) {
     }
   }
   __builtin___clear_cache(reinterpret_cast<char*>(addr), reinterpret_cast<char*>(addr + n));
+  sync_core_icache();
   memobj::bump_maps_gen();
   return true;
 }

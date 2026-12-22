@@ -103,12 +103,14 @@ class FrameHint {
   using MaxThreads = int (*)(void* manager);
   using NotifyWorkloadIncrease = int (*)(void* session, bool cpu, bool gpu, const char* debug_name);
   using NotifyWorkloadReset = int (*)(void* session, bool cpu, bool gpu, const char* debug_name);
+  using NotifyWorkloadSpike = int (*)(void* session, bool cpu, bool gpu, const char* debug_name);
   using ReportActual2 = int (*)(void* session, void* work_duration);
   using WorkDurationCreate = void* (*)();
   using WorkDurationRelease = void (*)(void* work_duration);
   using WorkDurationSetInt64 = void (*)(void* work_duration, int64_t nanos);
   using PreferredRate = int64_t (*)(void* manager);
   static constexpr int64_t kWorkloadResetGapNs = 100'000'000;  // 100 ms pause resets PowerHAL model
+  static constexpr int64_t kCompileSpikeCooldownNs = 100'000'000;  // coalesce compile spike hints
 
  public:
   // What a thread is, for the fallback ranking: the window that draws the frame, a core
@@ -167,6 +169,7 @@ class FrameHint {
     MaxThreads max_threads = nullptr;
     NotifyWorkloadIncrease notify_workload_increase = nullptr;
     NotifyWorkloadReset notify_workload_reset = nullptr;
+    NotifyWorkloadSpike notify_workload_spike = nullptr;
     ReportActual2 report2 = nullptr;
     WorkDurationCreate work_duration_create = nullptr;
     WorkDurationRelease work_duration_release = nullptr;
@@ -282,6 +285,17 @@ class FrameHint {
     send(session_, reported_ns);
     if (send(guest_session_, guest_ns) && seams_.guest_runtime) ++guest_errors_;
     note(now, actual_ns, drawn);
+  }
+
+  // Proactive CPU-only spike hint before a synchronous shader/pipeline compilation burst
+  // (API 36+). Coalesced to avoid hitting ADPF's per-app rate limiter.
+  void notify_compile_spike(const char* debug_name = "idroid-shader-compile") {
+    std::lock_guard<std::mutex> hold(lock_);
+    if (unsupported_ || !session_ || !seams_.notify_workload_spike) return;
+    const int64_t now = seams_.now();
+    if (last_compile_spike_at_ >= 0 && now - last_compile_spike_at_ < kCompileSpikeCooldownNs) return;
+    last_compile_spike_at_ = now;
+    seams_.notify_workload_spike(session_, true, /*gpu=*/false, debug_name);
   }
 
   // A thread of iOS's that carries the frame (kFrameThread): it joins the guest's session at the
@@ -414,6 +428,8 @@ class FrameHint {
         dlsym(lib, "APerformanceHint_notifyWorkloadIncrease"));
     seams_.notify_workload_reset =
         reinterpret_cast<NotifyWorkloadReset>(dlsym(lib, "APerformanceHint_notifyWorkloadReset"));
+    seams_.notify_workload_spike =
+        reinterpret_cast<NotifyWorkloadSpike>(dlsym(lib, "APerformanceHint_notifyWorkloadSpike"));
     if (!get_manager || !seams_.create || !seams_.update_target || !seams_.report || !seams_.close) {
       say_("the frame hint: this Android has no performance hints");
       return false;
@@ -827,6 +843,7 @@ class FrameHint {
   int32_t reporter_ = 0;
   int64_t threads_at_ = -1;     // when they were last read
   int64_t last_report_at_ = -1;
+  int64_t last_compile_spike_at_ = -1;
   int64_t hold_since_ = -1;
   int64_t initial_target_ns_ = 0;
   int64_t target_ns_ = 0;

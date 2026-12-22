@@ -1,0 +1,544 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fatxlist <140213329+fatxlist@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 18:10:53 +0400
+Subject: [PATCH] perf(spirv): add Volcanic Type 4 intra-block FP32/FP16
+ scheduler
+
+Signed-off-by: fatxlist <140213329+fatxlist@users.noreply.github.com>
+---
+ crates/metal2vulkan/src/lower/emit.rs     |   1 +
+ crates/metal2vulkan/src/spirv/mod.rs      |   1 +
+ crates/metal2vulkan/src/spirv/volcanic.rs | 503 ++++++++++++++++++++++
+ 3 files changed, 505 insertions(+)
+ create mode 100644 crates/metal2vulkan/src/spirv/volcanic.rs
+
+diff --git a/crates/metal2vulkan/src/lower/emit.rs b/crates/metal2vulkan/src/lower/emit.rs
+index 7e29b1222ec661addf0b368ba2a00a937e80f013..ca88c9a9be9f66910b82f43d4fa8e2ae5bc138fd 100644
+--- a/crates/metal2vulkan/src/lower/emit.rs
++++ b/crates/metal2vulkan/src/lower/emit.rs
+@@ -1787,6 +1787,7 @@ pub fn emit_module(e: &Entry, plan: &Plan, m: &mut Meter) -> Result<Emitted, Err
+     // values there (`spirv::half_hold`).
+     if plan.families.arith.controls {
+         crate::spirv::half_hold::hold(&mut module, m)?;
++        crate::spirv::volcanic::schedule(&mut module, m)?;
+     }
+     Ok(Emitted {
+         module,
+diff --git a/crates/metal2vulkan/src/spirv/mod.rs b/crates/metal2vulkan/src/spirv/mod.rs
+index 9c1a891934e4419a74553b248f1a04bec607ae30..5598bfa6d35abb7bd977c627e033e9a257d6267a 100644
+--- a/crates/metal2vulkan/src/spirv/mod.rs
++++ b/crates/metal2vulkan/src/spirv/mod.rs
+@@ -23,3 +23,4 @@ pub mod specialize;
+ #[cfg(test)]
+ pub mod testing;
+ pub mod verify;
++pub mod volcanic;
+diff --git a/crates/metal2vulkan/src/spirv/volcanic.rs b/crates/metal2vulkan/src/spirv/volcanic.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..74d0af0df03b3abcc6e60af6a88cde7510467b50
+--- /dev/null
++++ b/crates/metal2vulkan/src/spirv/volcanic.rs
+@@ -0,0 +1,503 @@
++// SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
++//! Intra-block scheduler for Volcanic (PowerVR D-Series/C-Series) ALU grouping.
++//!
++//! PowerVR Volcanic Type 4 pipelines prefer FP32/transcendental work hoisted early in a pure
++//! segment and pure FP16 SOP/MAD math grouped together at the bottom, reducing live register
++//! overlap between 32-bit special-function units and 16-bit packed pipelines.
++//!
++//! Blocks that do not contain both FP16 pure math and FP32/transcendental pure instructions are
++//! left completely untouched. Only maximal contiguous segments of pure, non-load instructions
++//! (`spirv::dead::removable(inst)` and not `Inst::Load`) are reordered; every memory access,
++//! call, barrier, derivative, subgroup, or image op acts as a hard scheduling fence.
++
++use std::cmp::Reverse;
++use std::collections::{BTreeMap, BinaryHeap};
++
++use crate::budget::{tree_bytes, vec_bytes, Meter};
++use crate::error::Error;
++use crate::spirv::ids::{TypeId, Value};
++use crate::spirv::ir::{BinOp, GlslOp, Inst, InstNode, Type, TypedModule, UnOp};
++
++/// Priority tiers within a pure segment (lower value is scheduled earlier).
++const TIER_FP32_SPECIAL: u8 = 0;
++const TIER_OTHER: u8 = 1;
++const TIER_FP16_MATH: u8 = 2;
++
++/// True when `inst` may be freely reordered within a contiguous pure segment.
++/// Loads are excluded so we never reorder across potential aliasing or stretch live ranges.
++fn is_schedulable(inst: &Inst) -> bool {
++    !matches!(inst, Inst::Load { .. }) && crate::spirv::dead::removable(inst)
++}
++
++/// Scalar or vector float bit-width of `ty`.
++fn float_width(m: &TypedModule, ty: TypeId) -> Option<u8> {
++    match m.types.get(ty).ok()? {
++        Type::Float { width } => Some(*width),
++        Type::Vector { elem, .. } => match m.types.get(*elem).ok()? {
++            Type::Float { width } => Some(*width),
++            _ => None,
++        },
++        _ => None,
++    }
++}
++
++fn value_float_width(m: &TypedModule, v: Value) -> Option<u8> {
++    float_width(m, m.values.get(v.index())?.ty)
++}
++
++fn is_fp32_special_glsl(op: GlslOp) -> bool {
++    matches!(
++        op,
++        GlslOp::Sin
++            | GlslOp::Cos
++            | GlslOp::Tan
++            | GlslOp::Asin
++            | GlslOp::Acos
++            | GlslOp::Atan
++            | GlslOp::Atan2
++            | GlslOp::Sinh
++            | GlslOp::Cosh
++            | GlslOp::Tanh
++            | GlslOp::Asinh
++            | GlslOp::Acosh
++            | GlslOp::Atanh
++            | GlslOp::Pow
++            | GlslOp::Exp
++            | GlslOp::Log
++            | GlslOp::Exp2
++            | GlslOp::Log2
++            | GlslOp::Sqrt
++            | GlslOp::InverseSqrt
++            | GlslOp::Normalize
++            | GlslOp::Length
++            | GlslOp::Distance
++            | GlslOp::Reflect
++            | GlslOp::Refract
++            | GlslOp::FaceForward
++    )
++}
++
++fn is_fp16_math_inst(inst: &Inst) -> bool {
++    match inst {
++        Inst::Binary { op, .. } => matches!(
++            op,
++            BinOp::FAdd | BinOp::FSub | BinOp::FMul | BinOp::VectorTimesScalar | BinOp::Dot
++        ),
++        Inst::Unary { op, .. } => matches!(op, UnOp::FNegate),
++        Inst::Glsl { op, .. } => matches!(
++            op,
++            GlslOp::Fma
++                | GlslOp::FMix
++                | GlslOp::FAbs
++                | GlslOp::FMin
++                | GlslOp::FMax
++                | GlslOp::FClamp
++                | GlslOp::FSign
++                | GlslOp::Floor
++                | GlslOp::Ceil
++                | GlslOp::Trunc
++                | GlslOp::Round
++                | GlslOp::RoundEven
++        ),
++        _ => false,
++    }
++}
++
++fn has_f32_value(m: &TypedModule, node: &InstNode) -> bool {
++    if node.result.is_some_and(|r| value_float_width(m, r) == Some(32)) {
++        return true;
++    }
++    let mut found = false;
++    node.inst.for_each_value(|v| {
++        if !found && value_float_width(m, v) == Some(32) {
++            found = true;
++        }
++    });
++    found
++}
++
++fn classify_inst(m: &TypedModule, node: &InstNode) -> u8 {
++    let result_w = node.result.and_then(|r| value_float_width(m, r));
++    match &node.inst {
++        Inst::Binary {
++            op: BinOp::FDiv | BinOp::FRem,
++            ..
++        } if has_f32_value(m, node) => TIER_FP32_SPECIAL,
++        Inst::Glsl { op, .. } if is_fp32_special_glsl(*op) && has_f32_value(m, node) => {
++            TIER_FP32_SPECIAL
++        }
++        inst if result_w == Some(16) && is_fp16_math_inst(inst) => TIER_FP16_MATH,
++        _ => TIER_OTHER,
++    }
++}
++
++/// Fast block-level check: true only when the block contains both pure FP16 math and
++/// pure FP32 special/transcendental instructions.
++fn block_needs_schedule(m: &TypedModule, insts: &[InstNode]) -> bool {
++    let mut saw_fp16 = false;
++    let mut saw_fp32_special = false;
++    for node in insts {
++        if !is_schedulable(&node.inst) {
++            continue;
++        }
++        match classify_inst(m, node) {
++            TIER_FP16_MATH => saw_fp16 = true,
++            TIER_FP32_SPECIAL => saw_fp32_special = true,
++            _ => {}
++        }
++        if saw_fp16 && saw_fp32_special {
++            return true;
++        }
++    }
++    false
++}
++
++/// Priority list-schedule a single contiguous pure segment `[0..seg.len())`.
++/// Returns `Some(order)` if the order actually changed, or `None` to keep original order.
++fn schedule_segment(
++    tiers: &[u8],
++    seg: &[InstNode],
++    meter: &mut Meter,
++) -> Result<Option<Vec<usize>>, Error> {
++    let n = seg.len();
++    if n < 2 {
++        return Ok(None);
++    }
++    let has_fp16 = tiers.iter().any(|&t| t == TIER_FP16_MATH);
++    let has_earlier = tiers.iter().any(|&t| t < TIER_FP16_MATH);
++    if !has_fp16 || !has_earlier {
++        return Ok(None);
++    }
++
++    let mut ledger = 0usize;
++    let result = (|| -> Result<Option<Vec<usize>>, Error> {
++        let mut defs: BTreeMap<Value, usize> = BTreeMap::new();
++        for (i, node) in seg.iter().enumerate() {
++            if let Some(r) = node.result {
++                defs.insert(r, i);
++            }
++        }
++        let defs_bytes = tree_bytes(defs.len(), std::mem::size_of::<(Value, usize)>());
++        meter.charge(defs_bytes)?;
++        ledger = ledger.saturating_add(defs_bytes);
++
++        let mut in_degree = vec![0usize; n];
++        let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); n];
++        let mut seen: Vec<usize> = Vec::new();
++        let vec_charge = vec_bytes(&in_degree).saturating_add(vec_bytes(&dependents));
++        meter.charge(vec_charge)?;
++        ledger = ledger.saturating_add(vec_charge);
++
++        for (j, node) in seg.iter().enumerate() {
++            seen.clear();
++            node.inst.for_each_value(|v| {
++                if let Some(&i) = defs.get(&v) {
++                    if i < j && !seen.contains(&i) {
++                        seen.push(i);
++                    }
++                }
++            });
++            if let Some(deg) = in_degree.get_mut(j) {
++                *deg = seen.len();
++            }
++            for &i in &seen {
++                if let Some(list) = dependents.get_mut(i) {
++                    list.push(j);
++                }
++            }
++        }
++        let edges_charge: usize = dependents
++            .iter()
++            .fold(0usize, |sum, v| sum.saturating_add(vec_bytes(v)))
++            .saturating_add(vec_bytes(&seen));
++        meter.charge(edges_charge)?;
++        ledger = ledger.saturating_add(edges_charge);
++
++        let mut ready: BinaryHeap<Reverse<(u8, usize)>> = BinaryHeap::new();
++        for (i, (&deg, &tier)) in in_degree.iter().zip(tiers.iter()).enumerate() {
++            if deg == 0 {
++                ready.push(Reverse((tier, i)));
++            }
++        }
++        let mut order: Vec<usize> = Vec::with_capacity(n);
++        let order_charge = vec_bytes(&order).saturating_add(n.saturating_mul(std::mem::size_of::<Reverse<(u8, usize)>>()));
++        meter.charge(order_charge)?;
++        ledger = ledger.saturating_add(order_charge);
++
++        while let Some(Reverse((_, i))) = ready.pop() {
++            order.push(i);
++            if let Some(deps) = dependents.get(i) {
++                for &j in deps {
++                    if let Some(deg) = in_degree.get_mut(j) {
++                        *deg = deg.saturating_sub(1);
++                        if *deg == 0 {
++                            if let Some(&tier) = tiers.get(j) {
++                                ready.push(Reverse((tier, j)));
++                            }
++                        }
++                    }
++                }
++            }
++        }
++
++        if order.len() != n {
++            return Ok(None);
++        }
++        let changed = order.iter().enumerate().any(|(pos, &orig)| pos != orig);
++        Ok(changed.then_some(order))
++    })();
++    meter.release(ledger);
++    result
++}
++
++/// Reorder pure non-load segments inside blocks that mix FP16 math and FP32 special ops.
++///
++/// Returns the number of segments whose instruction order changed.
++pub fn schedule(m: &mut TypedModule, meter: &mut Meter) -> Result<usize, Error> {
++    let mut reordered_segments = 0usize;
++    let block_count = m.blocks.len();
++    for bi in 0..block_count {
++        let needs = m
++            .blocks
++            .get(bi)
++            .is_some_and(|b| block_needs_schedule(m, &b.insts));
++        if !needs {
++            continue;
++        }
++        let Some(block_len) = m.blocks.get(bi).map(|b| b.insts.len()) else {
++            continue;
++        };
++        // Pre-classify every instruction in the block before mutating it.
++        let mut tiers: Vec<Option<u8>> = Vec::with_capacity(block_len);
++        let tier_charge = vec_bytes(&tiers);
++        meter.charge(tier_charge)?;
++        let classified = (|| -> Result<Option<Vec<InstNode>>, Error> {
++            let Some(block) = m.blocks.get(bi) else {
++                return Ok(None);
++            };
++            for node in &block.insts {
++                if is_schedulable(&node.inst) {
++                    tiers.push(Some(classify_inst(m, node)));
++                } else {
++                    tiers.push(None);
++                }
++            }
++            let mut plan: Vec<usize> = Vec::with_capacity(block_len);
++            let mut seg_tiers: Vec<u8> = Vec::new();
++            let mut any_changed = false;
++            let mut at = 0usize;
++            while at < block_len {
++                if tiers.get(at).copied().flatten().is_none() {
++                    plan.push(at);
++                    at += 1;
++                    continue;
++                }
++                let start = at;
++                seg_tiers.clear();
++                while let Some(Some(t)) = tiers.get(at).copied() {
++                    seg_tiers.push(t);
++                    at += 1;
++                }
++                let Some(seg) = block.insts.get(start..at) else {
++                    return Ok(None);
++                };
++                if let Some(order) = schedule_segment(&seg_tiers, seg, meter)? {
++                    any_changed = true;
++                    reordered_segments = reordered_segments.saturating_add(1);
++                    for idx in order {
++                        plan.push(start.saturating_add(idx));
++                    }
++                } else {
++                    for idx in start..at {
++                        plan.push(idx);
++                    }
++                }
++            }
++            if !any_changed {
++                return Ok(None);
++            }
++            let mut orig: Vec<Option<InstNode>> = block.insts.iter().cloned().map(Some).collect();
++            let mut rebuilt: Vec<InstNode> = Vec::with_capacity(block_len);
++            for idx in plan {
++                if let Some(slot) = orig.get_mut(idx) {
++                    if let Some(node) = slot.take() {
++                        rebuilt.push(node);
++                    }
++                }
++            }
++            if rebuilt.len() != block_len {
++                return Ok(None);
++            }
++            Ok(Some(rebuilt))
++        })();
++        meter.release(tier_charge);
++        if let Some(rebuilt) = classified? {
++            if let Some(block) = m.blocks.get_mut(bi) {
++                block.insts = rebuilt;
++            }
++        }
++    }
++    Ok(reordered_segments)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::budget::Budget;
++    use crate::pipeline::sym::{AirUserKey, VaryingKey};
++    use crate::spirv::builder::ModuleBuilder;
++    use crate::spirv::ir::{ConvOp, ExecModel, IoDecor, IoDir, MemAccess};
++
++    fn single_block_module(
++        build: impl FnOnce(&mut crate::spirv::builder::FunctionBuilder<'_>, TypeId, TypeId, crate::spirv::ids::Value, crate::spirv::ids::Value),
++    ) -> TypedModule {
++        let mut b = ModuleBuilder::new();
++        let f32_ = b.ty(Type::Float { width: 32 }).expect("f32");
++        let f16_ = b.ty(Type::Float { width: 16 }).expect("f16");
++        let vec4 = b.ty(Type::Vector { elem: f32_, len: 4 }).expect("vec4");
++        let frag_coord = b
++            .builtin(crate::spv::BuiltIn::FragCoord, IoDir::Input, vec4)
++            .expect("FragCoord");
++        let out = b
++            .io(
++                VaryingKey(AirUserKey("out".as_bytes().into())),
++                IoDir::Output,
++                f32_,
++                IoDecor::default(),
++            )
++            .expect("out");
++        let void = b.ty(Type::Void).expect("void");
++        let mut f = b.function(void).expect("main");
++        let fc = f.module().global_value(frag_coord).expect("fc");
++        let o = f.module().global_value(out).expect("o");
++        build(&mut f, f32_, f16_, fc, o);
++        f.ret(None).expect("ret");
++        let main = f.finish().expect("finish");
++        b.entry(ExecModel::Fragment, main, Vec::new())
++            .expect("entry");
++        b.finalize().expect("finalize")
++    }
++
++    #[test]
++    fn mixed_segment_hoists_fp32_special_and_groups_fp16_at_bottom() {
++        let mut m = single_block_module(|f, f32_, f16_, fc, o| {
++            let pos = f.load(fc, MemAccess::default()).expect("load");
++            let x = f.composite_extract(pos, &[0]).expect("x");
++            let y = f.composite_extract(pos, &[1]).expect("y");
++            let h1 = f.convert(ConvOp::FConvert, x, f16_).expect("h1");
++            let h2 = f.convert(ConvOp::FConvert, y, f16_).expect("h2");
++            // Interleave independent FP16 ops with FP32 transcendentals / division.
++            let _ha = f.binary(BinOp::FAdd, h1, h2).expect("hadd");
++            let s = f.glsl(GlslOp::Sin, &[x]).expect("sin");
++            let _hm = f.binary(BinOp::FMul, h1, h2).expect("hmul");
++            let d = f.binary(BinOp::FDiv, s, y).expect("fdiv");
++            let h_sum = f.binary(BinOp::FAdd, _ha, _hm).expect("hsum");
++            let h_w = f.convert(ConvOp::FConvert, h_sum, f32_).expect("hw");
++            let res = f.binary(BinOp::FAdd, d, h_w).expect("res");
++            f.store(o, res, MemAccess::default()).expect("store");
++        });
++        let mut meter = Meter::new(&Budget::default());
++        let reordered = schedule(&mut m, &mut meter).expect("schedule");
++        assert!(reordered >= 1, "expected mixed segment to reorder");
++
++        let insts = &m.blocks[0].insts;
++        let sin_pos = insts
++            .iter()
++            .position(|n| matches!(n.inst, Inst::Glsl { op: GlslOp::Sin, .. }))
++            .expect("sin");
++        let div_pos = insts
++            .iter()
++            .position(|n| matches!(n.inst, Inst::Binary { op: BinOp::FDiv, .. }))
++            .expect("fdiv");
++        let fp16_positions: Vec<usize> = insts
++            .iter()
++            .enumerate()
++            .filter(|(_, n)| classify_inst(&m, n) == TIER_FP16_MATH)
++            .map(|(i, _)| i)
++            .collect();
++        assert_eq!(fp16_positions.len(), 3);
++        assert!(
++            sin_pos < fp16_positions[0] && div_pos < fp16_positions[0],
++            "FP32 sin ({sin_pos}) / fdiv ({div_pos}) should precede FP16 ops {fp16_positions:?}"
++        );
++        // The three FP16 ops should be contiguous.
++        assert_eq!(fp16_positions[0] + 1, fp16_positions[1]);
++        assert_eq!(fp16_positions[1] + 1, fp16_positions[2]);
++    }
++
++    #[test]
++    fn dependent_chain_preserves_topological_order() {
++        let mut m = single_block_module(|f, f32_, f16_, fc, o| {
++            let pos = f.load(fc, MemAccess::default()).expect("load");
++            let x = f.composite_extract(pos, &[0]).expect("x");
++            let h = f.convert(ConvOp::FConvert, x, f16_).expect("h");
++            let h2 = f.binary(BinOp::FAdd, h, h).expect("h2");
++            let hw = f.convert(ConvOp::FConvert, h2, f32_).expect("hw");
++            let s = f.glsl(GlslOp::Sin, &[hw]).expect("sin");
++            f.store(o, s, MemAccess::default()).expect("store");
++        });
++        let mut meter = Meter::new(&Budget::default());
++        let _ = schedule(&mut m, &mut meter).expect("schedule");
++
++        let insts = &m.blocks[0].insts;
++        let h2_pos = insts
++            .iter()
++            .position(|n| classify_inst(&m, n) == TIER_FP16_MATH)
++            .expect("h2");
++        let sin_pos = insts
++            .iter()
++            .position(|n| matches!(n.inst, Inst::Glsl { op: GlslOp::Sin, .. }))
++            .expect("sin");
++        assert!(h2_pos < sin_pos, "dependency must stay before sin");
++    }
++
++    #[test]
++    fn fence_is_never_crossed() {
++        let mut m = single_block_module(|f, f32_, f16_, fc, o| {
++            let pos = f.load(fc, MemAccess::default()).expect("load");
++            let x = f.composite_extract(pos, &[0]).expect("x");
++            let h = f.convert(ConvOp::FConvert, x, f16_).expect("h");
++            let h2 = f.binary(BinOp::FAdd, h, h).expect("h2");
++            let hw = f.convert(ConvOp::FConvert, h2, f32_).expect("hw");
++            f.store(o, hw, MemAccess::default()).expect("store fence");
++            let s = f.glsl(GlslOp::Sin, &[x]).expect("sin after fence");
++            f.store(o, s, MemAccess::default()).expect("store2");
++        });
++        let mut meter = Meter::new(&Budget::default());
++        let reordered = schedule(&mut m, &mut meter).expect("schedule");
++        assert_eq!(reordered, 0, "fence splits FP16 and FP32 into separate segments");
++
++        let insts = &m.blocks[0].insts;
++        let h2_pos = insts
++            .iter()
++            .position(|n| classify_inst(&m, n) == TIER_FP16_MATH)
++            .expect("h2");
++        let store_pos = insts
++            .iter()
++            .position(|n| matches!(n.inst, Inst::Store { .. }))
++            .expect("store");
++        let sin_pos = insts
++            .iter()
++            .position(|n| matches!(n.inst, Inst::Glsl { op: GlslOp::Sin, .. }))
++            .expect("sin");
++        assert!(h2_pos < store_pos && store_pos < sin_pos);
++    }
++
++    #[test]
++    fn pure_fp32_block_is_untouched() {
++        let mut m = single_block_module(|f, _f32_, _f16_, fc, o| {
++            let pos = f.load(fc, MemAccess::default()).expect("load");
++            let x = f.composite_extract(pos, &[0]).expect("x");
++            let y = f.composite_extract(pos, &[1]).expect("y");
++            let a = f.binary(BinOp::FAdd, x, y).expect("add");
++            let s = f.glsl(GlslOp::Sin, &[x]).expect("sin");
++            let res = f.binary(BinOp::FAdd, a, s).expect("res");
++            f.store(o, res, MemAccess::default()).expect("store");
++        });
++        let before = m.blocks[0].insts.clone();
++        let mut meter = Meter::new(&Budget::default());
++        let reordered = schedule(&mut m, &mut meter).expect("schedule");
++        assert_eq!(reordered, 0);
++        assert_eq!(m.blocks[0].insts, before);
++    }
++}

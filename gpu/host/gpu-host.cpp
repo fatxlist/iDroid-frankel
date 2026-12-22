@@ -236,7 +236,6 @@ bool g_batch = true;  // --no-batch: the bundle's messages one a call, as before
 int g_hint_max_hz = 0;
 bool g_frame_hint = true;  // --no-frame-hint: no performance hint session (frame_hint.hpp)
 bool g_guest_work_hint = true;  // account for app work before the host's display copy
-bool g_guest_work_hint = true;  // account for app work before the host's display copy
 
 std::string format_log(const char* fmt, ...) {
   va_list ap;
@@ -2240,6 +2239,8 @@ class Host {
           }
         }
         if (!deferred && r == kIOReturnSuccess) {
+          if (g_frame_hint && rgfxSubmitIsPipelineCreate(type))
+            frame_hint_.notify_compile_spike();
           r = post({struct_in, size}, reply_type, &reply, &seqno, gone, false, 0, &c.closed);
           if (r == kIOReturnSuccess && pipeline && shared_pipelines_) {
             std::lock_guard<std::mutex> hold(lock_);
