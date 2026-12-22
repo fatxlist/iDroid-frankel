@@ -268,7 +268,7 @@ class GpuPerf {
     std::vector<int> cpus;
     {
       std::lock_guard<std::mutex> hold(lock_);
-      plan_locked();
+      plan_locked(allowed_cache_fresh_locked());
       has_p = plan_.has_p_cores;
       if (pin_p && has_p) cpus = plan_.cpus;
     }

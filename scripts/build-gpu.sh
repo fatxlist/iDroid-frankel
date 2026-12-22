@@ -47,7 +47,10 @@ build_lib() {
             NM="$NDK_BIN/llvm-nm" \
             RANLIB="$NDK_BIN/llvm-ranlib" &&
         cargo rustc --release --target $T -p reims-vgpu-c --lib --crate-type cdylib \
-            --no-default-features --features vulkan -- -C link-arg=-Wl,-soname,libreims_vgpu.so &&
+            --no-default-features --features vulkan -- \
+            -C link-arg=-Wl,-soname,libreims_vgpu.so \
+            -C link-arg=-Wl,-z,max-page-size=16384 &&
+        RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C link-arg=-Wl,-z,max-page-size=16384" \
         cargo build --release --target $T -p reims-vgpu-c -p reims-vgpu-vulkan \
             --no-default-features --features reims-vgpu-c/vulkan --bin reims-vgpu-compile)
     rm -rf "$DIST/include/kext"
@@ -259,7 +262,7 @@ build_host() {
         -I "$wire_inc" -I "$DIST/include" -I "$kext_inc" \
         -I "$REPO/kernel" "$REPO/gpu/host/gpu-host.cpp" -o "$H/bin/gpu-host" \
         -L "$DIST/lib" -lreims_vgpu -lmediandk -lnativewindow -landroid -static-libstdc++ \
-        -Wl,-rpath,'$ORIGIN/../lib:$ORIGIN'
+        -Wl,-z,max-page-size=16384 -Wl,-rpath,'$ORIGIN/../lib:$ORIGIN'
     echo "built $H/bin/gpu-host"
 }
 

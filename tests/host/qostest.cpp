@@ -567,6 +567,40 @@ int main() {
     check(r != 0 && errno == EINVAL, "sched_setaffinity with non-existent CPU fails with EINVAL");
   }
 
+  // 12. Tensor G5 workload cluster placement (#3886)
+  {
+    const cpu_topo::Policy g5[] = {
+        {2246400, {}, 2},
+        {3052800, {}, 5},
+        {3782400, {}, 1},
+    };
+    cpu_topo::Policy p[3] = {g5[0], g5[1], g5[2]};
+    CPU_ZERO(&p[0].mask); CPU_SET(0, &p[0].mask); CPU_SET(1, &p[0].mask);
+    CPU_ZERO(&p[1].mask); for (int c = 2; c <= 6; ++c) CPU_SET(c, &p[1].mask);
+    CPU_ZERO(&p[2].mask); CPU_SET(7, &p[2].mask);
+    const cpu_topo::Info tg5 = cpu_topo::classify(8, p, 3);
+
+    check(qos::workload_for("/usr/libexec/backboardd") == qos::Workload::Compositor,
+          "backboardd classified as Compositor");
+    check(qos::workload_for("/System/Library/PrivateFrameworks/CascadeSets.framework/XPCServices/"
+                            "SetStoreUpdateService.xpc/SetStoreUpdateService") ==
+              qos::Workload::BgDaemon,
+          "SetStoreUpdateService classified as BgDaemon");
+
+    qos::ThreadSchedState bb{};
+    bb.workload = qos::Workload::Compositor;
+    bb.base_qos = qos::kQosDefault;
+    auto dbb = qos::eval_sched(bb, false, tg5, 0, -20);
+    check(dbb.cpu_class == qos::CpuClass::PCores, "backboardd default thread placed on PCores");
+
+    qos::ThreadSchedState bgd{};
+    bgd.workload = qos::Workload::BgDaemon;
+    bgd.base_qos = qos::kQosDefault;
+    auto dbgd = qos::eval_sched(bgd, false, tg5, 0, -20);
+    check(dbgd.cpu_class == qos::CpuClass::NoPrime && !dbgd.pin_e && dbgd.nice >= 10,
+          "BgDaemon on Tensor G5 (2 E-cores) isolated to NoPrime with nice >= 10");
+  }
+
   printf("qostest: %s\n", failures == 0 ? "PASS" : "FAIL");
   return failures == 0 ? 0 : 1;
 }

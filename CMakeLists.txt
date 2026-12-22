@@ -71,7 +71,7 @@ add_executable(ikernel
 target_include_directories(ikernel PRIVATE kernel)
 set_source_files_properties(kernel/wallpaper_jpeg.cpp
   PROPERTIES COMPILE_DEFINITIONS IDROID_EMBEDDED_WALLPAPER_JPEG)
-target_link_options(ikernel PRIVATE -static)
+target_link_options(ikernel PRIVATE -static -Wl,-z,max-page-size=16384)
 
 # The wallpaper encoder runs under the guest's ABI. Link its freestanding code
 # without a runtime or dynamic relocations before embedding it in ikernel.

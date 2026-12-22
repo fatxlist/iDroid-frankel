@@ -67,6 +67,7 @@ uint32_t g_panel_ppi = 0;
 int g_touch_rotate = 0;
 int g_glass_lead_us = -1;
 bool g_frame_pace = true;
+bool g_adaptive_phase = true;
 bool g_dynamic_island = false;
 
 namespace {
@@ -1786,6 +1787,7 @@ struct FrameInfo {
   uint64_t lead_ns = 0;  // the one taken off the panel's times
   uint64_t told = 0;     // the last presentation time told: they do not go back
   uint64_t glass_ns = 0;  // when the last swap told of was on the glass, CLOCK_MONOTONIC: a refresh
+  uint64_t phase_period_ns = 0;  // refresh period corresponding to `glass_ns`
 };
 FrameInfo g_frame_info;
 
@@ -1834,7 +1836,9 @@ uint64_t frame_info_asked_glass(const FrameInfo& f, uint64_t requested, uint64_t
   const uint64_t lead = g_glass_lead_us >= 0 ? static_cast<uint64_t>(g_glass_lead_us) * 1000 : f.lead_ns;
   uint64_t asked = ns_of_mach_time(requested) + lead;
   const uint64_t now_ns = frames_now_ns();
-  if (now_ns < f.glass_ns + 500000000ull && asked + period_ns / 2 > f.glass_ns) {
+  const uint64_t stale_window_ns =
+      (g_adaptive_phase && f.phase_period_ns == period_ns) ? 5000000000ull : 500000000ull;
+  if (now_ns < f.glass_ns + stale_window_ns && asked + period_ns / 2 > f.glass_ns) {
     const uint64_t refreshes = (asked + period_ns / 2 - f.glass_ns) / period_ns;
     asked = f.glass_ns + refreshes * period_ns;
   }
@@ -1857,9 +1861,12 @@ void frame_info_tell(uint32_t swap, uint64_t glass_ns, uint64_t lead_ns) {
   const uint64_t now = commpage::absolute_time();
   uint64_t when;
   if (glass_ns) {
+    const uint64_t period_ns = 1000000000ull / hz;
     f.pace.shown(swap, glass_ns);
     f.glass_ns = glass_ns;
-    if (lead_ns && lead_ns < 100000000ull) {
+    f.phase_period_ns = period_ns;
+    const uint64_t lead_cap_ns = std::min<uint64_t>(100000000ull, 2 * period_ns);
+    if (lead_ns && lead_ns < lead_cap_ns) {
       f.leads[f.lead_count++ % FrameInfo::kLeads] = lead_ns;
       uint64_t sorted[FrameInfo::kLeads];
       const uint32_t n = std::min(f.lead_count, FrameInfo::kLeads);
@@ -1867,17 +1874,24 @@ void frame_info_tell(uint32_t swap, uint64_t glass_ns, uint64_t lead_ns) {
       std::nth_element(sorted, sorted + n / 2, sorted + n);
       const uint64_t median = sorted[n / 2];
       const uint64_t moved = median > f.lead_ns ? median - f.lead_ns : f.lead_ns - median;
-      if (f.lead_count <= FrameInfo::kLeads || moved > 1000000000ull / hz / 16) f.lead_ns = median;
+      if (f.lead_count <= FrameInfo::kLeads || moved > period_ns / 16) f.lead_ns = median;
     }
     const uint64_t lead = g_glass_lead_us >= 0 ? static_cast<uint64_t>(g_glass_lead_us) * 1000 : f.lead_ns;
     when = mach_time_of(glass_ns > lead ? glass_ns - lead : glass_ns);
     // QuartzCore drops a time yet to come.
     if (when > now) when = now;
   } else {
-    // The last beat of the clock the reports so far have kept: of the screen's, as far as it
-    // was told, and of one from mach time 0 where none was.
+    // Preserve learned refresh phase across stale feedback gaps when --adaptive-phase is on.
+    const uint64_t period_ns = 1000000000ull / hz;
     const uint64_t interval = commpage::kFrequency / hz;
-    when = f.told + (now > f.told ? now - f.told : 0) / interval * interval;
+    if (g_adaptive_phase && f.glass_ns && f.phase_period_ns == period_ns) {
+      const uint64_t lead =
+          g_glass_lead_us >= 0 ? static_cast<uint64_t>(g_glass_lead_us) * 1000 : f.lead_ns;
+      const uint64_t anchor = mach_time_of(f.glass_ns > lead ? f.glass_ns - lead : f.glass_ns);
+      when = anchor + (now > anchor ? now - anchor : 0) / interval * interval;
+    } else {
+      when = f.told + (now > f.told ? now - f.told : 0) / interval * interval;
+    }
   }
   if (when < f.told) when = f.told;
   f.told = when;

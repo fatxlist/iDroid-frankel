@@ -220,14 +220,35 @@ struct ExplicitOverrideTable {
   }
 };
 
-enum class Workload : uint8_t { General, Shell, PhotoLibrary };
+enum class Workload : uint8_t { General, Shell, PhotoLibrary, Compositor, WebKitGpu, BgDaemon };
 
 inline Workload workload_for(std::string_view path) {
   if (path == "/System/Library/CoreServices/SpringBoard.app/SpringBoard")
     return Workload::Shell;
+  if (path == "/usr/libexec/backboardd")
+    return Workload::Compositor;
+  if (path.ends_with("/com.apple.WebKit.GPU"))
+    return Workload::WebKitGpu;
   if (path.ends_with("/assetsd") && (path.starts_with("/System/Library/") ||
                                       path.starts_with("/usr/libexec/")))
     return Workload::PhotoLibrary;
+  constexpr std::string_view kBgDaemons[] = {
+      "/SetStoreUpdateService",
+      "/intelligencetasksd",
+      "/mediaanalysisd",
+      "/photoanalysisd",
+      "/biomed",
+      "/IndexAgent",
+      "/mds",
+      "/backupd",
+      "/cloudd",
+      "/duetexpertd",
+      "/knowledge-agent",
+      "/parsec-fbf",
+  };
+  for (std::string_view suffix : kBgDaemons) {
+    if (path.ends_with(suffix)) return Workload::BgDaemon;
+  }
   return Workload::General;
 }
 
@@ -240,10 +261,13 @@ struct ThreadSchedState {
   bool main_thread = false;
 };
 
+enum class CpuClass : uint8_t { All, ECores, PCores, NoPrime };
+
 struct SchedDecision {
   int nice = 0;        // absolute target Linux nice value, clamped to [min(base_nice, min_nice), 19]
   int nice_delta = 0;  // unclamped delta relative to base_nice
-  bool pin_e = false;  // true => pin to topo.e_mask; false => unpin to topo.all_mask
+  bool pin_e = false;  // true => pin to topo.e_mask; kept consistent with cpu_class == ECores
+  CpuClass cpu_class = CpuClass::All;
 };
 
 // Lowest nice value permitted by Linux RLIMIT_NICE (20 - rlim_cur, floor -20; 20 when rlim_cur == 0).
@@ -301,11 +325,38 @@ inline SchedDecision eval_sched(const ThreadSchedState& st, bool proc_bg_clamp,
   }
 
   const int floor_nice = base_nice < min_nice ? base_nice : min_nice;
+  CpuClass cpu_class = pin_e ? CpuClass::ECores : CpuClass::All;
+  if (!st.rt_policy) {
+    const bool bg_like =
+        (st.base_qos >= kQosMaintenance && st.base_qos <= kQosBackground) ||
+        st.thread_bg || proc_bg_clamp;
+    if (st.workload == Workload::BgDaemon && st.base_qos < kQosUserInteractive &&
+        st.override_qos < kQosUserInteractive) {
+      if (delta < 10) delta = 10;
+      if (can_pin_e(topo)) {
+        pin_e = true;
+        cpu_class = CpuClass::ECores;
+      } else if (topo.prime_cpus > 0) {
+        pin_e = false;
+        cpu_class = CpuClass::NoPrime;
+      }
+    } else if (bg_like && st.override_qos < kQosUtility && !pin_e && topo.prime_cpus > 0) {
+      cpu_class = CpuClass::NoPrime;
+    } else if (st.workload == Workload::Compositor || st.workload == Workload::WebKitGpu) {
+      if (!bg_like && st.base_qos != kQosUtility && topo.heterogeneous && topo.p_cpus > 0) {
+        cpu_class = CpuClass::PCores;
+      }
+    } else if (st.workload == Workload::Shell &&
+               (st.base_qos >= kQosUserInteractive || st.override_qos >= kQosUserInteractive) &&
+               topo.heterogeneous && topo.p_cpus > 0) {
+      cpu_class = CpuClass::PCores;
+    }
+  }
   int target = base_nice + delta;
   if (target < floor_nice) target = floor_nice;
   if (target > 19) target = 19;
   if (target < -20) target = -20;
-  return {target, delta, pin_e};
+  return {target, delta, pin_e, cpu_class};
 }
 
 // Extracts XNU requested thread QoS class (1..6, or 0 if unspecified) from bits 8..13

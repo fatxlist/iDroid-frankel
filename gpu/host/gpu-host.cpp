@@ -400,11 +400,12 @@ class Host {
   ~Host() {
     if (dma_heap_fd_ >= 0) close(dma_heap_fd_);
     std::lock_guard<std::mutex> hold(lock_);
-    for (auto& [off, dfd] : dmabuf_blocks_) {
+    for (auto& [off, blk] : dmabuf_blocks_) {
       (void)off;
-      if (dfd >= 0) close(dfd);
+      if (blk.fd >= 0) close(blk.fd);
     }
     dmabuf_blocks_.clear();
+    dmabuf_bytes_ = 0;
   }
 
   bool start(DisplayOut* display, uint64_t surface_ram_bytes) {
@@ -501,10 +502,11 @@ class Host {
       return false;
     }
     const char* dma_env = getenv("IDROID_DMA_HEAP");
-    if (dma_env && strcmp(dma_env, "1") == 0)
+    if (!dma_env || strcmp(dma_env, "0") != 0)
       dma_heap_fd_ = open("/dev/dma_heap/system", O_RDONLY | O_CLOEXEC);
-    say("dma-heap zero-copy: %s",
-        dma_heap_fd_ >= 0 ? "/dev/dma_heap/system" : "disabled (swappable memfd)");
+    say("dma-heap zero-copy: %s (cap %llu MiB)",
+        dma_heap_fd_ >= 0 ? "/dev/dma_heap/system" : "disabled (swappable memfd)",
+        (unsigned long long)(kMaxDmaHeapBytes >> 20));
     const uint64_t end = (size_ - RGFX_CURSOR_SPAN) & ~(kPage - 1);
     free_[RGFX_CONTEXT_ALLOCATIONS_OFFSET] = end - RGFX_CONTEXT_ALLOCATIONS_OFFSET;
     perf_.init();
@@ -1678,7 +1680,8 @@ class Host {
       std::lock_guard<std::mutex> hold(lock_);
       auto it = dmabuf_blocks_.find(offset);
       if (it != dmabuf_blocks_.end()) {
-        dmabuf_fd = it->second;
+        dmabuf_fd = it->second.fd;
+        dmabuf_bytes_ = dmabuf_bytes_ >= it->second.bytes ? dmabuf_bytes_ - it->second.bytes : 0;
         dmabuf_blocks_.erase(it);
       }
     }
@@ -1940,7 +1943,12 @@ class Host {
         out[0] = offset;
         rp.map_offset = offset;
         rp.map_size = bytes;
+        bool dma_room = false;
         if (!via_shm && pass_fd_out && dma_heap_fd_ >= 0 && bytes >= 65536 && bytes <= (64ull << 20)) {
+          std::lock_guard<std::mutex> hold(lock_);
+          dma_room = dmabuf_bytes_ + bytes <= kMaxDmaHeapBytes;
+        }
+        if (dma_room) {
           struct DmaHeapAlloc {
             uint64_t len;
             uint32_t fd;
@@ -1956,7 +1964,8 @@ class Host {
               rvg_register_dmabuf(mapped, bytes, static_cast<int>(a.fd));
               {
                 std::lock_guard<std::mutex> hold(lock_);
-                dmabuf_blocks_[offset] = static_cast<int>(a.fd);
+                dmabuf_blocks_[offset] = {static_cast<int>(a.fd), bytes};
+                dmabuf_bytes_ += bytes;
               }
               *pass_fd_out = static_cast<int>(a.fd);
             } else {
@@ -3842,8 +3851,14 @@ class Host {
   std::mutex lock_;  // all below, and every Client
   std::unordered_map<uint64_t, Client*> conn_clients_;  // peer watch id -> attached client
   std::unordered_map<uint64_t, std::shared_ptr<ShmMapping>> conn_shm_;
+  static constexpr uint64_t kMaxDmaHeapBytes = 128ull << 20;
+  struct DmaBufBlock {
+    int fd = -1;
+    uint64_t bytes = 0;
+  };
   int dma_heap_fd_ = -1;
-  std::unordered_map<uint64_t, int> dmabuf_blocks_;
+  uint64_t dmabuf_bytes_ = 0;
+  std::unordered_map<uint64_t, DmaBufBlock> dmabuf_blocks_;
   std::condition_variable queues_changed_;   // Queue completion / teardown (surface_lock)
   std::condition_variable events_changed_;   // events_ (display_wait)
   std::condition_variable deferred_changed_;

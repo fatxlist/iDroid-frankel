@@ -206,14 +206,28 @@ void apply_slot_locked(ThreadSlot* slot) {
     if (setpriority(PRIO_PROCESS, static_cast<id_t>(tid), d.nice) == 0) slot->applied_nice = d.nice;
   }
   if (g_e_pin_usable) {
-    const int8_t want_pin = d.pin_e ? 1 : 0;
+    const int8_t want_pin = static_cast<int8_t>(d.cpu_class);
     const int8_t cur_pin = slot->applied_e_pinned;
     if (want_pin != cur_pin) {
-      const cpu_set_t& mask = d.pin_e ? topo.e_mask : topo.all_mask;
-      if (sched_setaffinity(tid, sizeof mask, &mask) == 0) {
+      const cpu_set_t* mask = &topo.all_mask;
+      switch (d.cpu_class) {
+        case qos_policy::CpuClass::ECores:
+          mask = topo.e_cpus > 0 ? &topo.e_mask : &topo.all_mask;
+          break;
+        case qos_policy::CpuClass::PCores:
+          mask = topo.p_cpus > 0 ? &topo.p_mask : &topo.all_mask;
+          break;
+        case qos_policy::CpuClass::NoPrime:
+          mask = topo.prime_cpus > 0 ? &topo.no_prime_mask : &topo.all_mask;
+          break;
+        case qos_policy::CpuClass::All:
+          mask = &topo.all_mask;
+          break;
+      }
+      if (sched_setaffinity(tid, sizeof(*mask), mask) == 0) {
         slot->applied_e_pinned = want_pin;
-      } else if (d.pin_e && errno == EINVAL && cur_pin < 0) {
-        // E-cores unavailable right now (e.g., restricted cpuset); do not mark pinned.
+      } else if (d.cpu_class != qos_policy::CpuClass::All && errno == EINVAL && cur_pin < 0) {
+        // Target cluster unavailable right now (e.g., restricted cpuset); leave default mask.
         slot->applied_e_pinned = 0;
       }
     }

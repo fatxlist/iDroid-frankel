@@ -23,10 +23,15 @@ struct Info {
   int total = 1;
   int p_cpus = 1;
   int e_cpus = 0;
+  int prime_cpus = 0;
+  int mid_p_cpus = 0;
   bool heterogeneous = false;
   cpu_set_t all_mask;
   cpu_set_t p_mask;
   cpu_set_t e_mask;
+  cpu_set_t prime_mask;
+  cpu_set_t mid_p_mask;
+  cpu_set_t no_prime_mask;
 };
 
 struct Policy {
@@ -118,11 +123,19 @@ inline Info classify(int ncpu, const Policy* policies, int npol, const cpu_set_t
   out.total = ncpu;
   out.p_cpus = ncpu;
   out.e_cpus = 0;
+  out.prime_cpus = 0;
+  out.mid_p_cpus = 0;
   out.heterogeneous = false;
   CPU_ZERO(&out.all_mask);
   CPU_ZERO(&out.p_mask);
   CPU_ZERO(&out.e_mask);
-  for (int i = 0; i < ncpu; ++i) CPU_SET(i, &out.all_mask);
+  CPU_ZERO(&out.prime_mask);
+  CPU_ZERO(&out.mid_p_mask);
+  CPU_ZERO(&out.no_prime_mask);
+  for (int i = 0; i < ncpu; ++i) {
+    CPU_SET(i, &out.all_mask);
+    CPU_SET(i, &out.no_prime_mask);
+  }
 
   if (!policies || npol <= 0) return out;
 
@@ -196,9 +209,49 @@ inline Info classify(int ncpu, const Policy* policies, int npol, const cpu_set_t
     out.p_cpus = pc;
     out.e_cpus = ec;
     out.heterogeneous = true;
+    // Detect a 3-tier topology (E / mid-P / prime) so background daemons can be kept off
+    // the prime core even when e_cpus < 3 (e.g. Tensor G5: 2xA520 + 5xA725 + 1xX4).
+    long mid_khz = 0;
+    for (int i = 0; i < npol; ++i) {
+      if (policies[i].max_khz <= 0 || !has_in_range_cpu(policies[i].mask)) continue;
+      bool is_e = static_cast<uint64_t>(policies[i].max_khz - min_khz) * 20 <=
+                  static_cast<uint64_t>(min_khz);
+      bool is_top = static_cast<uint64_t>(max_khz - policies[i].max_khz) * 20 <=
+                    static_cast<uint64_t>(max_khz);
+      if (!is_e && !is_top && (mid_khz == 0 || policies[i].max_khz < mid_khz)) {
+        mid_khz = policies[i].max_khz;
+      }
+    }
+    if (mid_khz > 0 &&
+        static_cast<uint64_t>(max_khz - mid_khz) * 20 > static_cast<uint64_t>(mid_khz)) {
+      CPU_ZERO(&out.prime_mask);
+      CPU_ZERO(&out.mid_p_mask);
+      CPU_ZERO(&out.no_prime_mask);
+      for (int i = 0; i < npol; ++i) {
+        if (policies[i].max_khz <= 0 || !has_in_range_cpu(policies[i].mask)) continue;
+        bool is_e = static_cast<uint64_t>(policies[i].max_khz - min_khz) * 20 <=
+                    static_cast<uint64_t>(min_khz);
+        bool is_top = static_cast<uint64_t>(max_khz - policies[i].max_khz) * 20 <=
+                      static_cast<uint64_t>(max_khz);
+        for (int c = 0; c < ncpu; ++c) {
+          if (!CPU_ISSET(c, &policies[i].mask)) continue;
+          if (is_top) {
+            CPU_SET(c, &out.prime_mask);
+          } else {
+            CPU_SET(c, &out.no_prime_mask);
+            if (!is_e) CPU_SET(c, &out.mid_p_mask);
+          }
+        }
+      }
+      out.prime_cpus = CPU_COUNT(&out.prime_mask);
+      out.mid_p_cpus = CPU_COUNT(&out.mid_p_mask);
+    }
   } else {
     CPU_ZERO(&out.p_mask);
     CPU_ZERO(&out.e_mask);
+    CPU_ZERO(&out.prime_mask);
+    CPU_ZERO(&out.mid_p_mask);
+    out.no_prime_mask = out.all_mask;
   }
   return out;
 }

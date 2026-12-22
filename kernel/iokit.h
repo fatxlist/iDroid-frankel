@@ -24,6 +24,9 @@ extern int g_glass_lead_us;
 // --no-frame-pace: each swap's picture is shown as soon as the screen can, not at the refresh
 // the swap asks for (kernel/frame_pace.h).
 extern bool g_frame_pace;
+// --adaptive-phase / --no-adaptive-phase: preserve learned display refresh phase across stale
+// glass feedback gaps (#4212).
+extern bool g_adaptive_phase;
 // --dynamic-island: the phone's device tree says it has a Dynamic Island (MobileGestalt's
 // DeviceSupportsDynamicIsland is IODeviceTree:/product's island-notch-location being nonzero),
 // so SpringBoard shows its own island in place of the notch.

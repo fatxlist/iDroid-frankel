@@ -440,6 +440,32 @@ int main() {
           "fill_cpu_to_cluster respects buffer length");
   }
 
+  // 13. Tensor G5 3-tier topology (2xA520 + 5xA725 + 1xX4)
+  {
+    const cpu_topo::Policy g5[] = {
+        make_policy(2246400, "0-1"),
+        make_policy(3052800, "2-6"),
+        make_policy(3782400, "7"),
+    };
+    const cpu_topo::Info tg5 = cpu_topo::classify(8, g5, 3);
+    check(tg5.heterogeneous && tg5.e_cpus == 2 && tg5.p_cpus == 6 &&
+              tg5.prime_cpus == 1 && tg5.mid_p_cpus == 5 &&
+              has_exact_cpus(tg5.e_mask, {0, 1}) &&
+              has_exact_cpus(tg5.mid_p_mask, {2, 3, 4, 5, 6}) &&
+              has_exact_cpus(tg5.prime_mask, {7}) &&
+              has_exact_cpus(tg5.no_prime_mask, {0, 1, 2, 3, 4, 5, 6}),
+          "Tensor G5 2+5+1 classifies prime cpu 7 and no_prime 0-6");
+
+    // 2-cluster SoC leaves prime_cpus == 0 and no_prime_mask == all_mask.
+    const cpu_topo::Policy two[] = {
+        make_policy(1800000, "0-3"),
+        make_policy(2800000, "4-7"),
+    };
+    const cpu_topo::Info t2 = cpu_topo::classify(8, two, 2);
+    check(t2.prime_cpus == 0 && has_exact_cpus(t2.no_prime_mask, {0, 1, 2, 3, 4, 5, 6, 7}),
+          "2-cluster SoC keeps prime_cpus == 0 and full no_prime_mask");
+  }
+
   printf("cputopotest: %s\n", failures == 0 ? "PASS" : "FAIL");
   return failures == 0 ? 0 : 1;
 }
