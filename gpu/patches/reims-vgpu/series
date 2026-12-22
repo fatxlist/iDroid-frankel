@@ -69,3 +69,4 @@ guest-advertise-ASTC-LDR-texture-compression-support.patch
 guest-support-opaque-pointees-and-note-argument-bind.patch
 perf-rt-Waves-12-14-idle-PSO-trim-hot-chunk-trackers.patch
 Allow-registering-external-dma-bufs-for-host-ranges-.patch
+fix-surface_cache-drop-orphaned-Piece-host_writes_do.patch
