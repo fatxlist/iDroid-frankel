@@ -89,3 +89,4 @@ gpu-resolve-real-host-VkDeviceAddress-for-unpinned-b.patch
 guest-advertise-ASTC-LDR-texture-compression-support.patch
 guest-support-opaque-pointees-and-note-argument-bind.patch
 perf-copied-add-2-in-8-hot-chunk-tracker-to-skip-dou.patch
+perf-rt-periodically-trim-idle-PSOs-and-skip-double-.patch
