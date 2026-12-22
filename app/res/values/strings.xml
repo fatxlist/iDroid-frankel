@@ -368,4 +368,11 @@
     <string name="running_text">Kept running in the background, so its notifications and timers go on.</string>
     <string name="light_preview">Light camera preview</string>
     <string name="light_preview_detail">Use up to 1280×960 for preview and video when a separate photo stream is available. Reopen the camera to apply.</string>
+    <string name="settings_color_style">Dynamic color</string>
+    <string name="settings_color_style_detail">Use wallpaper colors (Monet) instead of default green</string>
+    <string name="settings_appearance">Appearance</string>
+    <string name="settings_theme">Theme</string>
+    <string name="settings_theme_system">System</string>
+    <string name="settings_theme_light">Light</string>
+    <string name="settings_theme_dark">Dark</string>
 </resources>

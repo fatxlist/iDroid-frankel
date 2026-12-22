@@ -7,4 +7,11 @@
     <string name="status_precompiling">Компиляция шейдеров…</string>
     <string name="status_precompiling_progress">%1$d / %2$d (%3$d%%)</string>
     <string name="status_precompiling_preparing">Подготовка кэша шейдеров…</string>
+    <string name="settings_color_style">Динамические цвета</string>
+    <string name="settings_color_style_detail">Использовать цвета обоев (Monet) вместо стандартного зелёного</string>
+    <string name="settings_appearance">Оформление</string>
+    <string name="settings_theme">Тема</string>
+    <string name="settings_theme_system">Системная</string>
+    <string name="settings_theme_light">Светлая</string>
+    <string name="settings_theme_dark">Тёмная</string>
 </resources>

@@ -60,7 +60,7 @@ public final class InstallActivity extends Activity {
 
     @Override
     protected void attachBaseContext(android.content.Context base) {
-        super.attachBaseContext(AppLanguage.wrap(base));
+        super.attachBaseContext(ThemePrefs.wrap(AppLanguage.wrap(base)));
     }
 
     @Override

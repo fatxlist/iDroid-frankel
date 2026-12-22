@@ -167,7 +167,7 @@ final class UpdateCheck {
         ScrollView scroll = new ScrollView(a);
         scroll.addView(notes);
 
-        AlertDialog.Builder b = Dialogs.builder(a)
+        Dialogs.Builder b = Dialogs.builder(a)
                 .setTitle(a.getString(r.beta ? R.string.update_title_beta : R.string.update_title, r.version, currentVersion(a)))
                 .setView(scroll);
         if (atLaunch) {

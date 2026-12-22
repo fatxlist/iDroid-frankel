@@ -61,7 +61,7 @@ public final class SettingsActivity extends Activity {
     private ScrollView scroll;
     private TextView updateDetail, logsDetail;
     private final BootDiagnostics diagnostics = new BootDiagnostics();
-    private AlertDialog crashes;
+    private Dialogs.Modal crashes;
     private static final int REQUEST_LAN = 37;
     private static final String LAN = android.Manifest.permission.ACCESS_LOCAL_NETWORK;
     private TextView lanDetail, locationDetail;
@@ -99,7 +99,7 @@ public final class SettingsActivity extends Activity {
 
     @Override
     protected void attachBaseContext(android.content.Context base) {
-        super.attachBaseContext(AppLanguage.wrap(base));
+        super.attachBaseContext(ThemePrefs.wrap(AppLanguage.wrap(base)));
     }
 
     @Override
@@ -384,6 +384,25 @@ public final class SettingsActivity extends Activity {
                         button.post(this::render);
                     });
         }
+        g = group(getString(R.string.settings_appearance));
+        String[] themeNames = {
+            getString(R.string.settings_theme_system),
+            getString(R.string.settings_theme_light),
+            getString(R.string.settings_theme_dark)
+        };
+        row(g, getString(R.string.settings_theme), themeNames[Math.max(0, Math.min(2, ThemePrefs.mode(this)))],
+                v -> ui.choose(getString(R.string.settings_theme), themeNames, ThemePrefs.mode(this), which -> {
+                    ThemePrefs.setMode(this, which);
+                    recreate();
+                }));
+        if (android.os.Build.VERSION.SDK_INT >= 31) {
+            ui.switchRow(g, getString(R.string.settings_color_style),
+                    getString(R.string.settings_color_style_detail), ThemePrefs.monet(this),
+                    (button, checked) -> {
+                        ThemePrefs.setMonet(this, checked);
+                        recreate();
+                    });
+        }
         g = group(null);
         ui.switchRow(g, getString(R.string.settings_performance),
                 getString(R.string.settings_performance_detail), PerformanceOverlay.enabled(this),
@@ -471,7 +490,7 @@ public final class SettingsActivity extends Activity {
         lp.topMargin = dp(12);
         content.addView(edit, lp);
 
-        AlertDialog dialog = Dialogs.builder(this)
+        Dialogs.Modal dialog = Dialogs.builder(this)
                 .setTitle(R.string.settings_serial)
                 .setView(content)
                 .setNegativeButton(android.R.string.cancel, null)
@@ -955,7 +974,7 @@ public final class SettingsActivity extends Activity {
     private void showCrashes() {
         Device device = Device.current(this);
         if (!device.ios() || crashes != null) return;
-        AlertDialog dialog = Dialogs.builder(this).setTitle(R.string.crashes_title)
+        Dialogs.Modal dialog = Dialogs.builder(this).setTitle(R.string.crashes_title)
                 .setMessage(R.string.crashes_reading).setPositiveButton(android.R.string.ok, null).show();
         crashes = dialog;
         dialog.setOnDismissListener(d -> crashes = null);

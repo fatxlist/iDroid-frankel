@@ -71,7 +71,7 @@ public final class SetupActivity extends Activity {
 
     @Override
     protected void attachBaseContext(android.content.Context base) {
-        super.attachBaseContext(AppLanguage.wrap(base));
+        super.attachBaseContext(ThemePrefs.wrap(AppLanguage.wrap(base)));
     }
 
     @Override
@@ -459,7 +459,7 @@ public final class SetupActivity extends Activity {
      * that the stutter that follows is known for the device's and not taken for a bug.
      */
     private void chooseCpu() {
-        android.app.AlertDialog dialog = Dialogs.builder(this)
+        Dialogs.Modal dialog = Dialogs.builder(this)
                 .setTitle(R.string.gpu_cpu_title)
                 .setMessage(words(getText(R.string.gpu_cpu_detail)))
                 .setNegativeButton(android.R.string.cancel, null)
