@@ -5,11 +5,12 @@
 <h1 align="center">iDroid-frankel</h1>
 
 <p align="center">
-  Unmodified iOS on the Google Pixel 10, inside an ordinary app.<br>
+  Run iOS on the Google Pixel 10, inside an ordinary app.<br>
   No root, no flashing, no CPU emulation.
 </p>
 
 <p align="center">
+  <a href="https://github.com/fatxlist/iDroid-frankel/releases/tag/beta">Download beta APK</a> ·
   <a href="KNOWN-ISSUES.md">Known Issues</a> ·
   <a href="https://github.com/fatxlist/iDroid-frankel/issues">Issues</a> ·
   <a href="https://github.com/tiann/iDroid">Upstream iDroid</a>
@@ -37,8 +38,50 @@ Only the following configuration is supported:
 | **Host pages** | 4 KiB |
 | **OS** | Android 17 (SDK 37) |
 | **GPU** | Imagination PowerVR DXT-48-1536 (Vulkan 1.4, system driver) |
-| **Free storage** | 50 GB free (less when using a local IPSW file) |
+| **Free storage** | 50 GB for setup |
 | **Firmware** | iOS 27.2.1 (`24B156`) for iPhone 14 (`iPhone14,7`), ~11 GB, downloaded from Apple's servers during setup (Apple's software, under Apple's license; complying with that license is up to you) |
+
+## Install on Pixel 10
+
+> [!WARNING]
+> This fork and upstream both use `dev.idroid.panel`. Android can update an existing
+> installation only with a compatible signing key and version. If you need to uninstall
+> first, save anything you want to keep. Uninstalling deletes the app's local iOS data.
+
+1. Download **[iDroid-beta.apk](https://github.com/fatxlist/iDroid-frankel/releases/download/beta/iDroid-beta.apk)**
+   and its [checksum](https://github.com/fatxlist/iDroid-frankel/releases/download/beta/iDroid-beta.apk.sha256) from the [beta release](https://github.com/fatxlist/iDroid-frankel/releases/tag/beta).
+2. Open the APK on your Pixel 10 and approve installation, or install it from a computer
+   with USB debugging enabled. For ADB, run these commands in the download directory
+   with only the Pixel connected. Check for a matching checksum and a device status of
+   `device` before running the install command.
+
+```sh
+shasum -a 256 -c iDroid-beta.apk.sha256
+adb devices
+adb install -r iDroid-beta.apk
+```
+
+For a specific commit, open a successful [APK workflow run](https://github.com/fatxlist/iDroid-frankel/actions/workflows/apk.yml)
+while its artifacts are available. Sign in to GitHub and download the `iDroid-<short SHA>`
+artifact. The ZIP contains the APK and its checksum. The beta release may lag behind `main`.
+
+## First boot
+
+Open iDroid and follow the setup guide.
+
+1. **Check device:** verifies processor, kernel, memory, storage, and GPU.
+2. **Allow processes:** lifts Android's child-process ("phantom process") limit in Developer
+   options and allows background running.
+3. **Get firmware:** downloads the required iOS 27.2.1 firmware (~11 GB, resumable) from
+   Apple's servers, or lets you pick a local IPSW file on your phone.
+4. **Prepare & boot:** unpacks and prepares the firmware on the phone (about two minutes), then
+   boots iOS. Allow a few minutes for the first boot.
+   If the Apple logo stays on screen for several minutes, [collect logs](#troubleshooting)
+   before starting another boot.
+
+To return to the iOS Home Screen, use Android's Back button or swipe inward from the
+right edge. If iOS shows Wi-Fi off, try loading a page in Safari. The guest uses
+Android's network connection even when the iOS status bar shows no service.
 
 ## What's different from upstream
 
@@ -56,7 +99,7 @@ Only the following configuration is supported:
 - **Ordinary app, no flashing or root.** Your Android system and data stay untouched. Switching
   away keeps iOS running in the background; force-stopping or uninstalling the app shuts it
   down cleanly.
-- **Native speed.** iOS code runs directly on Pixel 10's ARMv9.2 CPU with no instruction
+- **Native execution.** iOS code runs directly on Pixel 10's ARMv9.2 CPU with no instruction
   translation. After initial setup, iOS boots to the Home Screen in under a minute.
 - **Hardware-accelerated graphics (up to 120 Hz).** Metal runs on Pixel 10's PowerVR
   DXT-48-1536 GPU via Vulkan at up to the screen's refresh rate.
@@ -89,32 +132,32 @@ Android and iPhone both use arm64, so iDroid-frankel replaces only the kernel:
 For technical details, see [docs/architecture.md](docs/architecture.md) and
 [gpu/README.md](gpu/README.md).
 
-## Building and installing
+## Build from source
 
-This fork provides no prebuilt APK releases. Build from source and install over ADB (see
-[docs/building.md](docs/building.md) for toolchains and full details):
+For a local build with hardware rendering, use macOS with Xcode and the iOS SDK.
+Set `ANDROID_HOME` and `ANDROID_NDK` for Android SDK Platform 37 and NDK 29.
+Install the [build tools](docs/building.md) and [GPU prerequisites](gpu/README.md),
+including Go 1.26 or later and the Rust toolchain for `aarch64-linux-android`.
+
+Run from the repository root. Build the components before packaging because
+`build-apk.sh` can produce an APK with missing features if their outputs are absent.
 
 ```sh
+scripts/gpu-sources.sh
+scripts/build-gpu.sh
+scripts/build.sh
+scripts/build-camera.sh
+scripts/build-audio.sh
+scripts/build-dns.sh
+scripts/build-installer.sh
+scripts/build-location.sh
+scripts/build-store.sh
 scripts/build-apk.sh
-ANDROID_SERIAL=<pixel-serial> adb install -r build/apk/idroid.apk
 ```
 
-Set `ANDROID_SERIAL` to your Pixel 10's ADB serial (the scripts default to `emulator-5554`).
-
-> **Package conflict:** This fork still uses the `dev.idroid.panel` package name, so it
-> conflicts with upstream's official app. Uninstall any existing `dev.idroid.panel` build
-> before installing.
-
-Then follow the first-run setup guide in the app:
-
-1. **Check device:** verifies processor, kernel, memory, storage, and GPU.
-2. **Allow processes:** lifts Android's child-process ("phantom process") limit in Developer
-   options and allows background running.
-3. **Get firmware:** downloads the required iOS 27.2.1 firmware (~11 GB, resumable) from
-   Apple's servers, or lets you pick a local IPSW file on your phone.
-4. **Prepare & boot:** unpacks and prepares the firmware on the phone (about two minutes), then
-   boots iOS. The first boot takes a few minutes at the Apple logo; later boots take under a
-   minute and go straight to the Home Screen.
+Check the packaging output for missing components. With the Pixel connected,
+run `adb install -r build/apk/idroid.apk`. If multiple devices are connected,
+set `ANDROID_SERIAL` to the Pixel's serial from `adb devices`.
 
 ## Troubleshooting
 
@@ -122,6 +165,11 @@ Read [KNOWN-ISSUES.md](KNOWN-ISSUES.md) before opening an issue. To share logs f
 long-press the app's icon → **Settings** → **Share logs** right after the problem (before
 reopening the app, as each boot overwrites the log) and attach the ZIP to a
 [bug report](https://github.com/fatxlist/iDroid-frankel/issues/new).
+
+If an app stalls the first time you open it, the PowerVR driver may be compiling
+graphics pipelines. To measure this, bring the iOS Home Screen to the foreground
+and run [`gpu/perf/first-open.sh X Y`](gpu/perf/first-open.sh) with the app icon’s
+Android screen coordinates. The script taps the icon via ADB and reads the GPU log.
 
 ## Documentation
 
