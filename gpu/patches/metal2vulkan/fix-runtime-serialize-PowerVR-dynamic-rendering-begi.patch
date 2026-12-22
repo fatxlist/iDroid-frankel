@@ -1,27 +1,26 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: fatxlist <140213329+fatxlist@users.noreply.github.com>
-Date: Tue, 22 Dec 2026 18:56:34 +0400
+Date: Tue, 22 Dec 2026 23:14:21 +0400
 Subject: [PATCH] fix(runtime): serialize PowerVR dynamic rendering begin
  against command buffer reset
 
 Signed-off-by: fatxlist <140213329+fatxlist@users.noreply.github.com>
 ---
- crates/metal2vulkan-runtime/src/blit/samples.rs |  2 ++
- crates/metal2vulkan-runtime/src/device.rs       | 16 ++++++++++++++++
- crates/metal2vulkan-runtime/src/driver_bugs.rs  |  6 ++++++
- crates/metal2vulkan-runtime/src/floor.rs        |  7 +++++++
- crates/metal2vulkan-runtime/src/pass.rs         | 17 +++++++++--------
- crates/metal2vulkan-runtime/src/reaper.rs       |  1 +
- crates/metal2vulkan-runtime/src/record.rs       |  2 ++
- .../metal2vulkan-runtime/src/render_encoder.rs  | 14 +++++++++-----
- .../src/tests/driver_bugs.rs                    |  6 ++++++
- 9 files changed, 58 insertions(+), 13 deletions(-)
+ .../metal2vulkan-runtime/src/blit/samples.rs  |  2 ++
+ crates/metal2vulkan-runtime/src/device.rs     | 16 +++++++++++++
+ .../metal2vulkan-runtime/src/driver_bugs.rs   |  6 +++++
+ crates/metal2vulkan-runtime/src/floor.rs      |  7 ++++++
+ crates/metal2vulkan-runtime/src/pass.rs       | 23 ++++++++++---------
+ crates/metal2vulkan-runtime/src/reaper.rs     |  5 +++-
+ .../src/render_encoder.rs                     | 18 +++++++++------
+ .../src/tests/driver_bugs.rs                  |  1 +
+ 8 files changed, 59 insertions(+), 19 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/blit/samples.rs b/crates/metal2vulkan-runtime/src/blit/samples.rs
-index aa103f063f094ea966dd6e6f0fea57cf4e99c842..fdf23531753348a27b330b6c08819c895a405b0c 100644
+index d2206fdbddc1dcf9535ee6df2d5790f67a6f9d4c..bb8a7b494481295f2c875d946bf6499d73ecfb62 100644
 --- a/crates/metal2vulkan-runtime/src/blit/samples.rs
 +++ b/crates/metal2vulkan-runtime/src/blit/samples.rs
-@@ -448,7 +448,9 @@ impl BlitCommandEncoder {
+@@ -456,7 +456,9 @@ impl BlitCommandEncoder {
                              .memory_barriers(&earlier)
                              .image_memory_barriers(&away),
                      );
@@ -32,13 +31,13 @@ index aa103f063f094ea966dd6e6f0fea57cf4e99c842..fdf23531753348a27b330b6c08819c89
                      // A program's later draw binds its own pipeline again.
                      building.own_graphics_bound(pipeline);
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
-index ebd9022b85f4574fb3529efbbe9529073116db99..9ad9f17087466f8cf89fa00c9b1b2aa6d79fd153 100644
+index 57a4c40751f38f0cd969dc70c1054fb279b97896..b06a9c4d7264d4a0eeea2b26a0020e21fe82ef17 100644
 --- a/crates/metal2vulkan-runtime/src/device.rs
 +++ b/crates/metal2vulkan-runtime/src/device.rs
-@@ -286,6 +286,12 @@ pub(crate) struct Core {
+@@ -285,6 +285,12 @@ pub(crate) struct Core {
+     /// Whether the device needs the Adreno 840 FlexRender two-subpass own-inputs workaround
+     /// (`VK_DRIVER_ID_QUALCOMM_PROPRIETARY`).
      pub(crate) adreno_two_subpasses: bool,
-     /// Whether combined depth/stencil attachments must not mix `STORE` with `DONT_CARE`.
-     pub(crate) symmetric_depth_stencil_store: bool,
 +    /// Whether `vkCmdBeginRendering` must be serialized against `vkResetCommandBuffer` /
 +    /// `vkDestroyCommandPool` (`DriverBug::DynamicRenderingResetRace`, PowerVR DDK 26.1).
 +    pub(crate) serialize_dynamic_rendering_reset: bool,
@@ -48,17 +47,17 @@ index ebd9022b85f4574fb3529efbbe9529073116db99..9ad9f17087466f8cf89fa00c9b1b2aa6
      /// Whether a command buffer binds sets 1 and 2 again before a draw or a dispatch recorded
      /// after one of their elements was written (`Arrays::writes`): on Qualcomm's driver
      /// (`VK_DRIVER_ID_QUALCOMM_PROPRIETARY`), whose commands read an update-after-bind set as it
-@@ -1352,6 +1358,9 @@ impl Device {
+@@ -1378,6 +1384,9 @@ impl Device {
+             lazily_allocated,
+             unified_memory,
              adreno_two_subpasses,
-             symmetric_depth_stencil_store: (capabilities.driver_bugs)
-                 .contains(&floor::DriverBug::CombinedDepthStencilAsymmetricStore),
 +            serialize_dynamic_rendering_reset: (capabilities.driver_bugs)
 +                .contains(&floor::DriverBug::DynamicRenderingResetRace),
 +            dynamic_rendering_reset: Mutex::new(()),
              rebinds_arrays,
+             adreno_drain_compute_bda,
              counters,
-             ticks,
-@@ -2403,6 +2412,13 @@ pub(crate) struct EncoderLimits {
+@@ -2442,6 +2451,13 @@ pub(crate) struct EncoderLimits {
  }
  
  impl Core {
@@ -69,16 +68,16 @@ index ebd9022b85f4574fb3529efbbe9529073116db99..9ad9f17087466f8cf89fa00c9b1b2aa6
 +            .then(|| lock(&self.dynamic_rendering_reset))
 +    }
 +
-     /// The home layout of an image whose use's own layout is `wanted`: the general layout where
-     /// device creation enabled unified image layouts ([`unified_layouts`](Self::unified_layouts)),
-     /// in which every use of the image is as fast as in its own (Vulkan's `unifiedImageLayouts`);
+     /// Lowering and attachment tracking must choose the same source for a colour.
+     pub(crate) fn tile_reads(&self, samples: u32) -> bool {
+         self.tile_image_color_read && (samples == 1 || !self.avoid_multisample_tile_read)
 diff --git a/crates/metal2vulkan-runtime/src/driver_bugs.rs b/crates/metal2vulkan-runtime/src/driver_bugs.rs
-index 9efc550bbb8c57b5240c75b2e8e13ed97a804a46..a936eadd39f2265120fc4f7cb56dda0c55c6b152 100644
+index 455415bb6452417ba703e3fd4014398ec30fa1af..04491dfd28ff15dc97f9ed6831631de2d0593863 100644
 --- a/crates/metal2vulkan-runtime/src/driver_bugs.rs
 +++ b/crates/metal2vulkan-runtime/src/driver_bugs.rs
-@@ -87,6 +87,12 @@ const ROWS: &[Row] = rows! {
-         versions: 0..,
-         repro: "https://github.com/flutter/flutter/issues/194034",
+@@ -73,6 +73,12 @@ const ROWS: &[Row] = rows! {
+         repro: "https://github.com/tiann/iDroid/pull/4083",
+         dies: "multisample_tile_read_bug_range",
      },
 +    DriverBug {
 +        bug: DriverBug::DynamicRenderingResetRace,
@@ -86,17 +85,17 @@ index 9efc550bbb8c57b5240c75b2e8e13ed97a804a46..a936eadd39f2265120fc4f7cb56dda0c
 +        versions: 0..,
 +        repro: "PowerVR DDK 26.1 FreeSubCommandList+0x41c SIGSEGV racing vkCmdBeginRendering DynamicFramebufferCacheInsert",
 +    },
- };
- 
- /// The bugs of the rows that apply to a driver of ID `driver` at version `version`, in the table's
+     // AMD's open-source driver (AMDVLK): a `VkPipeline` linked from graphics pipeline libraries
+     // writes the colour of the fragments its fragment shader demoted where the shader needs the
+     // quad (a derivative, an interpolation at an offset) and a neighbour in the quad lives, and a
 diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
-index d71b1a0887c262cf952b05c0eb2a17916c9ab323..5a29465a377f5ee7cbd499a163930673392ef47c 100644
+index 23ea650f45e3cdd9f5e510953dcfb3ef45208b64..a17aa1fbfa44feba2acd78154584e62e92797d45 100644
 --- a/crates/metal2vulkan-runtime/src/floor.rs
 +++ b/crates/metal2vulkan-runtime/src/floor.rs
-@@ -1594,6 +1594,13 @@ pub enum DriverBug {
-     /// attachment can trigger `SetupZLSState` / `CmdBeginRenderPass2` failures (Flutter #194034,
-     /// #193804, #197571). Promote `DONT_CARE` to `STORE` when the sibling aspect is `STORE`.
-     CombinedDepthStencilAsymmetricStore,
+@@ -1368,6 +1368,13 @@ pub enum DriverBug {
+     /// The driver aborts compiling a per-sample colour tile read. Keep single-sample
+     /// tile reads and use the attachment feedback path on multisampled passes.
+     MultisampleTileRead,
 +    /// On Imagination's PowerVR driver (DDK 26.1), `FreeSubCommandList` (called by
 +    /// `vkResetCommandBuffer` and `vkDestroyCommandPool`) decrements the dynamic render state's
 +    /// `ui32RefCount` and dereferences `[psHashEntry]` without holding the device dynamic render
@@ -108,10 +107,10 @@ index d71b1a0887c262cf952b05c0eb2a17916c9ab323..5a29465a377f5ee7cbd499a163930673
  
  /// No Metal counterpart: one item of the floor that a device lacks.
 diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
-index 7e5c113c49fa7d6fa636c68f12448924982114b2..9921db6af8b20306c410866807c987ba6b62e0aa 100644
+index 44e1ba4bc2fe1b9bdf2c70974adc8de0215ac1b0..ab41e62cb48ebfe7dcf5089036c4f2a793acbc1f 100644
 --- a/crates/metal2vulkan-runtime/src/pass.rs
 +++ b/crates/metal2vulkan-runtime/src/pass.rs
-@@ -1416,19 +1416,19 @@ impl Pass {
+@@ -1303,19 +1303,19 @@ impl Pass {
      /// retires; each attachment is in the layout the pass renders it in.
      pub(crate) unsafe fn begin(
          &self,
@@ -134,7 +133,28 @@ index 7e5c113c49fa7d6fa636c68f12448924982114b2..9921db6af8b20306c410866807c987ba
                  command,
                  resumed,
                  vk::RenderingFlags::empty(),
-@@ -1466,13 +1466,13 @@ impl Pass {
+@@ -1353,17 +1353,17 @@ impl Pass {
+     /// As [`begin`](Self::begin). The rendering must end without interruption.
+     pub(crate) unsafe fn begin_inline_discard(
+         &self,
+-        device: &ash::Device,
++        core: &Core,
+         command: vk::CommandBuffer,
+     ) -> DiscardMask {
+         if let Some(objects) = &self.objects {
+             // SAFETY: as the caller states.
+-            return unsafe { objects.begin_inline_discard(device, command, self) };
++            return unsafe { objects.begin_inline_discard(&core.device, command, self) };
+         }
+         // SAFETY: as the caller states.
+         unsafe {
+             self.begin_dynamic(
+-                device,
++                core,
+                 command,
+                 false,
+                 vk::RenderingFlags::empty(),
+@@ -1382,13 +1382,13 @@ impl Pass {
      /// As [`begin`](Self::begin). Only execute a secondary recorded with this pass's inheritance.
      pub(crate) unsafe fn begin_secondary(
          &self,
@@ -150,7 +170,7 @@ index 7e5c113c49fa7d6fa636c68f12448924982114b2..9921db6af8b20306c410866807c987ba
          }
          let mask = if final_store {
              self.discard
-@@ -1482,7 +1482,7 @@ impl Pass {
+@@ -1398,7 +1398,7 @@ impl Pass {
          // SAFETY: as the caller states.
          unsafe {
              self.begin_dynamic(
@@ -159,7 +179,7 @@ index 7e5c113c49fa7d6fa636c68f12448924982114b2..9921db6af8b20306c410866807c987ba
                  command,
                  false,
                  vk::RenderingFlags::CONTENTS_SECONDARY_COMMAND_BUFFERS,
-@@ -1511,7 +1511,7 @@ impl Pass {
+@@ -1427,7 +1427,7 @@ impl Pass {
  
      unsafe fn begin_dynamic(
          &self,
@@ -168,7 +188,7 @@ index 7e5c113c49fa7d6fa636c68f12448924982114b2..9921db6af8b20306c410866807c987ba
          command: vk::CommandBuffer,
          resumed: bool,
          flags: vk::RenderingFlags,
-@@ -1570,7 +1570,8 @@ impl Pass {
+@@ -1501,7 +1501,8 @@ impl Pass {
          // resolve is a view of one level and the pass's layers of its image, at most the device's
          // `maxFramebufferLayers` (`Pass::check`), and a depth and a stencil attachment both set are
          // one view.
@@ -179,42 +199,26 @@ index 7e5c113c49fa7d6fa636c68f12448924982114b2..9921db6af8b20306c410866807c987ba
  
      /// Ends the pass's rendering in `command`: `vkCmdEndRendering`, or `vkCmdEndRenderPass2` of a
 diff --git a/crates/metal2vulkan-runtime/src/reaper.rs b/crates/metal2vulkan-runtime/src/reaper.rs
-index ff79f98c40398c6a11460ac84986261fd09b2038..c1092981095555201a22c573684f877bf6f370c8 100644
+index 8e3547fa7701f942271d1ca99411120f2ae7e989..4fae94894884563faf6fdbe57a1e318df58e5e4a 100644
 --- a/crates/metal2vulkan-runtime/src/reaper.rs
 +++ b/crates/metal2vulkan-runtime/src/reaper.rs
-@@ -288,6 +288,7 @@ pub(crate) fn free(core: &Core, object: Free) {
+@@ -274,7 +274,10 @@ pub(crate) fn free(core: &Core, object: Free) {
+             core.counters.fall(Gauge::Events);
          }
-         Free::CommandPool(pool) => {
-             let _guard = lock(&core.submit_calls.driver_memory);
+         // SAFETY: no command buffer of the pool is pending: its work retired, or never ran.
+-        Free::CommandPool(pool) => unsafe { device.destroy_command_pool(pool, None) },
++        Free::CommandPool(pool) => {
 +            let _dyn_guard = core.dynamic_rendering_guard();
-             // SAFETY: no command buffer of the pool is pending: its work retired, or never ran.
-             unsafe { device.destroy_command_pool(pool, None) };
-         }
-diff --git a/crates/metal2vulkan-runtime/src/record.rs b/crates/metal2vulkan-runtime/src/record.rs
-index 44b44274d47a9329497d6c8d6fa321147e899306..5b5f5dbc4aaf56e685e2b611d3cc6cea9a7ef884 100644
---- a/crates/metal2vulkan-runtime/src/record.rs
-+++ b/crates/metal2vulkan-runtime/src/record.rs
-@@ -460,6 +460,7 @@ impl Recorders {
-         // The mobile driver can still be building another kick on this device.
-         // Exclude resets from that host call, never from GPU execution.
-         let guard = lock(&core.submit_calls.driver_memory);
-+        let dyn_guard = core.dynamic_rendering_guard();
-         let reset = recorder.buffers[..recorder.used]
-             .iter()
-             .chain(&recorder.secondary[..recorder.secondary_used])
-@@ -468,6 +469,7 @@ impl Recorders {
-                 // All submissions are retired. On error discard the entire pool.
-                 unsafe { core.device.reset_command_buffer(buffer, flags) }
-             });
-+        drop(dyn_guard);
-         drop(guard);
-         recorder.used = 0;
-         recorder.secondary_used = 0;
++            unsafe { device.destroy_command_pool(pool, None) };
++        }
+         Free::Pipeline(pipeline) => {
+             // SAFETY: every command buffer that used it retired: each kept its state until then.
+             unsafe { device.destroy_pipeline(pipeline, None) };
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index 460adcc43b91b19ec858a73cf6e28cd009b67653..6de709d44652dc42a5150eb90b2868b326682087 100644
+index fe2d9bd6d67d3d38378dc5aa0921f47ae5e78310..bf1ab5c53b3a6d2226db94131a164544699e566f 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
-@@ -1827,7 +1827,9 @@ unsafe fn record_ycbcr_rendering(
+@@ -1871,7 +1871,9 @@ unsafe fn record_ycbcr_rendering(
      let Some((pipeline, block)) = draw else {
          // SAFETY: as the caller states. The attachment's load clears it.
          unsafe {
@@ -224,7 +228,7 @@ index 460adcc43b91b19ec858a73cf6e28cd009b67653..6de709d44652dc42a5150eb90b2868b3
              device.cmd_end_rendering(command);
          }
          return;
-@@ -1838,7 +1840,9 @@ unsafe fn record_ycbcr_rendering(
+@@ -1882,7 +1884,9 @@ unsafe fn record_ycbcr_rendering(
      // SAFETY: the caller's contract; the pipeline is of the device's layout (set 2's where it
      // reads set 2, which agrees with it up to set 1), its viewport and scissor dynamic.
      unsafe {
@@ -234,16 +238,34 @@ index 460adcc43b91b19ec858a73cf6e28cd009b67653..6de709d44652dc42a5150eb90b2868b3
          // Set 1 at the command buffer's first graphics pipeline, as a draw binds it.
          if first {
              device.cmd_bind_descriptor_sets(
-@@ -6947,7 +6951,7 @@ impl RenderCommandEncoder {
-         // left so, and keeps each attachment's texture until it retires; each attachment, and
-         // each stand-in, is in the layout the pass names, the begin's first barrier or a move to
-         // the feedback layout having moved it.
--        unsafe { self.pass.begin(&self.core.device, self.command, false) };
-+        unsafe { self.pass.begin(&self.core, self.command, false) };
+@@ -6834,7 +6838,7 @@ impl RenderCommandEncoder {
+             // left so, and keeps each attachment's texture until it retires; each attachment, and
+             // each stand-in, is in the layout the pass names, the begin's first barrier or a move
+             // to the feedback layout having moved it.
+-            unsafe { self.pass.begin(&self.core.device, self.command, false) };
++            unsafe { self.pass.begin(&self.core, self.command, false) };
+         }
          // Its load writes what it clears or does not care for.
          if self.pass.loads_write() {
+@@ -6855,7 +6859,7 @@ impl RenderCommandEncoder {
+             // SAFETY: the primary is outside any rendering and ends immediately after this.
+             let mask = unsafe {
+                 self.pass
+-                    .begin_inline_discard(&self.core.device, self.command)
++                    .begin_inline_discard(&self.core, self.command)
+             };
+             if let Some(trace) = self
+                 .building
+@@ -6866,7 +6870,7 @@ impl RenderCommandEncoder {
+             }
+         } else {
+             // SAFETY: as in `rendering`.
+-            unsafe { self.pass.begin(&self.core.device, self.command, false) };
++            unsafe { self.pass.begin(&self.core, self.command, false) };
+         }
+         if self.pass.loads_write() {
              self.written_again();
-@@ -7005,7 +7009,7 @@ impl RenderCommandEncoder {
+@@ -6932,7 +6936,7 @@ impl RenderCommandEncoder {
              // retirement.
              let mask = unsafe {
                  let mask = self.pass.begin_secondary(
@@ -252,7 +274,7 @@ index 460adcc43b91b19ec858a73cf6e28cd009b67653..6de709d44652dc42a5150eb90b2868b3
                      primary,
                      finished && matches!(deferred, Deferred::MayDiscard),
                  );
-@@ -7017,7 +7021,7 @@ impl RenderCommandEncoder {
+@@ -6944,7 +6948,7 @@ impl RenderCommandEncoder {
              }
          } else {
              // SAFETY: same as begin. Keep subsequent recording valid. Commit will fail.
@@ -261,7 +283,7 @@ index 460adcc43b91b19ec858a73cf6e28cd009b67653..6de709d44652dc42a5150eb90b2868b3
          }
          self.inputs_bound = false;
          self.dirty = ALL;
-@@ -7078,7 +7082,7 @@ impl RenderCommandEncoder {
+@@ -7008,7 +7012,7 @@ impl RenderCommandEncoder {
          // SAFETY: the command buffer records outside any rendering and keeps each attachment's
          // texture until it retires; every attachment remains in its general layout and all writes
          // from the single-subpass prefix are ordered by the barrier above.
@@ -270,7 +292,7 @@ index 460adcc43b91b19ec858a73cf6e28cd009b67653..6de709d44652dc42a5150eb90b2868b3
          self.drew = false;
          self.owed = false;
          self.pixel_owed = false;
-@@ -7166,7 +7170,7 @@ impl RenderCommandEncoder {
+@@ -7100,7 +7104,7 @@ impl RenderCommandEncoder {
          // texture until it retires; each attachment stays in the layout the pass renders it in,
          // and what `record` recorded orders itself after the rendering and before the next by
          // barriers of its own.
@@ -278,35 +300,16 @@ index 460adcc43b91b19ec858a73cf6e28cd009b67653..6de709d44652dc42a5150eb90b2868b3
 +        unsafe { self.pass.begin(core, self.command, true) };
          self.wrote = false;
          self.in_place_first_pending = true;
-         self.inputs_bound = false;
+         self.in_place_unflagged = false;
 diff --git a/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs b/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
-index b3ab30cd1386b4141222b626d5fb871cd9ca15bd..79b304ecb4d19dad78b6d3e20468845445afa325 100644
+index a80c3e92766dd48c605334825d74bbbdb760948d..a0f8f1ebe163ef5eecaced9236c045b1244ca82b 100644
 --- a/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
-@@ -82,6 +82,7 @@ fn every_device_of_the_cfgs_kind_holds_its_drivers_rows() {
-             &[
-                 DriverBug::TileImageMultisampledReads,
-                 DriverBug::CombinedDepthStencilAsymmetricStore,
-+                DriverBug::DynamicRenderingResetRace,
-             ]
-         } else {
-             &[]
-@@ -110,6 +111,7 @@ fn powervr_tile_image_multisampled_reads_bug() {
-             [
-                 DriverBug::TileImageMultisampledReads,
-                 DriverBug::CombinedDepthStencilAsymmetricStore,
-+                DriverBug::DynamicRenderingResetRace,
-             ],
-             "PowerVR at {version:#x}"
-         );
-@@ -120,6 +122,10 @@ fn powervr_tile_image_multisampled_reads_bug() {
-                 driver == powervr || !bugs.contains(&DriverBug::TileImageMultisampledReads),
-                 "driver ID {id} at {version:#x}: {bugs:?}"
-             );
-+            assert!(
-+                driver == powervr || !bugs.contains(&DriverBug::DynamicRenderingResetRace),
-+                "driver ID {id} at {version:#x}: {bugs:?}"
-+            );
+@@ -48,6 +48,7 @@ fn rows_of(driver: vk::DriverId) -> &'static [DriverBug] {
          }
+         vk::DriverId::MESA_RADV => &[DriverBug::LinearPlanePitch],
+         vk::DriverId::MESA_PANVK => &[DriverBug::OptimalColorAfbc],
++        vk::DriverId::IMAGINATION_PROPRIETARY => &[DriverBug::DynamicRenderingResetRace],
+         _ => &[],
      }
  }

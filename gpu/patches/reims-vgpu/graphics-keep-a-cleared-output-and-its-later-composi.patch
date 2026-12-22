@@ -8,16 +8,17 @@ A pass can clear a shared destination before rendering the scene offscreen. On a
 
 Upstream-Status: Pending
 Signed-off-by: Yukishiro <96473528+XOyukishiroOX@users.noreply.github.com>
+Signed-off-by: fatxlist <140213329+fatxlist@users.noreply.github.com>
 ---
  .../reims-vgpu/src/graphics/decode/cmdbuf.rs  | 68 ++++++++++++++++++-
  1 file changed, 67 insertions(+), 1 deletion(-)
 
 diff --git a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
-index 54d9324e3b5992dfb76ca6ea9ad8c66a63754c99..66eb419f8fff5f6d07b2c9deba18587e5bc20b00 100644
+index afaa7fc52f6665e7f67fd802d9b931813c20419a..413a67d91db128bca53665caa7615510f9458946 100644
 --- a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
 +++ b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
-@@ -1397,6 +1397,38 @@ fn names_order(ops: &[u8]) -> bool {
-     take(ops).order.is_some()
+@@ -1413,6 +1413,38 @@ fn names_order(ops: &[u8]) -> bool {
+     take(ops, |_| false).order.is_some()
  }
  
 +/// A frame may clear its output before rendering an intermediate scene and load
@@ -55,7 +56,7 @@ index 54d9324e3b5992dfb76ca6ea9ad8c66a63754c99..66eb419f8fff5f6d07b2c9deba18587e
  /// Each op of the op stream `ops`, in stream order: its tag and its body, read in place. It stops
  /// at an op it cannot step past, as the walk does.
  pub(super) fn op_bodies(mut ops: &[u8]) -> impl Iterator<Item = (u16, &[u8])> {
-@@ -2527,7 +2559,7 @@ impl<P: Platform> GraphicsDecoder<P> {
+@@ -2534,7 +2566,7 @@ impl<P: Platform> GraphicsDecoder<P> {
          }
          // Committed in parts as it is walked, where it may be ([`super::split`]): a buffer of a
          // context whose walk is not ordered, that waits for no event and is behind none that does.
@@ -64,7 +65,7 @@ index 54d9324e3b5992dfb76ca6ea9ad8c66a63754c99..66eb419f8fff5f6d07b2c9deba18587e
              .then_some(self.context)
              .flatten()
              .map(|context| Splitting {
-@@ -5565,6 +5597,40 @@ mod tests {
+@@ -5582,6 +5614,40 @@ mod tests {
          (p, dec)
      }
  

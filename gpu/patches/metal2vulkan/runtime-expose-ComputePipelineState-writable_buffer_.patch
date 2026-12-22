@@ -9,10 +9,10 @@ Signed-off-by: fatxlist <140213329+fatxlist@users.noreply.github.com>
  1 file changed, 16 insertions(+)
 
 diff --git a/crates/metal2vulkan-runtime/src/pipeline.rs b/crates/metal2vulkan-runtime/src/pipeline.rs
-index d15a828fef59a9139e58bb22a6dde93cec0dc947..ea141ca509b3c19944c48180acfa07d98540917e 100644
+index 9093c5fdaf391f36da80149665d2b2ab77aa9d1a..027f9e6c87e49900e935cfb3f3ea0239db370e8a 100644
 --- a/crates/metal2vulkan-runtime/src/pipeline.rs
 +++ b/crates/metal2vulkan-runtime/src/pipeline.rs
-@@ -2452,6 +2452,22 @@ impl ComputePipelineState {
+@@ -2528,6 +2528,22 @@ impl ComputePipelineState {
          }
      }
  

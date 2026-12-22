@@ -10,10 +10,10 @@ Signed-off-by: fatxlist <140213329+fatxlist@users.noreply.github.com>
  1 file changed, 1 insertion(+), 1 deletion(-)
 
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/render.rs b/crates/reims-vgpu-vulkan/src/rt_platform/render.rs
-index 4a100cdbd4672982c92783370a7ad64f96bab5e6..06c2c6cc5303f04ce12a41c9ba0d1d43843352df 100644
+index 2bf0b11e70c7b5eb28ce9ce5e3a7b619f13a4205..bfa04de9c5a150b893a93b89d9d526decdbd354b 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/render.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform/render.rs
-@@ -607,10 +607,10 @@ impl RtRenderEncoder {
+@@ -609,10 +609,10 @@ impl RtRenderEncoder {
              | RenderCmd::DispatchThreadsPerTileInRegion { .. }
              | RenderCmd::DispatchThreadsPerTileInRegionIndex { .. }
              | RenderCmd::SetPointSize { .. }

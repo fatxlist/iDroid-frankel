@@ -27,6 +27,7 @@ Weather animated backgrounds):
 
 Upstream-Status: Pending
 Signed-off-by: Ádám Hidegkuti <adam.hidegkuti@gmail.com>
+Signed-off-by: fatxlist <140213329+fatxlist@users.noreply.github.com>
 ---
  guest/bundle/src/RgfxPipelineReflection.mm   | 17 ++++++++++++++---
  guest/bundle/src/RgfxPipelineReflectionOf.mm |  5 +++++

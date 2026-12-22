@@ -7,6 +7,7 @@ Invalidate the index when the answers or their recency change, including memory-
 
 Upstream-Status: Pending
 Signed-off-by: Codex <codex@openai.com>
+Signed-off-by: fatxlist <140213329+fatxlist@users.noreply.github.com>
 ---
  crates/reims-vgpu/src/graphics/answers.rs | 41 ++++++++++++++++++-----
  1 file changed, 33 insertions(+), 8 deletions(-)

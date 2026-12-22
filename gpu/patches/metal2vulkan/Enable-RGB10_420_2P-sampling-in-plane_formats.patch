@@ -12,6 +12,7 @@ refused instead of using R8_UNORM/R8G8_UNORM load/store pipelines.
 
 Upstream-Status: Pending
 Signed-off-by: matczaak <pomaranczowedelicje@gmail.com>
+Signed-off-by: fatxlist <140213329+fatxlist@users.noreply.github.com>
 ---
  crates/metal2vulkan/src/metal/format/planes.rs | 2 +-
  1 file changed, 1 insertion(+), 1 deletion(-)

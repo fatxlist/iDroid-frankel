@@ -1,0 +1,443 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fatxlist <140213329+fatxlist@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 23:14:20 +0400
+Subject: [PATCH] perf(rt): Waves 12-14 idle PSO trim, hot-chunk trackers,
+ unbased NEON copy_in, subword store
+
+Signed-off-by: fatxlist <140213329+fatxlist@users.noreply.github.com>
+---
+ .../src/rt_platform/copied.rs                 | 240 +++++++++++++++---
+ .../src/rt_platform/device.rs                 |  18 +-
+ .../src/rt_platform/gauge_log.rs              |  25 ++
+ 3 files changed, 244 insertions(+), 39 deletions(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
+index bccccab539a90de9fcc8bafadda75dc3220d070c..dc08f4880dca013c2a8d19718f3b8e748f9eebaa 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
+@@ -1895,6 +1895,10 @@ mod base {
+         given: Box<[bool]>,
+         /// How many chunks were given theirs.
+         made: usize,
++        /// Rolling 8-sync history per chunk for CPU->GPU `copy_in` (2-in-8 promotes to hot).
++        hot_hist: Box<[u8]>,
++        /// Rolling 8-merge history per chunk for GPU->CPU `merge_back` (2-in-8 promotes to hot).
++        gpu_hot_hist: Box<[u8]>,
+     }
+ 
+     impl Base {
+@@ -1911,10 +1915,18 @@ mod base {
+             let mut given = Vec::new();
+             given.try_reserve_exact(chunks).ok()?;
+             given.resize(chunks, false);
++            let mut hot_hist = Vec::new();
++            hot_hist.try_reserve_exact(chunks).ok()?;
++            hot_hist.resize(chunks, 0);
++            let mut gpu_hot_hist = Vec::new();
++            gpu_hot_hist.try_reserve_exact(chunks).ok()?;
++            gpu_hot_hist.resize(chunks, 0);
+             Some(Base {
+                 words: words.into_boxed_slice(),
+                 given: given.into_boxed_slice(),
+                 made: 0,
++                hot_hist: hot_hist.into_boxed_slice(),
++                gpu_hot_hist: gpu_hot_hist.into_boxed_slice(),
+             })
+         }
+ 
+@@ -1934,6 +1946,31 @@ mod base {
+             self.given.get(chunk) == Some(&true)
+         }
+ 
++        /// True when `chunk` changed in at least 2 of its last 8 CPU->GPU syncs.
++        pub(super) fn is_hot(&self, chunk: usize) -> bool {
++            self.hot_hist.get(chunk).is_some_and(|h| h.count_ones() >= 2)
++        }
++
++        /// Records whether `chunk` changed during a CPU->GPU sync.
++        pub(super) fn note_sync(&mut self, chunk: usize, changed: bool) {
++            if let Some(h) = self.hot_hist.get_mut(chunk) {
++                *h = (*h << 1) | u8::from(changed);
++            }
++        }
++
++        /// True when `chunk` changed in at least 2 of its last 8 GPU->CPU merges.
++        #[allow(dead_code)]
++        pub(super) fn is_gpu_hot(&self, chunk: usize) -> bool {
++            self.gpu_hot_hist.get(chunk).is_some_and(|h| h.count_ones() >= 2)
++        }
++
++        /// Records whether `chunk` changed during a GPU->CPU merge_back.
++        pub(super) fn note_merge(&mut self, chunk: usize, changed: bool) {
++            if let Some(h) = self.gpu_hot_hist.get_mut(chunk) {
++                *h = (*h << 1) | u8::from(changed);
++            }
++        }
++
+         /// `chunk`'s base, where it was given one.
+         pub(super) fn of(&mut self, chunk: usize) -> Option<&mut [u64; WORDS]> {
+             if !self.is_given(chunk) {
+@@ -2124,6 +2161,7 @@ impl Copied {
+             // SAFETY: the chunk lies in the pages and in their copy, both live for the sync.
+             let home = unsafe { self.home.as_ptr().add(at) };
+             let copy = unsafe { self.copy.as_ptr().add(at) };
++            let is_hot = base.is_hot(chunk);
+             let saved = base.of(chunk);
+             // Until the first writable use the copy itself holds the agreed bytes.
+             // Compare in place before taking a 4 KiB snapshot for the slow path.
+@@ -2132,14 +2170,15 @@ impl Copied {
+                 .map_or(copy.cast_const(), |words| words.as_ptr().cast());
+             // SAFETY: both ranges hold CHUNK readable bytes. The baseline lock spans the
+             // comparison and a first writable use always takes its snapshot below.
+-            if !give && unsafe { chunk_matches(home, baseline) } {
++            if !give && !is_hot && unsafe { chunk_matches(home, baseline) } {
++                base.note_sync(chunk, false);
+                 continue;
+             }
+-            // Re-read changed chunks and retain the exact snapshot used for first writes.
+-            // SAFETY: the chunk lies in the pages.
+-            unsafe { read_chunk(home, &mut now) };
+             let before = written;
+             if let Some(was) = saved {
++                // Re-read changed chunks and retain the exact snapshot used for first writes.
++                // SAFETY: the chunk lies in the pages.
++                unsafe { read_chunk(home, &mut now) };
+                 // SAFETY: `now` and `was` are both `CHUNK`-byte 8-aligned quiescent slices.
+                 if let Some(start) = unsafe {
+                     first_diff_words(now.as_ptr().cast::<u8>(), was.as_ptr().cast::<u8>())
+@@ -2154,31 +2193,25 @@ impl Copied {
+                         }
+                     }
+                 }
++            } else if !give {
++                // No base means no in-flight GPU writer targets this chunk.
++                // SAFETY: both mappings cover the full chunk and `copy` is 8-aligned.
++                written += unsafe { copy_in_unbased_chunk(home, copy) };
+             } else {
+-                // No in-flight GPU writer targets a chunk without a baseline.
+-                let copy_at = copy;
+-                // SAFETY: `now` is local and `copy_at` is quiescent, both `CHUNK`-byte 8-aligned.
+-                if let Some(start) = unsafe { first_diff_words(now.as_ptr().cast::<u8>(), copy_at) }
+-                {
+-                    for (i, &word) in now.iter().enumerate().skip(start) {
+-                        // SAFETY: `8 * i` lies within the chunk in `self.copy`, 8-aligned.
+-                        let was = unsafe { copy_at.add(8 * i).cast::<u64>().read() };
+-                        if word != was {
+-                            // SAFETY: as above.
+-                            written += unsafe { store(copy_at.add(8 * i), word, was, None) };
+-                        }
++                // Read once so the bytes copied in match the first writable baseline.
++                // SAFETY: the chunk lies in the pages.
++                unsafe { read_chunk(home, &mut now) };
++                // SAFETY: `now` and `copy` each hold `CHUNK` 8-aligned bytes.
++                written += unsafe { copy_in_unbased_chunk(now.as_ptr().cast(), copy) };
++                #[cfg(test)]
++                BEFORE_GIVE.with_borrow_mut(|hook| {
++                    if let Some(hook) = hook {
++                        hook(chunk);
+                     }
+-                }
+-                if give {
+-                    #[cfg(test)]
+-                    BEFORE_GIVE.with_borrow_mut(|hook| {
+-                        if let Some(hook) = hook {
+-                            hook(chunk);
+-                        }
+-                    });
+-                    made += usize::from(base.give(chunk, &now));
+-                }
++                });
++                made += usize::from(base.give(chunk, &now));
+             }
++            base.note_sync(chunk, written != before);
+             if written != before {
+                 runs.add(chunk);
+             }
+@@ -2281,6 +2314,7 @@ impl Copied {
+             // base, so a later merge back of the chunk, at the completion of the work that wrote
+             // it or of the next that can write it, writes it into the pages, as it would a write
+             // that landed just after this merge.
++            let before_chunk = written;
+             if let Some(start) = unsafe { first_diff_words(copy_at, was.as_ptr().cast::<u8>()) } {
+                 for (i, was) in was.iter_mut().enumerate().skip(start) {
+                     // SAFETY: `8 * i` lies within the chunk in `self.copy`.
+@@ -2296,6 +2330,7 @@ impl Copied {
+                     }
+                 }
+             }
++            base.note_merge(chunk, written != before_chunk);
+         }
+         (written, scanned)
+     }
+@@ -2518,29 +2553,160 @@ thread_local! {
+         const { std::cell::RefCell::new(None) };
+ }
+ 
++/// Copies changed bytes of an unbased chunk directly from `src` into `copy`,
++/// returning the exact count of bytes that differed.
++///
++/// # Safety
++///
++/// `src` holds `CHUNK` readable bytes and `copy` holds `CHUNK` readable/writable 8-aligned bytes.
++/// No GPU write or pending CPU-via-rt write may race on `copy`.
++unsafe fn copy_in_unbased_chunk(src: *const u8, copy: *mut u8) -> u64 {
++    #[cfg(target_arch = "aarch64")]
++    {
++        use std::arch::aarch64::{
++            vaddvq_u8, vceqq_u8, veorq_u8, vld1q_u8, vmaxvq_u32, vmvnq_u8, vorrq_u8,
++            vreinterpretq_u32_u8, vshrq_n_u8, vst1q_u8,
++        };
++        const { assert!(CHUNK.is_multiple_of(64)) };
++        let mut written = 0_u64;
++        let mut off = 0_usize;
++        while off < CHUNK {
++            // SAFETY: `src` and `copy` hold `CHUNK` bytes; `off + 64 <= CHUNK`.
++            unsafe {
++                let h0 = vld1q_u8(src.add(off));
++                let h1 = vld1q_u8(src.add(off + 16));
++                let h2 = vld1q_u8(src.add(off + 32));
++                let h3 = vld1q_u8(src.add(off + 48));
++                let c0 = vld1q_u8(copy.add(off));
++                let c1 = vld1q_u8(copy.add(off + 16));
++                let c2 = vld1q_u8(copy.add(off + 32));
++                let c3 = vld1q_u8(copy.add(off + 48));
++                let d0 = veorq_u8(h0, c0);
++                let d1 = veorq_u8(h1, c1);
++                let d2 = veorq_u8(h2, c2);
++                let d3 = veorq_u8(h3, c3);
++                let any = vorrq_u8(vorrq_u8(d0, d1), vorrq_u8(d2, d3));
++                if vmaxvq_u32(vreinterpretq_u32_u8(any)) == 0 {
++                    off += 64;
++                    continue;
++                }
++                for (i, (h, c, d)) in [(h0, c0, d0), (h1, c1, d1), (h2, c2, d2), (h3, c3, d3)]
++                    .into_iter()
++                    .enumerate()
++                {
++                    if vmaxvq_u32(vreinterpretq_u32_u8(d)) != 0 {
++                        vst1q_u8(copy.add(off + i * 16), h);
++                        written += u64::from(vaddvq_u8(vshrq_n_u8::<7>(vmvnq_u8(vceqq_u8(h, c)))));
++                    }
++                }
++            }
++            off += 64;
++        }
++        written
++    }
++    #[cfg(not(target_arch = "aarch64"))]
++    {
++        let mut written = 0_u64;
++        let src_w = src.cast::<u64>();
++        let dst_w = copy.cast::<u64>();
++        for i in 0..WORDS {
++            // SAFETY: both chunks hold `WORDS` words and `copy` is 8-aligned.
++            let (h, c) = unsafe { (src_w.add(i).read_unaligned(), dst_w.add(i).read()) };
++            if h != c {
++                // SAFETY: `dst_w.add(i)` lies in `copy`, 8-aligned.
++                unsafe { dst_w.add(i).write(h) };
++                written += u64::from((h ^ c).to_ne_bytes().into_iter().filter(|&b| b != 0).count());
++            }
++        }
++        written
++    }
++}
++
++/// Writes each selected byte of a little-endian 32-bit value at `to`, using aligned subword stores
++/// for common pixel/scalar patterns.
++///
++/// # Safety
++///
++/// `to` is 4 writable bytes, 4-aligned.
++#[inline]
++unsafe fn store_u32(to: *mut u8, val_le: u32, mut mask: u32) -> u64 {
++    match mask {
++        0 => 0,
++        0x8080_8080 => {
++            // SAFETY: caller's contract and every byte is selected.
++            unsafe { to.cast::<u32>().write(val_le.to_le()) };
++            4
++        }
++        0x0080_8080 => {
++            // RGBX / RGBA with unchanged alpha byte.
++            // SAFETY: only bytes 0..3 are selected; `to` is 4-aligned.
++            unsafe {
++                to.cast::<u16>().write((val_le as u16).to_le());
++                to.add(2).write((val_le >> 16) as u8);
++            }
++            3
++        }
++        0x8080_8000 => {
++            // XRGB / ARGB with unchanged alpha byte.
++            // SAFETY: only bytes 1..4 are selected; `to.add(2)` is 2-aligned.
++            unsafe {
++                to.add(1).write((val_le >> 8) as u8);
++                to.add(2).cast::<u16>().write(((val_le >> 16) as u16).to_le());
++            }
++            3
++        }
++        0x0000_8080 => {
++            // SAFETY: only bytes 0..2 are selected; `to` is 4-aligned.
++            unsafe { to.cast::<u16>().write((val_le as u16).to_le()) };
++            2
++        }
++        0x8080_0000 => {
++            // SAFETY: only bytes 2..4 are selected; `to.add(2)` is 2-aligned.
++            unsafe { to.add(2).cast::<u16>().write(((val_le >> 16) as u16).to_le()) };
++            2
++        }
++        _ => {
++            let mut written = 0;
++            while mask != 0 {
++                let i = mask.trailing_zeros() >> 3;
++                // SAFETY: a set bit identifies one selected byte, with i in 0..4.
++                unsafe { to.add(i.to_usize()).write((val_le >> (i * 8)) as u8) };
++                mask &= mask - 1;
++                written += 1;
++            }
++            written
++        }
++    }
++}
++
+ /// Writes into the 8 bytes at `to` each byte of `new` that differs from `was`'s, and where `other`
+ /// is given only those whose byte of `other` still is `was`'s: in one store where all 8 are, else
+-/// byte by byte. The bytes written.
++/// aligned subword/byte stores. The bytes written.
+ ///
+ /// # Safety
+ ///
+ /// `to` is 8 writable bytes, 8-aligned.
+ unsafe fn store(to: *mut u8, new: u64, was: u64, other: Option<u64>) -> u64 {
+-    let (n, w) = (new.to_ne_bytes(), was.to_ne_bytes());
+-    let o = other.map(u64::to_ne_bytes);
+-    let writes = |j: usize| n[j] != w[j] && o.is_none_or(|o| o[j] == w[j]);
+-    if (0..8).all(&writes) {
++    const LOW: u64 = 0x7f7f_7f7f_7f7f_7f7f;
++    let changed = |x: u64| ((x & LOW).wrapping_add(LOW) | x) & !LOW;
++    let mut mask = changed(new ^ was);
++    if let Some(o) = other {
++        mask &= !changed(o ^ was);
++    }
++    if mask == 0x8080_8080_8080_8080 {
+         // SAFETY: the caller's.
+         unsafe { to.cast::<u64>().write(new) };
+         return 8;
+     }
+-    let mut written = 0;
+-    for j in (0..8).filter(|&j| writes(j)) {
+-        // SAFETY: the caller's; `j` is below 8.
+-        unsafe { to.add(j).write(n[j]) };
+-        written += 1;
++    if mask == 0 {
++        return 0;
++    }
++    let val_le = new.to_le();
++    // SAFETY: `to` is 8 writable bytes, 8-aligned; halves are 4-aligned.
++    unsafe {
++        store_u32(to, val_le as u32, mask as u32)
++            + store_u32(to.add(4), (val_le >> 32) as u32, (mask >> 32) as u32)
+     }
+-    written
+ }
+ 
+ #[cfg(test)]
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+index 4b1b6fb564e5cd98e27492254ce8b2f724b6c46f..e560f46c72fa15d24266be5e47ced83e902ab7c7 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+@@ -1542,6 +1542,11 @@ type Folding = Option<(rt::Counters, [u64; FOLDED_METRICS], usize)>;
+ /// The process's [`Folding`], once a device is made.
+ static COUNTERS: crate::core::sync::Mutex<Folding> = crate::core::sync::Mutex::new(None);
+ 
++/// Weak handle to the latest live `RtDevice`, for periodic idle-content trimming from
++/// `gauge_log` without keeping the device alive past `RtPlatform::let_go_of_device`.
++static LIVE_DEVICE: crate::core::sync::Mutex<std::sync::Weak<RtDevice>> =
++    crate::core::sync::Mutex::new(std::sync::Weak::new());
++
+ /// The over-copies' kinds the process logged ([`note_over_copy_kinds`]), over its devices, in the
+ /// order logged: at most rt's 256 of each device.
+ static OVER_COPY_KINDS_LOGGED: crate::core::sync::Mutex<Vec<rt::OverCopyKind>> =
+@@ -2472,6 +2477,13 @@ pub(super) fn gauges() -> Option<rt::Gauges> {
+     (COUNTERS.lock().as_ref()).map(|(counters, ..)| counters.gauges())
+ }
+ 
++/// Forgets compiled pipeline contents in the live device's kernel map that have been idle
++/// for at least `idle` and are held by no live state or in-flight command buffer.
++pub(super) fn forget_idle_contents(idle: std::time::Duration) -> usize {
++    let device = { LIVE_DEVICE.lock().upgrade() };
++    device.map_or(0, |device| device.rt.forget_idle_contents(idle))
++}
++
+ /// The process's device's live `VkDeviceMemory` allocations now (rt's `Gauges::blocks`): a
+ /// diagnostic's read, by reims-vgpu's trip line; `None` before the device is made.
+ pub fn live_blocks_now() -> Option<u64> {
+@@ -2863,7 +2875,7 @@ pub fn open(page_size: u64, host_memory_limit: Option<u64>) -> Result<RtObj<RtDe
+     let loss = Arc::new(DeviceLoss::watching(gpu, watch).on_adapter(host_gpu.luid));
+     let order = || Arc::clone(loss.flights());
+     let stage_fills = Arc::new(super::stage::fills(device.clone(), uuid));
+-    Ok(RtObj::new(RtDevice {
++    let obj = RtObj::new(RtDevice {
+         rt: device,
+         facts,
+         caps,
+@@ -2878,7 +2890,9 @@ pub fn open(page_size: u64, host_memory_limit: Option<u64>) -> Result<RtObj<RtDe
+         host_gpu,
+         loss,
+         stage_fills,
+-    }))
++    });
++    *LIVE_DEVICE.lock() = obj.downgrade();
++    Ok(obj)
+ }
+ 
+ /// The answers on which rt chose between its forms on a device, which [`open`] logs after the
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/gauge_log.rs b/crates/reims-vgpu-vulkan/src/rt_platform/gauge_log.rs
+index 3e2aa360083f7ac15acd45ebef15926d8f3ed5d8..df18c5dea4331d992cf9f2a8e7eed4970408e4bc 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/gauge_log.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/gauge_log.rs
+@@ -83,6 +83,14 @@ pub(crate) const TARGET: &str = "reims_vgpu::rt_gauges";
+ #[cfg(not(test))]
+ pub(crate) const PERIOD: Duration = Duration::from_secs(5);
+ 
++/// How many [`PERIOD`] ticks pass between idle compiled-pipeline trims (12 * 5s = 60s).
++#[cfg(not(test))]
++const IDLE_TRIM_EVERY: u32 = 12;
++
++/// Minimum idle age before an unheld compiled pipeline content is trimmed.
++#[cfg(not(test))]
++const IDLE_CONTENT_AGE: Duration = Duration::from_secs(120);
++
+ /// How often the thread looks at the gauges in the crate's tests, so that a test of a look sees
+ /// one without a wait of 5 s.
+ #[cfg(test)]
+@@ -224,6 +232,9 @@ struct Looks {
+     idle: String,
+     /// The Private peak and the high-water at takes of the line before, zero before the first.
+     peak: (super::device::PrivatePeak, u64),
++    /// Ticks since the last idle compiled-pipeline trim.
++    #[cfg(not(test))]
++    trim_ticks: u32,
+ }
+ 
+ impl Looks {
+@@ -235,6 +246,20 @@ impl Looks {
+         if let Some(gauges) = &gauges {
+             super::device::note_gauges(gauges);
+         }
++        #[cfg(not(test))]
++        {
++            self.trim_ticks = self.trim_ticks.wrapping_add(1);
++            if self.trim_ticks >= IDLE_TRIM_EVERY {
++                self.trim_ticks = 0;
++                let forgotten = super::device::forget_idle_contents(IDLE_CONTENT_AGE);
++                if forgotten > 0 {
++                    log::info!(
++                        target: TARGET,
++                        "trimmed {forgotten} idle compiled pipeline contents"
++                    );
++                }
++            }
++        }
+         if !logs {
+             return;
+         }

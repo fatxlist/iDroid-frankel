@@ -24,13 +24,14 @@ address in -[RgfxBuffer gpuAddress] when the stored address is a guest pick
 
 Upstream-Status: Pending
 Signed-off-by: Ádám Hidegkuti <adam.hidegkuti@gmail.com>
+Signed-off-by: fatxlist <140213329+fatxlist@users.noreply.github.com>
 ---
  .../src/graphics/decode/surface_pages.rs      | 25 ++++++-------------
  guest/bundle/src/RgfxBuffer.mm                | 10 ++++++++
  2 files changed, 18 insertions(+), 17 deletions(-)
 
 diff --git a/crates/reims-vgpu/src/graphics/decode/surface_pages.rs b/crates/reims-vgpu/src/graphics/decode/surface_pages.rs
-index 50e04396b08318def5494a7319fd406f401fb4d2..f84b3bb3394c578387845bc2264453d2b8141db1 100644
+index 2958bd6a517c418cb20d6d5b97084bcc8047567d..30190288165400c283c548e713a64f3ee72412f9 100644
 --- a/crates/reims-vgpu/src/graphics/decode/surface_pages.rs
 +++ b/crates/reims-vgpu/src/graphics/decode/surface_pages.rs
 @@ -3823,23 +3823,14 @@ impl<P: Platform> super::GraphicsDecoder<P> {
@@ -66,7 +67,7 @@ index 50e04396b08318def5494a7319fd406f401fb4d2..f84b3bb3394c578387845bc2264453d2
  
      /// Whether a `TEXTURE_FROM_BUFFER` or `LINEAR_TEXTURE_FROM_BUFFER` `message` is answered by a
 diff --git a/guest/bundle/src/RgfxBuffer.mm b/guest/bundle/src/RgfxBuffer.mm
-index 2ede66a5232a6eefe15ef84eca47589a4b47753a..9d1d9596baf3eb033cf2728a99e1ef00fc39a84c 100644
+index 24fc83b5997e775c9c7ee57b887fb24cda9e607d..3920723c7da8e0b0c5ab18614899dba120883af9 100644
 --- a/guest/bundle/src/RgfxBuffer.mm
 +++ b/guest/bundle/src/RgfxBuffer.mm
 @@ -275,6 +275,7 @@ void rgfxOwesEscapeNote(RgfxBuffer *buffer, MTLResourceOptions options, RgfxSeri

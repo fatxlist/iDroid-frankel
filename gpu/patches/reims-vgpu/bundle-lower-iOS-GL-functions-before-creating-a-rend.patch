@@ -6,7 +6,6 @@ Subject: [PATCH] bundle: lower iOS GL functions before creating a render
 
 Upstream-Status: Pending
 Signed-off-by: LiangKam <lweijin87@gmail.com>
-Signed-off-by: fatxlist <140213329+fatxlist@users.noreply.github.com>
 ---
  guest/bundle/src/RgfxGLLowering.cpp           | 28 +++++++++++++++++--
  guest/bundle/src/RgfxMetalDevice+Pipelines.mm | 26 +++++++++++++++++

@@ -9,7 +9,7 @@ Signed-off-by: fatxlist <140213329+fatxlist@users.noreply.github.com>
  1 file changed, 3 insertions(+)
 
 diff --git a/crates/metal2vulkan-runtime/src/kernel_map.rs b/crates/metal2vulkan-runtime/src/kernel_map.rs
-index dd376f24ed0b0a8aeabbd20a275ea5334d479991..167b2c02f54903938257aedbf0726626dd236dae 100644
+index 918a94665508f8b46389b2b8f4d6ee5a82c27041..2159ee7772da6df1611d7c57711f15cf494f6ba4 100644
 --- a/crates/metal2vulkan-runtime/src/kernel_map.rs
 +++ b/crates/metal2vulkan-runtime/src/kernel_map.rs
 @@ -21,6 +21,9 @@ use std::sync::{Arc, Mutex};

@@ -13,10 +13,10 @@ Signed-off-by: fatxlist <140213329+fatxlist@users.noreply.github.com>
  create mode 100644 crates/metal2vulkan/src/spirv/volcanic.rs
 
 diff --git a/crates/metal2vulkan/src/lower/emit.rs b/crates/metal2vulkan/src/lower/emit.rs
-index 7e29b1222ec661addf0b368ba2a00a937e80f013..ca88c9a9be9f66910b82f43d4fa8e2ae5bc138fd 100644
+index 6e1287418b1b55faaaf0d21c925116be18686b77..41eda2516dd6208e6d68e6a89293d84c0c51cb77 100644
 --- a/crates/metal2vulkan/src/lower/emit.rs
 +++ b/crates/metal2vulkan/src/lower/emit.rs
-@@ -1787,6 +1787,7 @@ pub fn emit_module(e: &Entry, plan: &Plan, m: &mut Meter) -> Result<Emitted, Err
+@@ -1765,6 +1765,7 @@ pub fn emit_module(e: &Entry, plan: &Plan, m: &mut Meter) -> Result<Emitted, Err
      // values there (`spirv::half_hold`).
      if plan.families.arith.controls {
          crate::spirv::half_hold::hold(&mut module, m)?;

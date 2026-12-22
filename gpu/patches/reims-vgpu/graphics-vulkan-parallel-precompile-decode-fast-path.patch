@@ -19,14 +19,15 @@ Content-Transfer-Encoding: 8bit
 
 Upstream-Status: Pending
 Signed-off-by: Arlia Étoile <70079806+Arlia-Etoile@users.noreply.github.com>
+Signed-off-by: fatxlist <140213329+fatxlist@users.noreply.github.com>
 ---
  .../src/rt_platform/fault.rs                  |  40 ++-
- crates/reims-vgpu/src/graphics.rs             | 230 ++++++++++++------
+ crates/reims-vgpu/src/graphics.rs             | 228 ++++++++++++------
  .../reims-vgpu/src/graphics/decode/cmdbuf.rs  |  10 +-
  .../reims-vgpu/src/graphics/decode/render.rs  |  17 +-
  .../reims-vgpu/src/graphics/decode/tables.rs  |  12 +-
  crates/reims-vgpu/src/graphics/precompile.rs  |  60 ++++-
- 6 files changed, 267 insertions(+), 102 deletions(-)
+ 6 files changed, 266 insertions(+), 101 deletions(-)
 
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/fault.rs b/crates/reims-vgpu-vulkan/src/rt_platform/fault.rs
 index 0f00a48877f9ccff99045718d4c3e22547808d6d..6e6a86ca68f99149b6c276ef9222a4a7e13cdde7 100644
@@ -101,19 +102,10 @@ index 0f00a48877f9ccff99045718d4c3e22547808d6d..6e6a86ca68f99149b6c276ef9222a4a7
                  true => self.kept.push(name),
                  false => self.past += 1,
 diff --git a/crates/reims-vgpu/src/graphics.rs b/crates/reims-vgpu/src/graphics.rs
-index d013263e9b4f085dbf29d09b039fd227b9e3e4cb..48aa84fa1a5b578cd5e66fe4b37c825051b48931 100644
+index 3a8a6188becc3308251ae2c98eb265f5d887ba0e..5d238236680621d0783d31df7de1a5a1b7f0aeb0 100644
 --- a/crates/reims-vgpu/src/graphics.rs
 +++ b/crates/reims-vgpu/src/graphics.rs
-@@ -59,7 +59,7 @@
- use std::borrow::Cow;
- use std::collections::HashMap;
- use std::marker::PhantomData;
--use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
- use std::sync::{Arc, OnceLock, Weak};
- use std::time::{Duration, Instant};
- 
-@@ -5238,63 +5238,164 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+@@ -5734,63 +5734,164 @@ impl<P: ApiPlatform> GraphicsControl<P> {
              });
      }
  
@@ -318,7 +310,7 @@ index d013263e9b4f085dbf29d09b039fd227b9e3e4cb..48aa84fa1a5b578cd5e66fe4b37c8250
          precompile::progress(
              if stopped { "stopped" } else { "done" },
              done,
-@@ -5320,43 +5421,25 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+@@ -5816,43 +5917,25 @@ impl<P: ApiPlatform> GraphicsControl<P> {
          });
      }
  
@@ -375,7 +367,7 @@ index d013263e9b4f085dbf29d09b039fd227b9e3e4cb..48aa84fa1a5b578cd5e66fe4b37c8250
          let job = decoder
              .prepare_pipeline(&message)
              .map_err(|e| format!("{e:?}"))?;
-@@ -5368,8 +5451,7 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+@@ -5864,8 +5947,7 @@ impl<P: ApiPlatform> GraphicsControl<P> {
              (true, false) => Replayed::Unfinished,
              (true, true) => Replayed::Made,
          };
@@ -386,10 +378,10 @@ index d013263e9b4f085dbf29d09b039fd227b9e3e4cb..48aa84fa1a5b578cd5e66fe4b37c8250
      }
  
 diff --git a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
-index 66eb419f8fff5f6d07b2c9deba18587e5bc20b00..f285cdd95b7bae5435765b73eaa11c1565d7bf8d 100644
+index 413a67d91db128bca53665caa7615510f9458946..e2713d11e36763430295b9c33ce94f8948320018 100644
 --- a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
 +++ b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
-@@ -5016,6 +5016,7 @@ fn render_pass_hints(
+@@ -5033,6 +5033,7 @@ fn render_pass_hints(
      let mut current_scissor: Option<Option<[u32; 4]>> = None;
      let mut bounds: Option<[u32; 4]> = None;
      let mut pipeline_fetches = false;
@@ -397,7 +389,7 @@ index 66eb419f8fff5f6d07b2c9deba18587e5bc20b00..f285cdd95b7bae5435765b73eaa11c15
      let mut prefer_own_inputs = false;
      while !ops.is_empty() {
          let Some((tag, body, len)) = next_op(ops) else {
-@@ -5055,9 +5056,14 @@ fn render_pass_hints(
+@@ -5072,9 +5073,14 @@ fn render_pass_hints(
                  prefer_own_inputs,
              };
          }

@@ -21,6 +21,7 @@ Vulkan drivers that cannot sample ASTC LDR natively.
 
 Upstream-Status: Pending
 Signed-off-by: Ádám Hidegkuti <adam.hidegkuti@gmail.com>
+Signed-off-by: fatxlist <140213329+fatxlist@users.noreply.github.com>
 ---
  .../include/reims_graphics_wire.h                 |  9 +++++++--
  crates/reims-vgpu-graphics/src/wire.rs            | 13 +++++++++----
@@ -37,10 +38,10 @@ Signed-off-by: Ádám Hidegkuti <adam.hidegkuti@gmail.com>
  12 files changed, 57 insertions(+), 9 deletions(-)
 
 diff --git a/crates/reims-vgpu-graphics/include/reims_graphics_wire.h b/crates/reims-vgpu-graphics/include/reims_graphics_wire.h
-index fe1bd9110d07f19ef4884d7b0da054512242e96b..718314919a9d64890269e68c38831f03cb4147ab 100644
+index 2ce88047b2f67eb9c501070641a9a19ee65334a4..016a39fe93ad50d7e58b52daf6ba794def768062 100644
 --- a/crates/reims-vgpu-graphics/include/reims_graphics_wire.h
 +++ b/crates/reims-vgpu-graphics/include/reims_graphics_wire.h
-@@ -2246,9 +2246,9 @@
+@@ -2256,9 +2256,9 @@
  #define RGFX_VT_RING_DATA_SIZE 2097152
  
  // Where the video caps ([`RgfxVideoCaps`]) sit in the region: right after the device-info blob
@@ -52,7 +53,7 @@ index fe1bd9110d07f19ef4884d7b0da054512242e96b..718314919a9d64890269e68c38831f03
  
  // A pad to the ring's end: its `size` covers the bytes left, 8 or more, and it has no `seqno`.
  #define RGFX_MSG_PAD 0
-@@ -5525,6 +5525,11 @@ typedef struct {
+@@ -5549,6 +5549,11 @@ typedef struct {
    // Each pixel format's answers, `format_count` in use; a format the blob does
    // not list has none.
    RgfxFormatAnswers formats[RGFX_DEVICE_INFO_FORMATS];
@@ -65,10 +66,10 @@ index fe1bd9110d07f19ef4884d7b0da054512242e96b..718314919a9d64890269e68c38831f03
  
  // `DISPLAY_BOUNDS`: display `display` lies at (`min_x`, `min_y`) up to (`max_x`, `max_y`), the
 diff --git a/crates/reims-vgpu-graphics/src/wire.rs b/crates/reims-vgpu-graphics/src/wire.rs
-index 0229a7794334dd786f206256a4218eaed27bfe15..56ea867e2bcb73671a0692dddae443cd1b0c43ad 100644
+index d2688d201775de1d75f228c9b11f27612f633d46..b6bbc4f052e208ca9d5936640f7b7edacbe1a97a 100644
 --- a/crates/reims-vgpu-graphics/src/wire.rs
 +++ b/crates/reims-vgpu-graphics/src/wire.rs
-@@ -1058,10 +1058,10 @@ pub const RGFX_VT_RING_OFFSET: u64 = RGFX_CONTROL_COMPLETE_OFFSET + RGFX_CONTROL
+@@ -1059,10 +1059,10 @@ pub const RGFX_VT_RING_OFFSET: u64 = RGFX_CONTROL_COMPLETE_OFFSET + RGFX_CONTROL
  pub const RGFX_VT_RING_DATA_SIZE: u32 = 0x20_0000;
  
  /// Where the video caps ([`RgfxVideoCaps`]) sit in the region: right after the device-info blob
@@ -81,7 +82,7 @@ index 0229a7794334dd786f206256a4218eaed27bfe15..56ea867e2bcb73671a0692dddae443cd
  
  /// A ring's header, at the start of the ring: each field in a 64-byte line of its own, so the
  /// producer's and the consumer's writes never share a cache line.
-@@ -5553,6 +5553,11 @@ pub struct RgfxDeviceInfo {
+@@ -5591,6 +5591,11 @@ pub struct RgfxDeviceInfo {
      /// Each pixel format's answers, `format_count` in use; a format the blob does
      /// not list has none.
      pub formats: [RgfxFormatAnswers; RGFX_DEVICE_INFO_FORMATS],
@@ -93,7 +94,7 @@ index 0229a7794334dd786f206256a4218eaed27bfe15..56ea867e2bcb73671a0692dddae443cd
  }
  
  impl Default for RgfxDeviceInfo {
-@@ -6450,7 +6455,7 @@ const _: () = {
+@@ -6493,7 +6498,7 @@ const _: () = {
      assert!(RGFX_LIBRARY_BYTES_OFFSET as usize == size_of::<RgfxLibraryCreate>());
      assert!(size_of::<RgfxFormatAnswers>() == 64);
      assert!(core::mem::offset_of!(RgfxFormatAnswers, linear_alignment) == 0x3e);
@@ -102,7 +103,7 @@ index 0229a7794334dd786f206256a4218eaed27bfe15..56ea867e2bcb73671a0692dddae443cd
      assert!(core::mem::offset_of!(RgfxDeviceInfo, formats) == 1432);
      assert!(core::mem::offset_of!(RgfxDeviceInfo, family_answers) == 976);
      assert!(core::mem::offset_of!(RgfxDeviceInfo, name) == 1112);
-@@ -6695,7 +6700,7 @@ mod tests {
+@@ -6738,7 +6743,7 @@ mod tests {
          info.format_count = 1;
          info.formats[0].format = 80;
          info.formats[0].sparse_tiles[0] = [64, 64, 1];
@@ -165,10 +166,10 @@ index 99d603cac0193a330a4b22f335d59ec74eb81dba..411dfcf9bbda45e94283afe1a9d8d1da
              float32_filtering: true,
              float32_msaa: true,
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
-index ed4a26b07006b68a0243551ff0b2a3e3714f6821..ef5bc8c5c954e6b150575393cf1de5b723fb2733 100644
+index 20aa8a0720ee2583577fab4df99816f6a698b53e..4b1b6fb564e5cd98e27492254ce8b2f724b6c46f 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
-@@ -3025,6 +3025,7 @@ fn facts(
+@@ -3157,6 +3157,7 @@ fn facts(
          unified_memory: device.has_unified_memory(),
          sample_counts: SAMPLE_COUNTS.map(sampled),
          bc: features.texture_compression_bc == vk::TRUE,
@@ -177,7 +178,7 @@ index ed4a26b07006b68a0243551ff0b2a3e3714f6821..ef5bc8c5c954e6b150575393cf1de5b7
          float32_filtering: filtering,
          float32_msaa: msaa,
 diff --git a/crates/reims-vgpu/src/graphics/device_info.rs b/crates/reims-vgpu/src/graphics/device_info.rs
-index 2339ae6a31ad16d8f2dcc7fa8ec77ba80509baf2..4dbda6708363cdea0ab8fedd683f08533dd94b00 100644
+index fdd5ce4479a3923e94108017af1b048491caa154..c3e74bf2c94a20fd6479423a21c8918cf4a0e83e 100644
 --- a/crates/reims-vgpu/src/graphics/device_info.rs
 +++ b/crates/reims-vgpu/src/graphics/device_info.rs
 @@ -776,6 +776,7 @@ pub fn device_info(
@@ -233,10 +234,10 @@ index 57207a381d027fe8bd4baae7d130ea6e74c761ec..174c831310dd77a90dd255e2d5e520a9
  	bool supportsSampleCount(uint32_t count) const;
  	/// `supportsPrimitiveType:` of the raw `MTLPrimitiveType` `type` (0..9).
 diff --git a/guest/bundle/src/RgfxMetalDevice.mm b/guest/bundle/src/RgfxMetalDevice.mm
-index 385b6e2a7bece044468d919a1d472b5005d52e22..f5dfb13c1971564d25db947fae567a8daabee7a7 100644
+index 3bdd4e948d8af5262e134b62de67fa3cb2f4f7f3..06bc52736c4902086c22b1b265bad3de78552a3f 100644
 --- a/guest/bundle/src/RgfxMetalDevice.mm
 +++ b/guest/bundle/src/RgfxMetalDevice.mm
-@@ -2101,6 +2101,21 @@ static NSString *rgfxHostNameOf(const RgfxCaps &caps)
+@@ -2172,6 +2172,21 @@ static NSString *rgfxHostNameOf(const RgfxCaps &caps)
  	return _caps.identityFlag(kRgfxIdentitySupportsBCTextureCompression);
  }
  
@@ -272,7 +273,7 @@ index 7ffb2b66a0f35a763dbe7d49d9c1b778bd419bd9..b359e1346c658c7a5a2726edeb4ada72
  static_assert(__builtin_offsetof(RgfxDeviceInfo, family_answers) == 976,
                "RgfxDeviceInfo family_answers");
 diff --git a/guest/bundle/tests/protocol_members.txt b/guest/bundle/tests/protocol_members.txt
-index 68bb355a05952fe177b75f9cdf2288f70b9dd72b..13d5f42b65efde897a228780fde56a4fab7055d8 100644
+index 9b3e8fc620734bb1c8636273f49a8f777de481f1..32e3bbe08a1f81ff5a043798a1dd7f1b50232d40 100644
 --- a/guest/bundle/tests/protocol_members.txt
 +++ b/guest/bundle/tests/protocol_members.txt
 @@ -485,7 +485,7 @@ indirectArgumentBufferCapabilities base %base-spi

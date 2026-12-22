@@ -4,13 +4,14 @@ Date: Tue, 22 Dec 2026 17:29:27 +0400
 Subject: [PATCH] Runtime: reuse idle long allocations with 1/4 slack (#3739)
  and alias test occupancy (#3822)
 
+Signed-off-by: fatxlist <140213329+fatxlist@users.noreply.github.com>
 ---
  crates/metal2vulkan-runtime/src/memory.rs     | 21 ++++++++++++++++---
  .../metal2vulkan-runtime/src/tests/alias.rs   | 16 ++++++++++----
  2 files changed, 30 insertions(+), 7 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
-index d8aa08ce0042db28d8d2948f96da53b792790762..6681cc54f9f449d605f2750f0c08648d785a3344 100644
+index 7d759863265a4ba6743ccec091628f70bd4478c6..1cca5c509d6d826793a5c1a57fcbae631f4b9857 100644
 --- a/crates/metal2vulkan-runtime/src/memory.rs
 +++ b/crates/metal2vulkan-runtime/src/memory.rs
 @@ -38,9 +38,14 @@ use std::time::{Duration, Instant};
@@ -29,7 +30,7 @@ index d8aa08ce0042db28d8d2948f96da53b792790762..6681cc54f9f449d605f2750f0c08648d
  /// A block's length, and its first byte's offset in its allocation, are multiples of this, or of
  /// the device's `bufferImageGranularity` where that is larger: no block shares a page of that
  /// granularity with another, so a block of buffers lies beside a block of optimal images.
-@@ -953,9 +958,19 @@ impl Allocation {
+@@ -918,9 +923,19 @@ impl Allocation {
      }
  
      /// Whether a take of `len` bytes may land in it: a unit allocation for any take, a long one

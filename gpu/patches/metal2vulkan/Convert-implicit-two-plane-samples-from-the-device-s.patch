@@ -18,6 +18,7 @@ the exact 9/3/3/1 chroma filter.
 
 Upstream-Status: Pending
 Signed-off-by: Dajiben <yesiliwulan@gmail.com>
+Signed-off-by: fatxlist <140213329+fatxlist@users.noreply.github.com>
 ---
  .../metal2vulkan/src/lower/sampler/planes.rs  | 11 ++++--
  .../metal2vulkan/src/lower/texture/planes.rs  | 36 +++++++++++--------

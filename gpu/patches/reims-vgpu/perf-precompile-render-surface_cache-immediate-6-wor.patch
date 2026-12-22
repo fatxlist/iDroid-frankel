@@ -12,10 +12,10 @@ Signed-off-by: fatxlist <140213329+fatxlist@users.noreply.github.com>
  3 files changed, 85 insertions(+), 20 deletions(-)
 
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/render.rs b/crates/reims-vgpu-vulkan/src/rt_platform/render.rs
-index f45768707641f090ddb6330bae250eabf68d581e..c798ad55d1fd512c2715bf999f458fd23f5125bc 100644
+index b0bf6e83de32c68cc36c2f177fa86493ad38a6ec..2cdb6ade91c0e1bc7bef05ec6dd04483ac1701e3 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/render.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform/render.rs
-@@ -195,12 +195,12 @@ struct Open {
+@@ -196,12 +196,12 @@ struct Open {
      copied_buffers: CopiedBuffers,
  }
  
@@ -32,7 +32,7 @@ index f45768707641f090ddb6330bae250eabf68d581e..c798ad55d1fd512c2715bf999f458fd2
      write_masks: (u32, u32),
  }
  
-@@ -208,9 +208,10 @@ impl CopiedBuffers {
+@@ -209,9 +209,10 @@ impl CopiedBuffers {
      /// Record each bind as rt accepts it. A refused bind leaves the previous
      /// buffer in the slot, including when a multi-buffer bind stops part way.
      fn bind(
@@ -44,7 +44,7 @@ index f45768707641f090ddb6330bae250eabf68d581e..c798ad55d1fd512c2715bf999f458fd2
          used: &Used,
      ) {
          let Some(slot) = slots.get_mut(index as usize) else {
-@@ -220,11 +221,36 @@ impl CopiedBuffers {
+@@ -221,11 +222,36 @@ impl CopiedBuffers {
              *slot = None;
              return;
          };
@@ -86,7 +86,7 @@ index f45768707641f090ddb6330bae250eabf68d581e..c798ad55d1fd512c2715bf999f458fd2
          }
      }
  
-@@ -236,8 +262,9 @@ impl CopiedBuffers {
+@@ -237,8 +263,9 @@ impl CopiedBuffers {
              while mask != 0 {
                  let index = mask.trailing_zeros() as usize;
                  mask &= mask - 1;
@@ -98,7 +98,7 @@ index f45768707641f090ddb6330bae250eabf68d581e..c798ad55d1fd512c2715bf999f458fd2
                  }
              }
          }
-@@ -246,8 +273,9 @@ impl CopiedBuffers {
+@@ -247,8 +274,9 @@ impl CopiedBuffers {
      /// Conservatively marks all currently bound copied buffers writable (e.g. for indirect
      /// command buffer executions that may switch pipelines internally).
      fn note_all_writes(&self, used: &Used) {
@@ -110,7 +110,7 @@ index f45768707641f090ddb6330bae250eabf68d581e..c798ad55d1fd512c2715bf999f458fd2
          }
      }
  }
-@@ -789,6 +817,7 @@ impl RtRenderEncoder {
+@@ -791,6 +819,7 @@ impl RtRenderEncoder {
                      &mut copied_buffers.vertex,
                      index,
                      buffer,
@@ -118,7 +118,7 @@ index f45768707641f090ddb6330bae250eabf68d581e..c798ad55d1fd512c2715bf999f458fd2
                      self.kept.copies(),
                  );
              }
-@@ -803,19 +832,43 @@ impl RtRenderEncoder {
+@@ -805,19 +834,43 @@ impl RtRenderEncoder {
                      &mut copied_buffers.fragment,
                      index,
                      buffer,
@@ -165,7 +165,7 @@ index f45768707641f090ddb6330bae250eabf68d581e..c798ad55d1fd512c2715bf999f458fd2
              }
              RenderCmd::SetVertexBuffers {
                  buffers,
-@@ -829,6 +882,7 @@ impl RtRenderEncoder {
+@@ -831,6 +884,7 @@ impl RtRenderEncoder {
                          &mut copied_buffers.vertex,
                          index,
                          *buffer,
@@ -173,7 +173,7 @@ index f45768707641f090ddb6330bae250eabf68d581e..c798ad55d1fd512c2715bf999f458fd2
                          self.kept.copies(),
                      );
                  }
-@@ -852,6 +906,7 @@ impl RtRenderEncoder {
+@@ -854,6 +908,7 @@ impl RtRenderEncoder {
                          &mut copied_buffers.vertex,
                          index,
                          *buffer,
@@ -181,7 +181,7 @@ index f45768707641f090ddb6330bae250eabf68d581e..c798ad55d1fd512c2715bf999f458fd2
                          self.kept.copies(),
                      );
                  }
-@@ -868,6 +923,7 @@ impl RtRenderEncoder {
+@@ -870,6 +925,7 @@ impl RtRenderEncoder {
                          &mut copied_buffers.fragment,
                          index,
                          *buffer,
@@ -189,7 +189,7 @@ index f45768707641f090ddb6330bae250eabf68d581e..c798ad55d1fd512c2715bf999f458fd2
                          self.kept.copies(),
                      );
                  }
-@@ -1452,7 +1508,13 @@ impl RtObj<RtRenderEncoder> {
+@@ -1427,7 +1483,13 @@ impl RtObj<RtRenderEncoder> {
                      .set_vertex_buffer(buffer, draw.offset, index)
                      .map_err(Stop::from)?;
                  if has_copies {
@@ -205,10 +205,10 @@ index f45768707641f090ddb6330bae250eabf68d581e..c798ad55d1fd512c2715bf999f458fd2
                  }
                  Ok(())
 diff --git a/crates/reims-vgpu/src/graphics.rs b/crates/reims-vgpu/src/graphics.rs
-index 48aa84fa1a5b578cd5e66fe4b37c825051b48931..81291b50e169e1ced296e999a407c2645765b360 100644
+index 5d238236680621d0783d31df7de1a5a1b7f0aeb0..1406e24a9995453f6f609c2dd5e4ff60d44a1581 100644
 --- a/crates/reims-vgpu/src/graphics.rs
 +++ b/crates/reims-vgpu/src/graphics.rs
-@@ -5227,13 +5227,13 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+@@ -5723,13 +5723,13 @@ impl<P: ApiPlatform> GraphicsControl<P> {
                  reims_vgpu_vulkan::os::lower_this_thread();
                  precompile::progress("idle", 0, 0, 0);
                  loop {
@@ -223,7 +223,7 @@ index 48aa84fa1a5b578cd5e66fe4b37c825051b48931..81291b50e169e1ced296e999a407c264
                  }
              });
      }
-@@ -5290,7 +5290,7 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+@@ -5786,7 +5786,7 @@ impl<P: ApiPlatform> GraphicsControl<P> {
              }
          }
  
@@ -233,10 +233,10 @@ index 48aa84fa1a5b578cd5e66fe4b37c825051b48931..81291b50e169e1ced296e999a407c264
          let done_cnt = AtomicUsize::new(0);
          let made_cnt = AtomicUsize::new(0);
 diff --git a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs b/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
-index f7bac895d2ee481cddf148532bce48622932514b..41907a736d6d4f15df04971dd56383e33735e6ac 100644
+index 2f9f08c7474a97a79056b83e727e71bbd8dc6176..2a56c3d0b9139418c5c5dc3eec5d8d81d757eac8 100644
 --- a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
 +++ b/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
-@@ -14903,6 +14903,9 @@ fn copy_on<P: Platform>(
+@@ -15655,6 +15655,9 @@ fn copy_on<P: Platform>(
                              bytes.to_usize(),
                          );
                      }

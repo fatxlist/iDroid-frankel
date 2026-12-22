@@ -10,10 +10,10 @@ Signed-off-by: fatxlist <140213329+fatxlist@users.noreply.github.com>
  1 file changed, 2 insertions(+), 1 deletion(-)
 
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/render.rs b/crates/reims-vgpu-vulkan/src/rt_platform/render.rs
-index 06c2c6cc5303f04ce12a41c9ba0d1d43843352df..33e9a803b754f6e1423b5521b1a0f7a0a7dac2b4 100644
+index bfa04de9c5a150b893a93b89d9d526decdbd354b..b0bf6e83de32c68cc36c2f177fa86493ad38a6ec 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/render.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform/render.rs
-@@ -610,7 +610,8 @@ impl RtRenderEncoder {
+@@ -612,7 +612,8 @@ impl RtRenderEncoder {
              | RenderCmd::SetVertexAmplificationMode { .. }
              | RenderCmd::SetDepthCleared
              | RenderCmd::SetStencilCleared => return Err(Stop::Unbuilt(Unbuilt::RenderCommand)),
