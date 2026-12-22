@@ -1,0 +1,704 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fatxlist <140213329+fatxlist@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 20:09:56 +0400
+Subject: [PATCH] perf(rt): vectorize unbased copy_in, 64B NEON skip, subword
+ store, and export coherence metrics
+
+Signed-off-by: fatxlist <140213329+fatxlist@users.noreply.github.com>
+---
+ .../src/rt_platform/copied.rs                 | 462 ++++++++++++++----
+ .../src/rt_platform/device.rs                 |  66 ++-
+ 2 files changed, 426 insertions(+), 102 deletions(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
+index d0fb741df58a5bce14908e8008cc2ea69ec1b773..16bc75cafe70e5951eae9f10a9a3d3600210bc2b 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
+@@ -2032,7 +2032,7 @@ impl Copied {
+         let mut base = self.base.lock();
+         let none = Ranges::EMPTY;
+         let mut writes = writes.map(|set| set.chunks(&none, self.len).peekable());
+-        let (mut now, mut agreed) = ([0_u64; WORDS], [0_u64; WORDS]);
++        let mut now = [0_u64; WORDS];
+         let (mut written, mut scanned, mut made) = (0_u64, 0_u64, 0_usize);
+         let mut runs = Runs::default();
+         for chunk in chunks.flatten() {
+@@ -2058,19 +2058,26 @@ impl Copied {
+                     continue;
+                 }
+             }
+-            let was = match snapshot {
+-                Some(was) => was,
++            let chunk_written = match snapshot {
++                Some(was) => {
++                    // SAFETY: as above. The guest may have written since the fast comparison.
++                    unsafe { read_chunk(home, &mut now) };
++                    // SAFETY: `self.copy` holds `CHUNK` writable 8-aligned bytes at `at`.
++                    unsafe { copy_in_chunk(copy, &now, was) }
++                }
++                None if !give => {
++                    // No base means no GPU write or `before_cpu_write` has touched this chunk.
++                    // SAFETY: both mappings cover the full chunk and `copy` is 8-aligned.
++                    unsafe { copy_in_unbased_chunk(home, copy) }
++                }
+                 None => {
+-                    // SAFETY: copy covers a full chunk. Keep a single snapshot
+-                    // for the byte merge and the first writable baseline.
+-                    unsafe { read_chunk(copy, &mut agreed) };
+-                    &mut agreed
++                    // Read once so the bytes copied in match the first writable baseline.
++                    // SAFETY: as above.
++                    unsafe { read_chunk(home, &mut now) };
++                    // SAFETY: `now` and `copy` each hold `CHUNK` 8-aligned bytes.
++                    unsafe { copy_in_unbased_chunk(now.as_ptr().cast(), copy) }
+                 }
+             };
+-            // SAFETY: as above. The guest may have written since the fast comparison.
+-            unsafe { read_chunk(home, &mut now) };
+-            // SAFETY: `self.copy` holds `CHUNK` writable 8-aligned bytes at `at`.
+-            let chunk_written = unsafe { copy_in_chunk(self.copy.as_ptr().add(at), &now, was) };
+             base.note_sync(chunk, chunk_written > 0);
+             if chunk_written > 0 {
+                 runs.add(chunk);
+@@ -2334,6 +2341,75 @@ unsafe fn chunks_equal(from: *const u8, b: *const u8) -> bool {
+     }
+ }
+ 
++/// Copies changed bytes of an unbased chunk directly from `src` into `copy`,
++/// returning the exact count of bytes that differed.
++///
++/// # Safety
++///
++/// `src` holds `CHUNK` readable bytes and `copy` holds `CHUNK` readable/writable 8-aligned bytes.
++/// No GPU write or pending CPU-via-rt write may race on `copy`.
++unsafe fn copy_in_unbased_chunk(src: *const u8, copy: *mut u8) -> u64 {
++    #[cfg(target_arch = "aarch64")]
++    {
++        use std::arch::aarch64::{
++            vaddvq_u8, vceqq_u8, veorq_u8, vld1q_u8, vmaxvq_u32, vmvnq_u8, vorrq_u8,
++            vreinterpretq_u32_u8, vshrq_n_u8, vst1q_u8,
++        };
++        const { assert!(CHUNK.is_multiple_of(64)) };
++        let mut written = 0_u64;
++        let mut off = 0_usize;
++        while off < CHUNK {
++            // SAFETY: `src` and `copy` hold `CHUNK` bytes; `off + 64 <= CHUNK`.
++            unsafe {
++                let h0 = vld1q_u8(src.add(off));
++                let h1 = vld1q_u8(src.add(off + 16));
++                let h2 = vld1q_u8(src.add(off + 32));
++                let h3 = vld1q_u8(src.add(off + 48));
++                let c0 = vld1q_u8(copy.add(off));
++                let c1 = vld1q_u8(copy.add(off + 16));
++                let c2 = vld1q_u8(copy.add(off + 32));
++                let c3 = vld1q_u8(copy.add(off + 48));
++                let d0 = veorq_u8(h0, c0);
++                let d1 = veorq_u8(h1, c1);
++                let d2 = veorq_u8(h2, c2);
++                let d3 = veorq_u8(h3, c3);
++                let any = vorrq_u8(vorrq_u8(d0, d1), vorrq_u8(d2, d3));
++                if vmaxvq_u32(vreinterpretq_u32_u8(any)) == 0 {
++                    off += 64;
++                    continue;
++                }
++                for (i, (h, c, d)) in [(h0, c0, d0), (h1, c1, d1), (h2, c2, d2), (h3, c3, d3)]
++                    .into_iter()
++                    .enumerate()
++                {
++                    if vmaxvq_u32(vreinterpretq_u32_u8(d)) != 0 {
++                        vst1q_u8(copy.add(off + i * 16), h);
++                        written += u64::from(vaddvq_u8(vshrq_n_u8::<7>(vmvnq_u8(vceqq_u8(h, c)))));
++                    }
++                }
++            }
++            off += 64;
++        }
++        written
++    }
++    #[cfg(not(target_arch = "aarch64"))]
++    {
++        let mut written = 0_u64;
++        let src_w = src.cast::<u64>();
++        let dst_w = copy.cast::<u64>();
++        for i in 0..WORDS {
++            // SAFETY: both chunks hold `WORDS` words and `copy` is 8-aligned.
++            let (h, c) = unsafe { (src_w.add(i).read_unaligned(), dst_w.add(i).read()) };
++            if h != c {
++                // SAFETY: `dst_w.add(i)` lies in `copy`, 8-aligned.
++                unsafe { dst_w.add(i).write(h) };
++                written += u64::from(changed_bytes(h ^ c).count_ones());
++            }
++        }
++        written
++    }
++}
++
+ /// Writes changed bytes of `now` into `copy` and updates `was`, returning bytes written.
+ ///
+ /// # Safety
+@@ -2343,44 +2419,63 @@ unsafe fn copy_in_chunk(copy: *mut u8, now: &[u64; WORDS], was: &mut [u64; WORDS
+     #[cfg(target_arch = "aarch64")]
+     {
+         use std::arch::aarch64::{
+-            vceqq_u8, vgetq_lane_u64, vld1q_u8, vmaxvq_u8, vminvq_u8, vreinterpretq_u64_u8,
+-            vst1q_u8,
++            vceqq_u8, veorq_u8, vgetq_lane_u64, vld1q_u8, vmaxvq_u32, vmaxvq_u8, vorrq_u8,
++            vreinterpretq_u32_u8, vreinterpretq_u64_u8, vst1q_u8,
+         };
+-        const { assert!(CHUNK.is_multiple_of(16)) };
++        const { assert!(CHUNK.is_multiple_of(64)) };
+         let now_ptr = now.as_ptr().cast::<u8>();
+         let was_ptr = was.as_mut_ptr().cast::<u8>();
+         let mut written = 0_u64;
+         let mut off = 0_usize;
+         while off < CHUNK {
+-            // SAFETY: `copy`, `now_ptr`, and `was_ptr` hold `CHUNK` bytes; `off + 16 <= CHUNK`.
++            // SAFETY: `copy`, `now_ptr`, and `was_ptr` hold `CHUNK` bytes; `off + 64 <= CHUNK`.
+             unsafe {
+-                let n = vld1q_u8(now_ptr.add(off));
+-                let w = vld1q_u8(was_ptr.add(off));
+-                let eq = vceqq_u8(n, w);
+-                if vminvq_u8(eq) == 0xff {
+-                    off += 16;
++                let n0 = vld1q_u8(now_ptr.add(off));
++                let n1 = vld1q_u8(now_ptr.add(off + 16));
++                let n2 = vld1q_u8(now_ptr.add(off + 32));
++                let n3 = vld1q_u8(now_ptr.add(off + 48));
++                let w0 = vld1q_u8(was_ptr.add(off));
++                let w1 = vld1q_u8(was_ptr.add(off + 16));
++                let w2 = vld1q_u8(was_ptr.add(off + 32));
++                let w3 = vld1q_u8(was_ptr.add(off + 48));
++                let d0 = veorq_u8(n0, w0);
++                let d1 = veorq_u8(n1, w1);
++                let d2 = veorq_u8(n2, w2);
++                let d3 = veorq_u8(n3, w3);
++                let any = vorrq_u8(vorrq_u8(d0, d1), vorrq_u8(d2, d3));
++                if vmaxvq_u32(vreinterpretq_u32_u8(any)) == 0 {
++                    off += 64;
+                     continue;
+                 }
+-                if vmaxvq_u8(eq) == 0 {
+-                    vst1q_u8(copy.add(off), n);
+-                    vst1q_u8(was_ptr.add(off), n);
+-                    written += 16;
+-                } else {
+-                    let n64 = vreinterpretq_u64_u8(n);
+-                    let w64 = vreinterpretq_u64_u8(w);
+-                    let (n0, w0) = (vgetq_lane_u64::<0>(n64), vgetq_lane_u64::<0>(w64));
+-                    if n0 != w0 {
+-                        written += store(copy.add(off), n0, w0, None);
+-                        was[off / 8] = n0;
++                for (i, (n, w, d)) in [(n0, w0, d0), (n1, w1, d1), (n2, w2, d2), (n3, w3, d3)]
++                    .into_iter()
++                    .enumerate()
++                {
++                    if vmaxvq_u32(vreinterpretq_u32_u8(d)) == 0 {
++                        continue;
+                     }
+-                    let (n1, w1) = (vgetq_lane_u64::<1>(n64), vgetq_lane_u64::<1>(w64));
+-                    if n1 != w1 {
+-                        written += store(copy.add(off + 8), n1, w1, None);
+-                        was[off / 8 + 1] = n1;
++                    let lane_off = off + i * 16;
++                    if vmaxvq_u8(vceqq_u8(n, w)) == 0 {
++                        vst1q_u8(copy.add(lane_off), n);
++                        vst1q_u8(was_ptr.add(lane_off), n);
++                        written += 16;
++                    } else {
++                        let n64 = vreinterpretq_u64_u8(n);
++                        let w64 = vreinterpretq_u64_u8(w);
++                        let (lo_n, lo_w) = (vgetq_lane_u64::<0>(n64), vgetq_lane_u64::<0>(w64));
++                        if lo_n != lo_w {
++                            written += store(copy.add(lane_off), lo_n, lo_w, None);
++                            was[lane_off / 8] = lo_n;
++                        }
++                        let (hi_n, hi_w) = (vgetq_lane_u64::<1>(n64), vgetq_lane_u64::<1>(w64));
++                        if hi_n != hi_w {
++                            written += store(copy.add(lane_off + 8), hi_n, hi_w, None);
++                            was[lane_off / 8 + 1] = hi_n;
++                        }
+                     }
+                 }
+             }
+-            off += 16;
++            off += 64;
+         }
+         written
+     }
+@@ -2408,57 +2503,77 @@ unsafe fn merge_back_chunk(home: *mut u8, gpu: &[u64; WORDS], was: &mut [u64; WO
+     #[cfg(target_arch = "aarch64")]
+     {
+         use std::arch::aarch64::{
+-            vceqq_u8, vgetq_lane_u64, vld1q_u8, vmaxvq_u8, vminvq_u8, vreinterpretq_u64_u8,
+-            vst1q_u8,
++            vceqq_u8, veorq_u8, vgetq_lane_u64, vld1q_u8, vmaxvq_u32, vmaxvq_u8, vorrq_u8,
++            vreinterpretq_u32_u8, vreinterpretq_u64_u8, vst1q_u8,
+         };
+-        const { assert!(CHUNK.is_multiple_of(16)) };
++        const { assert!(CHUNK.is_multiple_of(64)) };
+         let gpu_ptr = gpu.as_ptr().cast::<u8>();
+         let was_ptr = was.as_mut_ptr().cast::<u8>();
+         let mut written = 0_u64;
+         let mut off = 0_usize;
+         while off < CHUNK {
+-            // SAFETY: `home`, `gpu_ptr`, and `was_ptr` hold `CHUNK` bytes; `off + 16 <= CHUNK`.
++            // SAFETY: `home`, `gpu_ptr`, and `was_ptr` hold `CHUNK` bytes; `off + 64 <= CHUNK`.
+             unsafe {
+-                let g = vld1q_u8(gpu_ptr.add(off));
+-                let w = vld1q_u8(was_ptr.add(off));
+-                let eq_gw = vceqq_u8(g, w);
+-                if vminvq_u8(eq_gw) == 0xff {
+-                    off += 16;
++                let g0 = vld1q_u8(gpu_ptr.add(off));
++                let g1 = vld1q_u8(gpu_ptr.add(off + 16));
++                let g2 = vld1q_u8(gpu_ptr.add(off + 32));
++                let g3 = vld1q_u8(gpu_ptr.add(off + 48));
++                let w0 = vld1q_u8(was_ptr.add(off));
++                let w1 = vld1q_u8(was_ptr.add(off + 16));
++                let w2 = vld1q_u8(was_ptr.add(off + 32));
++                let w3 = vld1q_u8(was_ptr.add(off + 48));
++                let d0 = veorq_u8(g0, w0);
++                let d1 = veorq_u8(g1, w1);
++                let d2 = veorq_u8(g2, w2);
++                let d3 = veorq_u8(g3, w3);
++                let any = vorrq_u8(vorrq_u8(d0, d1), vorrq_u8(d2, d3));
++                if vmaxvq_u32(vreinterpretq_u32_u8(any)) == 0 {
++                    off += 64;
+                     continue;
+                 }
+-                let c = vld1q_u8(home.add(off));
+-                let eq_cw = vceqq_u8(c, w);
+-                // Only write all 16 bytes with NEON when every byte changed on the GPU and no
+-                // concurrent guest CPU edit occurred in this 16-byte lane.
+-                if vmaxvq_u8(eq_gw) == 0 && vminvq_u8(eq_cw) == 0xff {
+-                    vst1q_u8(home.add(off), g);
+-                    vst1q_u8(was_ptr.add(off), g);
+-                    written += 16;
+-                } else {
+-                    let g64 = vreinterpretq_u64_u8(g);
+-                    let w64 = vreinterpretq_u64_u8(w);
+-                    let c64 = vreinterpretq_u64_u8(c);
+-                    let (g0, w0, c0) = (
+-                        vgetq_lane_u64::<0>(g64),
+-                        vgetq_lane_u64::<0>(w64),
+-                        vgetq_lane_u64::<0>(c64),
+-                    );
+-                    if g0 != w0 {
+-                        written += store(home.add(off), g0, w0, Some(c0));
+-                        was[off / 8] = g0;
++                for (i, (g, w, d)) in [(g0, w0, d0), (g1, w1, d1), (g2, w2, d2), (g3, w3, d3)]
++                    .into_iter()
++                    .enumerate()
++                {
++                    if vmaxvq_u32(vreinterpretq_u32_u8(d)) == 0 {
++                        continue;
+                     }
+-                    let (g1, w1, c1) = (
+-                        vgetq_lane_u64::<1>(g64),
+-                        vgetq_lane_u64::<1>(w64),
+-                        vgetq_lane_u64::<1>(c64),
+-                    );
+-                    if g1 != w1 {
+-                        written += store(home.add(off + 8), g1, w1, Some(c1));
+-                        was[off / 8 + 1] = g1;
++                    let lane_off = off + i * 16;
++                    let c = vld1q_u8(home.add(lane_off));
++                    // Only write all 16 bytes with NEON when every byte changed on the GPU and no
++                    // concurrent guest CPU edit occurred in this 16-byte lane.
++                    if vmaxvq_u8(vceqq_u8(g, w)) == 0
++                        && vmaxvq_u32(vreinterpretq_u32_u8(veorq_u8(c, w))) == 0
++                    {
++                        vst1q_u8(home.add(lane_off), g);
++                        vst1q_u8(was_ptr.add(lane_off), g);
++                        written += 16;
++                    } else {
++                        let g64 = vreinterpretq_u64_u8(g);
++                        let w64 = vreinterpretq_u64_u8(w);
++                        let c64 = vreinterpretq_u64_u8(c);
++                        let (lo_g, lo_w, lo_c) = (
++                            vgetq_lane_u64::<0>(g64),
++                            vgetq_lane_u64::<0>(w64),
++                            vgetq_lane_u64::<0>(c64),
++                        );
++                        if lo_g != lo_w {
++                            written += store(home.add(lane_off), lo_g, lo_w, Some(lo_c));
++                            was[lane_off / 8] = lo_g;
++                        }
++                        let (hi_g, hi_w, hi_c) = (
++                            vgetq_lane_u64::<1>(g64),
++                            vgetq_lane_u64::<1>(w64),
++                            vgetq_lane_u64::<1>(c64),
++                        );
++                        if hi_g != hi_w {
++                            written += store(home.add(lane_off + 8), hi_g, hi_w, Some(hi_c));
++                            was[lane_off / 8 + 1] = hi_g;
++                        }
+                     }
+                 }
+             }
+-            off += 16;
++            off += 64;
+         }
+         written
+     }
+@@ -2517,6 +2632,63 @@ fn changed_bytes(x: u64) -> u64 {
+     ((x & LOW).wrapping_add(LOW) | x) & !LOW
+ }
+ 
++/// Writes each selected byte of a little-endian 32-bit value at `to`, using aligned subword stores
++/// for common pixel/scalar patterns.
++///
++/// # Safety
++///
++/// `to` is 4 writable bytes, 4-aligned.
++#[inline]
++unsafe fn store_u32(to: *mut u8, val_le: u32, mut mask: u32) -> u64 {
++    match mask {
++        0 => 0,
++        0x8080_8080 => {
++            // SAFETY: caller's contract and every byte is selected.
++            unsafe { to.cast::<u32>().write(val_le.to_le()) };
++            4
++        }
++        0x0080_8080 => {
++            // RGBX / RGBA with unchanged alpha byte.
++            // SAFETY: only bytes 0..3 are selected; `to` is 4-aligned.
++            unsafe {
++                to.cast::<u16>().write(val_le.low_u16().to_le());
++                to.add(2).write((val_le >> 16).low_u8());
++            }
++            3
++        }
++        0x8080_8000 => {
++            // XRGB / ARGB with unchanged alpha byte.
++            // SAFETY: only bytes 1..4 are selected; `to.add(2)` is 2-aligned.
++            unsafe {
++                to.add(1).write((val_le >> 8).low_u8());
++                to.add(2).cast::<u16>().write(((val_le >> 16) as u16).to_le());
++            }
++            3
++        }
++        0x0000_8080 => {
++            // SAFETY: only bytes 0..2 are selected; `to` is 4-aligned.
++            unsafe { to.cast::<u16>().write(val_le.low_u16().to_le()) };
++            2
++        }
++        0x8080_0000 => {
++            // SAFETY: only bytes 2..4 are selected; `to.add(2)` is 2-aligned.
++            unsafe { to.add(2).cast::<u16>().write(((val_le >> 16) as u16).to_le()) };
++            2
++        }
++        _ => {
++            let mut written = 0;
++            while mask != 0 {
++                let i = mask.trailing_zeros() >> 3;
++                // SAFETY: a set bit identifies one selected byte, with i in 0..4.
++                unsafe { to.add(i.to_usize()).write((val_le >> (i * 8)).low_u8()) };
++                mask &= mask - 1;
++                written += 1;
++            }
++            written
++        }
++    }
++}
++
+ /// Writes each changed byte of `new` at `to`, except where `other` already differs from `was`.
+ /// The mask comes from the snapshots alone; returns the number of bytes written.
+ ///
+@@ -2527,35 +2699,18 @@ fn changed_bytes(x: u64) -> u64 {
+ unsafe fn store(to: *mut u8, new: u64, was: u64, other: Option<u64>) -> u64 {
+     let changed = changed_bytes(new ^ was);
+     let keep = other.map_or(0, |word| changed_bytes(word ^ was));
+-    let mut mask = (changed & !keep).to_le();
++    let mask = (changed & !keep).to_le();
+     if mask == 0x8080_8080_8080_8080 {
+         // SAFETY: the caller's and every byte is selected.
+         unsafe { to.cast::<u64>().write(new) };
+         return 8;
+     }
+     let bytes = new.to_le();
+-    if mask == 0x0080_8080_0080_8080 {
+-        // Two four-byte pixels with their fourth bytes unchanged.
+-        // SAFETY: only the selected bytes at offsets 0..3 and 4..7, both pairs aligned.
+-        unsafe {
+-            to.cast::<u16>().write(bytes.low_u16().to_le());
+-            to.add(2).write((bytes >> 16).low_u8());
+-            to.add(4)
+-                .cast::<u16>()
+-                .write((bytes >> 32).low_u16().to_le());
+-            to.add(6).write((bytes >> 48).low_u8());
+-        }
+-        return 6;
+-    }
+-    let mut written = 0;
+-    while mask != 0 {
+-        let i = mask.trailing_zeros() >> 3;
+-        // SAFETY: a set bit identifies one selected byte, with i in 0..8.
+-        unsafe { to.add(i.to_usize()).write((bytes >> (i * 8)).low_u8()) };
+-        mask &= mask - 1;
+-        written += 1;
++    // SAFETY: `to` is 8-aligned, so `to` and `to.add(4)` are both 4-aligned.
++    unsafe {
++        store_u32(to, bytes as u32, mask as u32)
++            + store_u32(to.add(4), (bytes >> 32) as u32, (mask >> 32) as u32)
+     }
+-    written
+ }
+ 
+ #[cfg(test)]
+@@ -3175,12 +3330,12 @@ mod tests {
+         let home = NonNull::new(pages.as_mut_ptr().cast::<u8>()).ok_or("pages")?;
+         let copied = unsafe { copy_of(home, len, Kind::Merges) }.ok_or("copy")?;
+         pages[0] = 0x11;
+-        assert_eq!(copied.copy_in(std::iter::once(0..1)).0, 8);
++        assert_eq!(copied.copy_in(std::iter::once(0..1)).0, 1);
+         pages[0] = 0x22;
+-        assert_eq!(copied.copy_in(std::iter::once(0..1)).0, 8);
++        assert_eq!(copied.copy_in(std::iter::once(0..1)).0, 1);
+         assert!(copied.base.lock().is_hot(0));
+         pages[0] = 0x33;
+-        assert_eq!(copied.copy_in(std::iter::once(0..1)).0, 8);
++        assert_eq!(copied.copy_in(std::iter::once(0..1)).0, 1);
+         assert_eq!(bytes(copied.copy, 8), [0x33, 0, 0, 0, 0, 0, 0, 0]);
+         Ok(())
+     }
+@@ -4276,4 +4431,113 @@ mod tests {
+         assert_eq!(was_bytes[16], 0x44);
+         assert_eq!(was_bytes[25], 0x55);
+     }
++
++    #[test]
++    fn copy_in_unbased_chunk_copies_and_counts_exact_bytes() {
++        let mut src = chunks(1);
++        let mut copy = chunks(1);
++        let src_bytes: &mut [u8] =
++            unsafe { std::slice::from_raw_parts_mut(src.as_mut_ptr().cast(), CHUNK) };
++        let copy_bytes: &mut [u8] =
++            unsafe { std::slice::from_raw_parts_mut(copy.as_mut_ptr().cast(), CHUNK) };
++        src_bytes.fill(0x42);
++        copy_bytes.fill(0x42);
++        // 1. All equal: 0 bytes written.
++        assert_eq!(
++            unsafe { copy_in_unbased_chunk(src_bytes.as_ptr(), copy_bytes.as_mut_ptr()) },
++            0
++        );
++        // 2. Single-byte diff.
++        src_bytes[7] = 0x99;
++        assert_eq!(
++            unsafe { copy_in_unbased_chunk(src_bytes.as_ptr(), copy_bytes.as_mut_ptr()) },
++            1
++        );
++        assert_eq!(copy_bytes[7], 0x99);
++        // 3. Partial 16B diff (5 bytes changed in lane 1).
++        for i in [16, 17, 19, 25, 31] {
++            src_bytes[i] = 0xa0 + i as u8;
++        }
++        assert_eq!(
++            unsafe { copy_in_unbased_chunk(src_bytes.as_ptr(), copy_bytes.as_mut_ptr()) },
++            5
++        );
++        assert_eq!(copy_bytes[..32], src_bytes[..32]);
++        // 4. Full 64B block diff.
++        src_bytes[64..128].fill(0xee);
++        assert_eq!(
++            unsafe { copy_in_unbased_chunk(src_bytes.as_ptr(), copy_bytes.as_mut_ptr()) },
++            64
++        );
++        assert!(copy_bytes[64..128].iter().all(|&b| b == 0xee));
++        // 5. Sparse across multiple 64B blocks.
++        let positions = [0, 63, 128, 255, 1024, 1025, 2048 + 47, CHUNK - 1];
++        for &p in &positions {
++            src_bytes[p] ^= 0x55;
++        }
++        assert_eq!(
++            unsafe { copy_in_unbased_chunk(src_bytes.as_ptr(), copy_bytes.as_mut_ptr()) },
++            positions.len().to_u64()
++        );
++        assert_eq!(copy_bytes, src_bytes);
++    }
++
++    #[test]
++    fn store_aligned_subword_fast_paths_preserve_unchanged_and_other_bytes() {
++        let patterns: &[u64] = &[
++            0x0000_0000_0000_0000,
++            0x0000_0000_0000_00ff,
++            0x0000_0000_0000_ffff, // u16 low
++            0x0000_0000_ffff_0000, // u16 high
++            0x0000_0000_00ff_ffff, // RGBX low
++            0x0000_0000_ffff_ff00, // XRGB low
++            0x0000_0000_ffff_ffff, // u32 low
++            0xffff_0000_0000_0000, // u16 high in upper u32
++            0x00ff_ffff_0000_0000, // RGBX high
++            0xffff_ff00_0000_0000, // XRGB high
++            0xffff_ffff_0000_0000, // u32 high
++            0x00ff_ffff_00ff_ffff, // dual RGBX
++            0xffff_ff00_ffff_ff00, // dual XRGB
++            0xff00_ff00_00ff_00ff, // sparse non-contiguous
++            0xffff_ffff_ffff_ffff, // full u64
++        ];
++        let base_word = 0x1122_3344_5566_7788_u64;
++        let new_word = 0xaabb_ccdd_eeff_0011_u64;
++        let keep_masks: &[Option<u64>] = &[
++            None,
++            Some(base_word),
++            Some(base_word ^ 0x0000_0000_0000_00ff),
++            Some(base_word ^ 0x0000_0000_0000_ff00),
++            Some(base_word ^ 0x00ff_0000_0000_0000),
++            Some(base_word ^ 0x0101_0101_0101_0101),
++        ];
++        for &pat in patterns {
++            for &other in keep_masks {
++                let mut buf = [0_u64; 1];
++                buf[0] = other.unwrap_or(base_word);
++                let new = (base_word & !pat) | (new_word & pat);
++                let mut expected = buf[0].to_le_bytes();
++                let new_b = new.to_le_bytes();
++                let was_b = base_word.to_le_bytes();
++                let other_b = other.map(u64::to_le_bytes);
++                let mut expected_written = 0_u64;
++                for i in 0..8 {
++                    let changed = new_b[i] != was_b[i];
++                    let kept = other_b.is_some_and(|o| o[i] != was_b[i]);
++                    if changed && !kept {
++                        expected[i] = new_b[i];
++                        expected_written += 1;
++                    }
++                }
++                let written =
++                    unsafe { store(buf.as_mut_ptr().cast(), new, base_word, other) };
++                assert_eq!(written, expected_written, "pat={pat:#x} other={other:#x?}");
++                assert_eq!(
++                    buf[0].to_le_bytes(),
++                    expected,
++                    "pat={pat:#x} other={other:#x?}"
++                );
++            }
++        }
++    }
+ }
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+index f47222c96c2981b23c18b2cd9acfe196e24abc1d..cdc8e340de8215f630a3a68da4109afa878fb74e 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+@@ -952,6 +952,29 @@ pub const SHARED_INVALIDATED_BYTES_CODE: &str = "rt-shared-invalidated-bytes";
+ /// work goes on as after a success.
+ pub const SHARED_COHERENCE_FAILURES_CODE: &str = "rt-shared-coherence-failures";
+ 
++/// The code of the host nanoseconds spent inside `vkFlushMappedMemoryRanges` over Shared memory
++/// (`Metrics::shared_flush_nanos`).
++pub const SHARED_FLUSH_NS_CODE: &str = "rt-shared-flush-ns";
++
++/// The code of the host nanoseconds spent inside `vkInvalidateMappedMemoryRanges` over Shared
++/// memory (`Metrics::shared_invalidate_nanos`).
++pub const SHARED_INVALIDATE_NS_CODE: &str = "rt-shared-invalidate-ns";
++
++/// The code of the Shared bytes flushed before submission (`Metrics::shared_reach_flushed_bytes`).
++pub const SHARED_REACH_FLUSHED_BYTES_CODE: &str = "rt-shared-reach-flushed-bytes";
++
++/// The code of the Shared bytes flushed at command buffer retirement
++/// (`Metrics::shared_retire_flushed_bytes`).
++pub const SHARED_RETIRE_FLUSHED_BYTES_CODE: &str = "rt-shared-retire-flushed-bytes";
++
++/// The code of the Shared bytes flushed before a shared event signal is visible to the host
++/// (`Metrics::shared_event_flushed_bytes`).
++pub const SHARED_EVENT_FLUSHED_BYTES_CODE: &str = "rt-shared-event-flushed-bytes";
++
++/// The code of the Shared bytes flushed for runtime staging accesses
++/// (`Metrics::shared_staging_flushed_bytes`).
++pub const SHARED_STAGING_FLUSHED_BYTES_CODE: &str = "rt-shared-staging-flushed-bytes";
++
+ /// The code of rt's makes of a texture in place over host memory that copied the bytes under it
+ /// out and back, each counted once its wait returned (`Metrics::restoring_makes`), an amount on
+ /// the counts line ([`fold_metrics`]; the module's docs, "Its restoring makes' waits").
+@@ -1418,7 +1441,7 @@ const UNKEPT_KIND_METRICS: usize = 16;
+ /// Private memory, the render makes' parts, and the command buffers by their wait to their
+ /// scheduling, the waits' sum and the segments held for an event by their hold, and the
+ /// submissions during frees and their time.
+-const FOLDED_METRICS: usize = OVER_COPY_METRICS + UNKEPT_KIND_METRICS + 127;
++const FOLDED_METRICS: usize = OVER_COPY_METRICS + UNKEPT_KIND_METRICS + 138;
+ 
+ /// The metrics the counts line carries at their highest ([`highest_metrics`]): rt's maxima since
+ /// a device was made.
+@@ -1973,7 +1996,7 @@ fn folded_counts(m: &rt::Metrics) -> [(&'static str, u64); FOLDED_METRICS] {
+     let unkept = unkept_kind_counts(m);
+     let waits = long_waits(&m.commit_to_scheduled);
+     let holds = long_waits(&m.event_holds);
+-    let more = [
++    let more: [(&'static str, u64); FOLDED_METRICS - OVER_COPY_METRICS - UNKEPT_KIND_METRICS] = [
+         (HELD_FOR_ROOM_CODE, m.held_for_room),
+         (CACHE_WRITES_DROPPED_CODE, m.cache_writes_dropped),
+         (CACHE_BYTES_WRITTEN_CODE, m.cache_bytes_written),
+@@ -2077,6 +2100,24 @@ fn folded_counts(m: &rt::Metrics) -> [(&'static str, u64); FOLDED_METRICS] {
+         (SHARED_INVALIDATES_CODE, m.shared_invalidates),
+         (SHARED_INVALIDATED_BYTES_CODE, m.shared_invalidated_bytes),
+         (SHARED_COHERENCE_FAILURES_CODE, m.shared_coherence_failures),
++        (SHARED_FLUSH_NS_CODE, m.shared_flush_nanos),
++        (SHARED_INVALIDATE_NS_CODE, m.shared_invalidate_nanos),
++        (
++            SHARED_REACH_FLUSHED_BYTES_CODE,
++            m.shared_reach_flushed_bytes,
++        ),
++        (
++            SHARED_RETIRE_FLUSHED_BYTES_CODE,
++            m.shared_retire_flushed_bytes,
++        ),
++        (
++            SHARED_EVENT_FLUSHED_BYTES_CODE,
++            m.shared_event_flushed_bytes,
++        ),
++        (
++            SHARED_STAGING_FLUSHED_BYTES_CODE,
++            m.shared_staging_flushed_bytes,
++        ),
+         (RESTORING_MAKES_CODE, m.restoring_makes),
+         (RESTORING_MAKE_DRAIN_NS_CODE, m.restoring_make_drain_nanos),
+         (RESTORING_MAKE_WAIT_NS_CODE, m.restoring_make_wait_nanos),
+@@ -4839,6 +4880,12 @@ mod tests {
+             SHARED_INVALIDATES_CODE,
+             SHARED_INVALIDATED_BYTES_CODE,
+             SHARED_COHERENCE_FAILURES_CODE,
++            SHARED_FLUSH_NS_CODE,
++            SHARED_INVALIDATE_NS_CODE,
++            SHARED_REACH_FLUSHED_BYTES_CODE,
++            SHARED_RETIRE_FLUSHED_BYTES_CODE,
++            SHARED_EVENT_FLUSHED_BYTES_CODE,
++            SHARED_STAGING_FLUSHED_BYTES_CODE,
+             RESTORING_MAKES_CODE,
+             RESTORING_MAKE_DRAIN_NS_CODE,
+             RESTORING_MAKE_WAIT_NS_CODE,
+@@ -4956,6 +5003,12 @@ mod tests {
+         m.shared_flushed_bytes = 40_960;
+         m.shared_invalidates = 4;
+         m.shared_invalidated_bytes = 8_192;
++        m.shared_flush_nanos = 100_000;
++        m.shared_invalidate_nanos = 250_000;
++        m.shared_reach_flushed_bytes = 20_480;
++        m.shared_retire_flushed_bytes = 12_288;
++        m.shared_event_flushed_bytes = 4_096;
++        m.shared_staging_flushed_bytes = 4_096;
+         m.restoring_makes = 2;
+         m.restoring_make_drain_nanos = 1_000_000;
+         m.restoring_make_wait_nanos = 3_000_000;
+@@ -5067,6 +5120,12 @@ mod tests {
+         m.shared_invalidates = 4 + 6;
+         m.shared_invalidated_bytes = 8_192 + 12_288;
+         m.shared_coherence_failures = 1;
++        m.shared_flush_nanos = 100_000 + 300_000;
++        m.shared_invalidate_nanos = 250_000 + 450_000;
++        m.shared_reach_flushed_bytes = 20_480 + 32_768;
++        m.shared_retire_flushed_bytes = 12_288 + 16_384;
++        m.shared_event_flushed_bytes = 4_096 + 8_192;
++        m.shared_staging_flushed_bytes = 4_096 + 4_096;
+         m.restoring_makes = 2 + 3;
+         m.restoring_make_drain_nanos = 1_000_000 + 500_000;
+         m.restoring_make_wait_nanos = 3_000_000 + 7_000_000;
+@@ -5119,7 +5178,8 @@ mod tests {
+                 98_304, 9, 4, 4_250_000, 6, 28_500_000, 3, 1, 2, 3, 9_000, 2, 3, 1, 7, 5, 11, 2,
+                 10, 4, 14_745_600, 5, 41_472_000, 3, 24_883_200, 3, 6, 13, 9, 4, 12, 5, 8, 6, 19,
+                 21, 17, 3, 3_145_728, 2_359_296, 786_432, 1_572_864, 786_432, 786_432, 24, 10, 246,
+-                5, 18_750_000, 3, 1_300_000, 6, 1, 1, 2, 1, 1, 25, 102_400, 10, 20_480, 1, 5,
++                5, 18_750_000, 3, 1_300_000, 6, 1, 1, 2, 1, 1, 25, 102_400, 10, 20_480, 1,
++                400_000, 700_000, 53_248, 28_672, 12_288, 8_192, 5,
+                 1_500_000, 10_000_000, 7, 2, 7_000_000, 7, 3, 5, 3_300, 30, 5, 1, 6, 3_150, 3_310,
+                 20, 2, 1, 12, 65, 9, 9, 10, 3, 3, 1, 1, 1, 5, 1, 8, 6, 8192, 4096, 3, 64_000_000,
+                 3, 3, 1_300_000, 3, 1, 43_000_000, 220_000, 57_500_000, 3, 51_800_000
