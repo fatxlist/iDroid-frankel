@@ -124,13 +124,22 @@ class FrameHint {
       return strncmp(comm, prefix, length) == 0 &&
              (comm[length] == '-' || comm[length] == '\n' || comm[length] == '\0');
     };
+    const auto matches_indexed = [comm](const char* prefix, size_t length) {
+      if (strncmp(comm, prefix, length) != 0) return false;
+      const char* p = comm + length;
+      if (*p < '0' || *p > '9') return false;
+      while (*p >= '0' && *p <= '9') ++p;
+      return *p == '\0' || *p == '\n';
+    };
     if (strncmp(comm, "reims-vgpu.wind", 15) == 0) return ThreadKind::kWindow;
     if (strncmp(comm, "m2v-submit", 10) == 0 || strncmp(comm, "m2v-complete", 12) == 0 ||
         strncmp(comm, "gpu-service", 11) == 0 || strncmp(comm, "display-link", 12) == 0)
       return ThreadKind::kFrame;
     if (strncmp(comm, "rvg-control", 11) == 0 || strncmp(comm, "rvg-refresh", 11) == 0 ||
         strncmp(comm, "rvg-ring0-", 10) == 0 || matches_worker("rvg-helper", 10) ||
-        strncmp(comm, "rvg-surfaces-", 13) == 0 || strncmp(comm, "rvg-into-pages", 14) == 0)
+        strncmp(comm, "rvg-surfaces-", 13) == 0 || strncmp(comm, "rvg-into-pages", 14) == 0 ||
+        strncmp(comm, "reims-vgpu.rt-h", 15) == 0 || strncmp(comm, "reims-vgpu.page", 15) == 0 ||
+        matches_indexed("rvg-views-", 10))
       return ThreadKind::kVgpuCore;
     if (matches_worker("rvg-queue", 9) || matches_worker("rvg-lane", 8) ||
         strncmp(comm, "gpu-client-", 11) == 0)
