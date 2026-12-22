@@ -68,3 +68,4 @@ gpu-resolve-real-host-VkDeviceAddress-for-unpinned-b.patch
 guest-advertise-ASTC-LDR-texture-compression-support.patch
 guest-support-opaque-pointees-and-note-argument-bind.patch
 perf-rt-Waves-12-14-idle-PSO-trim-hot-chunk-trackers.patch
+Allow-registering-external-dma-bufs-for-host-ranges-.patch
