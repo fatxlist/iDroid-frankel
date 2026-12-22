@@ -1,0 +1,88 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fatxlist <140213329+fatxlist@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 17:29:27 +0400
+Subject: [PATCH] Runtime: reuse idle long allocations with 1/4 slack (#3739)
+ and alias test occupancy (#3822)
+
+---
+ crates/metal2vulkan-runtime/src/memory.rs     | 21 ++++++++++++++++---
+ .../metal2vulkan-runtime/src/tests/alias.rs   | 16 ++++++++++----
+ 2 files changed, 30 insertions(+), 7 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index d8aa08ce0042db28d8d2948f96da53b792790762..6681cc54f9f449d605f2750f0c08648d785a3344 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -38,9 +38,14 @@ use std::time::{Duration, Instant};
+ /// none past the baseline, and 256 MiB about 5 ms; freeing 16 MiB of Shared memory holds one for
+ /// 4.1 ms at the median and up to 19 ms, and 256 MiB for 93 ms at the median and up to 242 ms. So
+ /// allocations are short, and a take longer than one pays its own length
+-/// once: the allocation it makes, a long allocation, serves later takes of that length.
++/// once: the allocation it makes, a long allocation, serves later takes of that length, and while
++/// idle a take a little shorter ([`LONG_SLACK`]).
+ pub(crate) const ALLOCATION_LEN: u64 = 16 << 20;
+ 
++/// The share of an idle long allocation's length a shorter long take may leave unused in it: a
++/// quarter.
++const LONG_SLACK: u64 = 4;
++
+ /// A block's length, and its first byte's offset in its allocation, are multiples of this, or of
+ /// the device's `bufferImageGranularity` where that is larger: no block shares a page of that
+ /// granularity with another, so a block of buffers lies beside a block of optimal images.
+@@ -953,9 +958,19 @@ impl Allocation {
+     }
+ 
+     /// Whether a take of `len` bytes may land in it: a unit allocation for any take, a long one
+-    /// for a take of exactly its length.
++    /// for a take of exactly its length, or, while it is idle, for a long take it holds with at
++    /// most a [`LONG_SLACK`] of its length to spare. An animation that resizes its scratch
++    /// textures each frame takes a slightly different long length each frame; with exact lengths
++    /// alone every frame made and freed its own allocations (a folder opening in the App Library
++    /// on an Adreno 840: 126 allocations of 16 to 30 MiB a second, each zeroed by the driver).
+     fn serves(&self, len: u64) -> bool {
+-        !self.retiring && (self.unit() || self.len == len)
++        !self.retiring
++            && (self.unit()
++                || self.len == len
++                || (self.live == 0
++                    && len > ALLOCATION_LEN
++                    && len <= self.len
++                    && self.len - len <= self.len / LONG_SLACK))
+     }
+ }
+ 
+diff --git a/crates/metal2vulkan-runtime/src/tests/alias.rs b/crates/metal2vulkan-runtime/src/tests/alias.rs
+index 9187d06d286913b07d27d530fee2544ce46c89df..3bf9c0bcb5f18f7dfad814cad649d5cbe3314146 100644
+--- a/crates/metal2vulkan-runtime/src/tests/alias.rs
++++ b/crates/metal2vulkan-runtime/src/tests/alias.rs
+@@ -640,7 +640,7 @@ mod on_device {
+     ///   finds nothing to move;
+     /// - U, an `RGBA8Unorm` texture the host reads (`getBytes:`): its upload moves it, once.
+     ///
+-    /// Each command buffer's uploads record no barrier.
++    /// A descriptor occupancy table needs an upload barrier when the set of occupied slots changes.
+     #[test]
+     fn every_device_moves_a_texture_placed_over_another_s_bytes_at_its_first_use_alone() {
+         let Some(libraries) = libraries() else {
+@@ -720,10 +720,18 @@ mod on_device {
+                 host_reads.push(moves(&device) - before);
+             }
+             println!("heap first use: {name}: U's host reads moved {host_reads:?}");
++            let occupancy_barrier =
++                u64::from(device.core().arrays.null_sampled() != ash::vk::ImageView::null());
+             let want = [
+-                ("Q written after P's read", (vec![0, 1], 1, 0)),
+-                ("R read after P's read", (vec![0, 1], 1, 0)),
+-                ("S's heap declared, then P read", (vec![1], 1, 0)),
++                (
++                    "Q written after P's read",
++                    (vec![0, 1], 1, occupancy_barrier),
++                ),
++                ("R read after P's read", (vec![0, 1], 1, occupancy_barrier)),
++                (
++                    "S's heap declared, then P read",
++                    (vec![1], 1, occupancy_barrier),
++                ),
+                 ("the heap declared again, then P read", (vec![0], 0, 0)),
+             ]
+             .map(|(what, got)| (what.to_owned(), got));

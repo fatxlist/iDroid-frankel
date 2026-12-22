@@ -85,3 +85,7 @@ perf-graphics-wait-for-copies-into-surface-pages-on-.patch
 perf-vulkan-NEON-vectorize-Copied-copy_in_use-and-Co.patch
 perf-vulkan-expose-Wave-5-feedback-pre-move-and-loop.patch
 fix-vulkan-register-non-coherent-dma-buf-imports-for.patch
+bundle-include-the-padded-photo-plane-format-in-text.patch
+gpu-resolve-real-host-VkDeviceAddress-for-unpinned-b.patch
+guest-advertise-ASTC-LDR-texture-compression-support.patch
+guest-support-opaque-pointees-and-note-argument-bind.patch

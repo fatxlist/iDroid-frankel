@@ -1,0 +1,295 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=C3=81d=C3=A1m=20Hidegkuti?= <adam.hidegkuti@gmail.com>
+Date: Mon, 21 Dec 2026 22:25:13 +0100
+Subject: [PATCH] guest: advertise ASTC LDR texture compression support on
+ RgfxMetalDevice
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Propagate the Vulkan physical device's textureCompressionASTC_LDR feature
+through Facts/IdentityFlags and a trailing 8-byte aligned field in
+RgfxDeviceInfo (preserving all existing field offsets) to RgfxCaps, and
+return it from -[RgfxMetalDevice supportsASTCTextureCompression] and
+-[RgfxMetalDevice isASTCPixelFormatsSupported].
+
+Under feature profile 10002 the base device answers NO to both queries,
+causing apps like VFX (Weather's .ktx cloud textures) to fall back to
+ImageIO software conversion, which fails on several cloud assets. Gating
+on the host's textureCompressionASTC_LDR avoids advertising ASTC on
+Vulkan drivers that cannot sample ASTC LDR natively.
+
+Upstream-Status: Pending
+Signed-off-by: Ádám Hidegkuti <adam.hidegkuti@gmail.com>
+---
+ .../include/reims_graphics_wire.h                 |  9 +++++++--
+ crates/reims-vgpu-graphics/src/wire.rs            | 13 +++++++++----
+ .../reims-vgpu-vulkan/src/core/platform/caps.rs   |  1 +
+ .../src/core/testkit/impls/device.rs              |  1 +
+ .../reims-vgpu-vulkan/src/rt_platform/answers.rs  |  4 ++++
+ .../reims-vgpu-vulkan/src/rt_platform/device.rs   |  1 +
+ crates/reims-vgpu/src/graphics/device_info.rs     |  9 +++++++++
+ guest/bundle/src/RgfxCaps.cpp                     |  5 +++++
+ guest/bundle/src/RgfxCaps.hpp                     |  2 ++
+ guest/bundle/src/RgfxMetalDevice.mm               | 15 +++++++++++++++
+ guest/bundle/src/RgfxWireLayout.cpp               |  2 +-
+ guest/bundle/tests/protocol_members.txt           |  4 ++--
+ 12 files changed, 57 insertions(+), 9 deletions(-)
+
+diff --git a/crates/reims-vgpu-graphics/include/reims_graphics_wire.h b/crates/reims-vgpu-graphics/include/reims_graphics_wire.h
+index fe1bd9110d07f19ef4884d7b0da054512242e96b..718314919a9d64890269e68c38831f03cb4147ab 100644
+--- a/crates/reims-vgpu-graphics/include/reims_graphics_wire.h
++++ b/crates/reims-vgpu-graphics/include/reims_graphics_wire.h
+@@ -2246,9 +2246,9 @@
+ #define RGFX_VT_RING_DATA_SIZE 2097152
+ 
+ // Where the video caps ([`RgfxVideoCaps`]) sit in the region: right after the device-info blob
+-// (whose size is 1432 bytes and 64 per format), written with it at the device's init. A host
++// (whose size is 1440 bytes and 64 per format), written with it at the device's init. A host
+ // older than them leaves the bytes zero, which read as no codec.
+-#define RGFX_VIDEO_CAPS_OFFSET ((RGFX_DEVICE_INFO_OFFSET + 1432) + (64 * (uint64_t)RGFX_DEVICE_INFO_FORMATS))
++#define RGFX_VIDEO_CAPS_OFFSET ((RGFX_DEVICE_INFO_OFFSET + 1440) + (64 * (uint64_t)RGFX_DEVICE_INFO_FORMATS))
+ 
+ // A pad to the ring's end: its `size` covers the bytes left, 8 or more, and it has no `seqno`.
+ #define RGFX_MSG_PAD 0
+@@ -5525,6 +5525,11 @@ typedef struct {
+   // Each pixel format's answers, `format_count` in use; a format the blob does
+   // not list has none.
+   RgfxFormatAnswers formats[RGFX_DEVICE_INFO_FORMATS];
++  // 1 where the host supports native ASTC LDR 2D textures (`textureCompressionASTC_LDR`);
++  // 0 otherwise or from a host older than the field.
++  uint8_t supports_astc_texture_compression;
++  // Keeps the struct size a multiple of 8; 0.
++  uint8_t reserved_astc[7];
+ } RgfxDeviceInfo;
+ 
+ // `DISPLAY_BOUNDS`: display `display` lies at (`min_x`, `min_y`) up to (`max_x`, `max_y`), the
+diff --git a/crates/reims-vgpu-graphics/src/wire.rs b/crates/reims-vgpu-graphics/src/wire.rs
+index 0229a7794334dd786f206256a4218eaed27bfe15..56ea867e2bcb73671a0692dddae443cd1b0c43ad 100644
+--- a/crates/reims-vgpu-graphics/src/wire.rs
++++ b/crates/reims-vgpu-graphics/src/wire.rs
+@@ -1058,10 +1058,10 @@ pub const RGFX_VT_RING_OFFSET: u64 = RGFX_CONTROL_COMPLETE_OFFSET + RGFX_CONTROL
+ pub const RGFX_VT_RING_DATA_SIZE: u32 = 0x20_0000;
+ 
+ /// Where the video caps ([`RgfxVideoCaps`]) sit in the region: right after the device-info blob
+-/// (whose size is 1432 bytes and 64 per format), written with it at the device's init. A host
++/// (whose size is 1440 bytes and 64 per format), written with it at the device's init. A host
+ /// older than them leaves the bytes zero, which read as no codec.
+ pub const RGFX_VIDEO_CAPS_OFFSET: u64 =
+-    RGFX_DEVICE_INFO_OFFSET + 1432 + 64 * RGFX_DEVICE_INFO_FORMATS as u64;
++    RGFX_DEVICE_INFO_OFFSET + 1440 + 64 * RGFX_DEVICE_INFO_FORMATS as u64;
+ 
+ /// A ring's header, at the start of the ring: each field in a 64-byte line of its own, so the
+ /// producer's and the consumer's writes never share a cache line.
+@@ -5553,6 +5553,11 @@ pub struct RgfxDeviceInfo {
+     /// Each pixel format's answers, `format_count` in use; a format the blob does
+     /// not list has none.
+     pub formats: [RgfxFormatAnswers; RGFX_DEVICE_INFO_FORMATS],
++    /// 1 where the host supports native ASTC LDR 2D textures (`textureCompressionASTC_LDR`);
++    /// 0 otherwise or from a host older than the field.
++    pub supports_astc_texture_compression: u8,
++    /// Keeps the struct size a multiple of 8; 0.
++    pub reserved_astc: [u8; 7],
+ }
+ 
+ impl Default for RgfxDeviceInfo {
+@@ -6450,7 +6455,7 @@ const _: () = {
+     assert!(RGFX_LIBRARY_BYTES_OFFSET as usize == size_of::<RgfxLibraryCreate>());
+     assert!(size_of::<RgfxFormatAnswers>() == 64);
+     assert!(core::mem::offset_of!(RgfxFormatAnswers, linear_alignment) == 0x3e);
+-    assert!(size_of::<RgfxDeviceInfo>() == 1432 + 64 * RGFX_DEVICE_INFO_FORMATS);
++    assert!(size_of::<RgfxDeviceInfo>() == 1440 + 64 * RGFX_DEVICE_INFO_FORMATS);
+     assert!(core::mem::offset_of!(RgfxDeviceInfo, formats) == 1432);
+     assert!(core::mem::offset_of!(RgfxDeviceInfo, family_answers) == 976);
+     assert!(core::mem::offset_of!(RgfxDeviceInfo, name) == 1112);
+@@ -6695,7 +6700,7 @@ mod tests {
+         info.format_count = 1;
+         info.formats[0].format = 80;
+         info.formats[0].sparse_tiles[0] = [64, 64, 1];
+-        assert_eq!(info.as_bytes().len(), 1432 + 64 * RGFX_DEVICE_INFO_FORMATS);
++        assert_eq!(info.as_bytes().len(), 1440 + 64 * RGFX_DEVICE_INFO_FORMATS);
+         assert_eq!(
+             RgfxDeviceInfo::read_from_bytes(info.as_bytes()).unwrap(),
+             info
+diff --git a/crates/reims-vgpu-vulkan/src/core/platform/caps.rs b/crates/reims-vgpu-vulkan/src/core/platform/caps.rs
+index c92dcf51e9465b045aeeaeee18c07ecf89c988a2..ed11041de90465a23aeb906f1d590d3801ef4b1d 100644
+--- a/crates/reims-vgpu-vulkan/src/core/platform/caps.rs
++++ b/crates/reims-vgpu-vulkan/src/core/platform/caps.rs
+@@ -267,6 +267,7 @@ caps_struct! {
+     supports_32bit_msaa,
+     supports_query_texture_lod,
+     supports_bc_texture_compression,
++    supports_astc_texture_compression,
+     supports_pull_model_interpolation,
+     are_barycentric_coords_supported,
+     supports_shader_barycentric_coordinates,
+diff --git a/crates/reims-vgpu-vulkan/src/core/testkit/impls/device.rs b/crates/reims-vgpu-vulkan/src/core/testkit/impls/device.rs
+index dda046913e12f9deaaf9f2928b6111d28928fb5d..dd5257df4d12f297365ba27fbdb511d260927dc9 100644
+--- a/crates/reims-vgpu-vulkan/src/core/testkit/impls/device.rs
++++ b/crates/reims-vgpu-vulkan/src/core/testkit/impls/device.rs
+@@ -1355,6 +1355,7 @@ pub fn fake_identity_caps() -> IdentityCaps {
+             supports_32bit_msaa: Some(true),
+             supports_query_texture_lod: Some(true),
+             supports_bc_texture_compression: Some(true),
++            supports_astc_texture_compression: Some(true),
+             supports_pull_model_interpolation: Some(true),
+             are_barycentric_coords_supported: Some(true),
+             supports_shader_barycentric_coordinates: Some(true),
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/answers.rs b/crates/reims-vgpu-vulkan/src/rt_platform/answers.rs
+index 99d603cac0193a330a4b22f335d59ec74eb81dba..411dfcf9bbda45e94283afe1a9d8d1da01b989c8 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/answers.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/answers.rs
+@@ -190,6 +190,8 @@ pub struct Facts {
+     pub sample_counts: [bool; 4],
+     /// `textureCompressionBC`.
+     pub bc: bool,
++    /// `textureCompressionASTC_LDR`.
++    pub astc_ldr: bool,
+     /// Whether rt enabled `VK_KHR_fragment_shader_barycentric`.
+     pub barycentrics: bool,
+     /// Whether the device filters `R32_SFLOAT`, `R32G32_SFLOAT` and `R32G32B32A32_SFLOAT` each
+@@ -431,6 +433,7 @@ pub fn identity(
+             supports_32bit_msaa: Some(facts.float32_msaa),
+             supports_query_texture_lod: Some(true),
+             supports_bc_texture_compression: Some(facts.bc),
++            supports_astc_texture_compression: Some(facts.astc_ldr),
+             supports_pull_model_interpolation: Some(true),
+             are_barycentric_coords_supported: Some(facts.barycentrics),
+             supports_shader_barycentric_coordinates: Some(facts.barycentrics),
+@@ -470,6 +473,7 @@ pub(crate) mod tests {
+             unified_memory: true,
+             sample_counts: [true, true, true, false],
+             bc: true,
++            astc_ldr: true,
+             barycentrics: true,
+             float32_filtering: true,
+             float32_msaa: true,
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+index ed4a26b07006b68a0243551ff0b2a3e3714f6821..ef5bc8c5c954e6b150575393cf1de5b723fb2733 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+@@ -3025,6 +3025,7 @@ fn facts(
+         unified_memory: device.has_unified_memory(),
+         sample_counts: SAMPLE_COUNTS.map(sampled),
+         bc: features.texture_compression_bc == vk::TRUE,
++        astc_ldr: features.texture_compression_astc_ldr == vk::TRUE,
+         barycentrics,
+         float32_filtering: filtering,
+         float32_msaa: msaa,
+diff --git a/crates/reims-vgpu/src/graphics/device_info.rs b/crates/reims-vgpu/src/graphics/device_info.rs
+index 2339ae6a31ad16d8f2dcc7fa8ec77ba80509baf2..4dbda6708363cdea0ab8fedd683f08533dd94b00 100644
+--- a/crates/reims-vgpu/src/graphics/device_info.rs
++++ b/crates/reims-vgpu/src/graphics/device_info.rs
+@@ -776,6 +776,7 @@ pub fn device_info(
+         g.supports_placement_sparse,
+     ];
+     info.identity_flags = identity_flags.map(known);
++    info.supports_astc_texture_compression = known(g.supports_astc_texture_compression);
+     info.counter_sampling = identity.counter_sampling.map(known);
+     let mut format_count = 0;
+     for (out, answers) in info.formats.iter_mut().zip(&identity.formats) {
+@@ -1143,6 +1144,14 @@ mod tests {
+         assert_eq!(info.identity_flags[14], 1);
+         assert_eq!(info.identity_flags[15], 0);
+         assert_eq!(info.identity_flags[18], 0);
++        assert_eq!(info.supports_astc_texture_compression, 1);
++        let mut no_astc = identity.clone();
++        no_astc.flags.supports_astc_texture_compression = Some(false);
++        assert_eq!(
++            device_info(&caps, no_astc, 4, GuestArch::X86_64, None)
++                .supports_astc_texture_compression,
++            0
++        );
+         assert_eq!(info.counter_sampling, [0; 5]);
+         // recommended_max_working_set_size first, the rate maps' layers at 14 (the platform's 2),
+         // the driver's feature profile and FP configs last, the platform's.
+diff --git a/guest/bundle/src/RgfxCaps.cpp b/guest/bundle/src/RgfxCaps.cpp
+index c89f04cf15cb65439f7555e392982949292b7f44..39b31ea4d4b5a70405c4898b13c709ccd5bc19be 100644
+--- a/guest/bundle/src/RgfxCaps.cpp
++++ b/guest/bundle/src/RgfxCaps.cpp
+@@ -175,6 +175,11 @@ bool RgfxCaps::identityFlag(RgfxIdentityFlag which) const
+ 	return m_info.identity_flags[which] != 0;
+ }
+ 
++bool RgfxCaps::supportsASTCTextureCompression() const
++{
++	return m_info.supports_astc_texture_compression != 0;
++}
++
+ bool RgfxCaps::supportsSampleCount(uint32_t count) const
+ {
+ 	switch (count) {
+diff --git a/guest/bundle/src/RgfxCaps.hpp b/guest/bundle/src/RgfxCaps.hpp
+index 57207a381d027fe8bd4baae7d130ea6e74c761ec..174c831310dd77a90dd255e2d5e520a99c225856 100644
+--- a/guest/bundle/src/RgfxCaps.hpp
++++ b/guest/bundle/src/RgfxCaps.hpp
+@@ -311,6 +311,8 @@ public:
+ 	uint64_t size(RgfxSize which) const;
+ 	/// One of the 19 BOOL identity answers.
+ 	bool identityFlag(RgfxIdentityFlag which) const;
++	/// Whether the host supports native ASTC LDR 2D textures (`textureCompressionASTC_LDR`).
++	bool supportsASTCTextureCompression() const;
+ 	/// `supportsTextureSampleCount:` of `count` (1, 2, 4 or 8; any other is no).
+ 	bool supportsSampleCount(uint32_t count) const;
+ 	/// `supportsPrimitiveType:` of the raw `MTLPrimitiveType` `type` (0..9).
+diff --git a/guest/bundle/src/RgfxMetalDevice.mm b/guest/bundle/src/RgfxMetalDevice.mm
+index 385b6e2a7bece044468d919a1d472b5005d52e22..f5dfb13c1971564d25db947fae567a8daabee7a7 100644
+--- a/guest/bundle/src/RgfxMetalDevice.mm
++++ b/guest/bundle/src/RgfxMetalDevice.mm
+@@ -2101,6 +2101,21 @@ static NSString *rgfxHostNameOf(const RgfxCaps &caps)
+ 	return _caps.identityFlag(kRgfxIdentitySupportsBCTextureCompression);
+ }
+ 
++// ASTC LDR 2D textures are supported when the host Vulkan device reports
++// `textureCompressionASTC_LDR`, while the base device answers these queries NO
++// under feature profile 10002. Apps like VFX (Weather's .ktx cloud textures)
++// otherwise fall back to ImageIO software conversion, which fails on several
++// cloud assets.
++- (BOOL)supportsASTCTextureCompression
++{
++	return _caps.supportsASTCTextureCompression();
++}
++
++- (BOOL)isASTCPixelFormatsSupported
++{
++	return _caps.supportsASTCTextureCompression();
++}
++
+ - (BOOL)supportsPullModelInterpolation
+ {
+ 	return _caps.identityFlag(kRgfxIdentitySupportsPullModelInterpolation);
+diff --git a/guest/bundle/src/RgfxWireLayout.cpp b/guest/bundle/src/RgfxWireLayout.cpp
+index 7ffb2b66a0f35a763dbe7d49d9c1b778bd419bd9..b359e1346c658c7a5a2726edeb4ada726a96b6b2 100644
+--- a/guest/bundle/src/RgfxWireLayout.cpp
++++ b/guest/bundle/src/RgfxWireLayout.cpp
+@@ -52,7 +52,7 @@ static_assert(sizeof(RgfxLibraryLookup) == 64, "RgfxLibraryLookup");
+ static_assert(sizeof(RgfxFormatAnswers) == 64, "RgfxFormatAnswers");
+ static_assert(__builtin_offsetof(RgfxFormatAnswers, linear_alignment) == 0x3e,
+               "RgfxFormatAnswers linear_alignment");
+-static_assert(sizeof(RgfxDeviceInfo) == 1432 + 64 * RGFX_DEVICE_INFO_FORMATS, "RgfxDeviceInfo");
++static_assert(sizeof(RgfxDeviceInfo) == 1440 + 64 * RGFX_DEVICE_INFO_FORMATS, "RgfxDeviceInfo");
+ static_assert(__builtin_offsetof(RgfxDeviceInfo, formats) == 1432, "RgfxDeviceInfo formats");
+ static_assert(__builtin_offsetof(RgfxDeviceInfo, family_answers) == 976,
+               "RgfxDeviceInfo family_answers");
+diff --git a/guest/bundle/tests/protocol_members.txt b/guest/bundle/tests/protocol_members.txt
+index 68bb355a05952fe177b75f9cdf2288f70b9dd72b..13d5f42b65efde897a228780fde56a4fab7055d8 100644
+--- a/guest/bundle/tests/protocol_members.txt
++++ b/guest/bundle/tests/protocol_members.txt
+@@ -485,7 +485,7 @@ indirectArgumentBufferCapabilities base %base-spi
+ indirectArgumentBufferDecodingData base %base-spi
+ iosurfaceReadOnlyTextureAlignmentBytes metal %iosurface-rows
+ iosurfaceTextureAlignmentBytes metal %iosurface-rows
+-isASTCPixelFormatsSupported base %base-spi
++isASTCPixelFormatsSupported implemented
+ isAnisoSampleFixSupported base %base-spi
+ isBCTextureCompressionSupported base %base-spi
+ isClampToHalfBorderSupported base %base-spi
+@@ -801,7 +801,7 @@ supportsAIRNTBinaryArchiveFunctionPointers base %base-spi
+ supportsAIRNTBinaryArchiveSpecializedFunctions base %base-spi
+ supportsAIRNTBinaryArchiveStitchedFunctions base %base-spi
+ supportsASTCHDRTextureCompression base %base-spi
+-supportsASTCTextureCompression base %base-spi
++supportsASTCTextureCompression implemented
+ supportsAlphaYUVFormats base %base-spi
+ supportsAnisoSampleFix base %base-spi
+ supportsArgumentBuffers implemented
