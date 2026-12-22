@@ -788,7 +788,7 @@ void test_workload_reset_and_report2() {
   fake.now = 1000000000LL;
   FrameHint::Seams s = test_seams();
   s.notify_workload_reset = [](void*, bool cpu, bool gpu, const char*) {
-    if (cpu && gpu) ++reset_calls;
+    if (cpu && !gpu) ++reset_calls;
     return 0;
   };
   s.notify_workload_increase = [](void*, bool cpu, bool gpu, const char*) {

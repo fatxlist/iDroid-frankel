@@ -46,10 +46,9 @@
 // in a second session, so that they displace none of this process's, with the same target and
 // reports: Android then holds SpringBoard's main thread at uclamp_min 722 and the render thread at
 // 480 while frames run long, where both had 0. Swipes across the Home Screen, App Library and
-// Control Center on the Pixel 9's 60 Hz panel missed 17.0% of refreshes against 17.7% before
-// (three boots against five, alternating, three runs a boot), fewer than the boot beside it each
-// time; the phone was charging and in a light skin-temperature throttle that held its middle
-// cores to 1.9 GHz (**measured** 2026-12-15).
+// Control Center on the Pixel 9's 60 Hz panel missed 17.0% of refreshes against 17.7% before.
+// For the guest session only, the CPU time of the busiest participating app main thread
+// between reports bounds the reported work from below (guest_work.hpp).
 //
 // Never hand over more than 32 ids, however many threads there are: a refusal is recoverable,
 // but one vendor's powerhal copies the ids into a 128-byte field (32 ids) without checking the
@@ -91,6 +90,8 @@ inline int64_t frame_hint_period(int64_t panel_ns, int limit_hz) {
   if (panel_ns <= 0 || (limit_hz != 30 && limit_hz != 60)) return panel_ns;
   return std::max<int64_t>(panel_ns, 1000000000LL / limit_hz);
 }
+
+#include "guest_work.hpp"
 
 class FrameHint {
   using GetManager = void* (*)();
@@ -157,6 +158,7 @@ class FrameHint {
     // A guest thread's name, false where the thread is gone: one that is gone or now another's
     // leaves the guest's session.
     bool (*guest_comm)(int32_t tid, char (&comm)[64]) = nullptr;
+    GuestWork::Read guest_runtime = nullptr;  // empty for swap-to-picture reports alone
     CreateSession create = nullptr;
     UpdateTarget update_target = nullptr;
     ReportActual report = nullptr;
@@ -183,7 +185,10 @@ class FrameHint {
   }
 
   // `say` writes a line of the host's log.
-  explicit FrameHint(void (*say)(const char* fmt, ...)) : say_(say) { defaults(); }
+  explicit FrameHint(void (*say)(const char* fmt, ...), bool guest_work = true) : say_(say) {
+    defaults();
+    if (guest_work) seams_.guest_runtime = &GuestWork::runtime;
+  }
 
   // A test's: the service and the process as `seams` gives them, with `manager` its own.
   FrameHint(void (*say)(const char* fmt, ...), const Seams& seams, void* manager)
@@ -209,7 +214,18 @@ class FrameHint {
     if (rescan) update_threads(now);
     if (unsupported_) return;
     const bool new_guest = !guest_session_;
-    if (rescan || guests_changed_) update_guests();
+    if (rescan || guests_changed_) {
+      update_guests();
+      if (seams_.guest_runtime) {
+        std::vector<int32_t> apps;
+        for (const auto& g : guests_)
+          if (g.comm != "backboardd" && g.comm != "backboardd\n" &&
+              g.comm != "SpringBoard" && g.comm != "SpringBoard\n" &&
+              std::binary_search(guest_tids_.begin(), guest_tids_.end(), g.tid))
+            apps.push_back(g.tid);
+        guest_work_.members(apps);
+      }
+    }
     if (!session_ && !guest_session_) return;
     // Avoid relaxing ADPF in the middle of a refresh-rate drop and a slow
     // frame. Bound the boost so a sustained overload cannot pin it forever.
@@ -236,10 +252,20 @@ class FrameHint {
                              seams_.work_duration_release && seams_.work_duration_set_start &&
                              seams_.work_duration_set_total && seams_.work_duration_set_cpu;
     if (use_report2 && !work_duration_) work_duration_ = seams_.work_duration_create();
-    for (void* session : {session_, guest_session_}) {
-      if (!session) continue;
+    int64_t guest_ns = reported_ns;
+    if (guest_session_ && seams_.guest_runtime) {
+      const int64_t cpu = guest_work_.sample(now, period_ns, seams_.guest_runtime);
+      if (drawn && !resume && cpu > 0) {
+        guest_ns = std::max(guest_ns, cpu);
+        ++guest_samples_;
+        guest_cpu_ns_ += cpu;
+        if (cpu > reported_ns) ++guest_bounds_;
+      }
+    }
+    auto send = [&](void* session, int64_t duration) {
+      if (!session) return 0;
       if (reset_gap && seams_.notify_workload_reset) {
-        seams_.notify_workload_reset(session, true, true, resume ? "idroid-resume" : "idroid-pause");
+        seams_.notify_workload_reset(session, true, /*gpu=*/false, resume ? "idroid-resume" : "idroid-pause");
       } else if (resume && seams_.notify_workload_increase) {
         seams_.notify_workload_increase(session, true, true, "idroid-resume");
       } else if (refresh_drop_spike && seams_.notify_workload_increase) {
@@ -247,13 +273,14 @@ class FrameHint {
       }
       if (use_report2 && work_duration_) {
         seams_.work_duration_set_start(work_duration_, start_ns);
-        seams_.work_duration_set_total(work_duration_, reported_ns);
-        seams_.work_duration_set_cpu(work_duration_, reported_ns);
-        if (seams_.report2(session, work_duration_) != 0) seams_.report(session, reported_ns);
-      } else {
-        seams_.report(session, reported_ns);
+        seams_.work_duration_set_total(work_duration_, duration);
+        seams_.work_duration_set_cpu(work_duration_, duration);
+        if (seams_.report2(session, work_duration_) == 0) return 0;
       }
-    }
+      return seams_.report(session, duration);
+    };
+    send(session_, reported_ns);
+    if (send(guest_session_, guest_ns) && seams_.guest_runtime) ++guest_errors_;
     note(now, actual_ns, drawn);
   }
 
@@ -265,6 +292,7 @@ class FrameHint {
     if (!seams_.guest_comm(tid, comm)) return;
     for (auto it = guests_.begin(); it != guests_.end(); ++it) {
       if (it->tid != tid) continue;
+      if (seams_.guest_runtime) guest_work_.forget(tid);
       guests_.erase(it);
       break;
     }
@@ -761,6 +789,12 @@ class FrameHint {
     if (timed_out_)
       say_("the frame hint: %zu presents timed out waiting for the window's draw in %.2f s",
            timed_out_, seconds);
+    if (guest_samples_ || guest_errors_) {
+      say_("guest work: %u samples, %u above copy, %lld us mean CPU, %u errors",
+           guest_samples_, guest_bounds_,
+           static_cast<long long>(guest_samples_ ? guest_cpu_ns_ / guest_samples_ / 1000 : 0), guest_errors_);
+      guest_cpu_ns_ = guest_samples_ = guest_bounds_ = guest_errors_ = 0;
+    }
     times_.clear();
     timed_out_ = 0;
     since_ = now;
@@ -785,6 +819,9 @@ class FrameHint {
   std::vector<int32_t> guest_tids_;  // its threads, sorted
   int64_t guest_target_ns_ = 0;
   bool guest_refused_ = false;
+  GuestWork guest_work_;
+  int64_t guest_cpu_ns_ = 0;
+  unsigned guest_samples_ = 0, guest_bounds_ = 0, guest_errors_ = 0;
   std::vector<int32_t> all_;   // this process's, as last read
   std::unordered_map<int32_t, uint64_t> prev_cpu_ns_;
   int32_t reporter_ = 0;

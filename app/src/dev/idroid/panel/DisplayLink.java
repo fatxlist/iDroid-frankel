@@ -130,6 +130,14 @@ final class DisplayLink {
     private static int cachedGuestHz = -1;
     private static float cachedSupportedHz = 0;
 
+    static synchronized void press(PanelView view, int guestHz) {
+        if (view != owner || Build.VERSION.SDK_INT < 31) return;
+        Display d = view.getDisplay();
+        onPress(ScrollPacing.retouchPeriodNanos(guestHz, d == null ? 0 : d.getRefreshRate()));
+    }
+
+    private static native void onPress(long periodNanos);
+
     /** Renewed as the finger moves. Only wait for a commit when the two clocks match. */
     static synchronized void drag(PanelView view, int guestHz) {
         drag(view, guestHz, false);

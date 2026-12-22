@@ -235,6 +235,8 @@ bool g_trace_draws = false;  // --trace-draws: --trace, with each render pass's 
 bool g_batch = true;  // --no-batch: the bundle's messages one a call, as before SubmitBatch
 int g_hint_max_hz = 0;
 bool g_frame_hint = true;  // --no-frame-hint: no performance hint session (frame_hint.hpp)
+bool g_guest_work_hint = true;  // account for app work before the host's display copy
+bool g_guest_work_hint = true;  // account for app work before the host's display copy
 
 std::string format_log(const char* fmt, ...) {
   va_list ap;
@@ -410,6 +412,16 @@ class Host {
 
   bool start(DisplayOut* display, uint64_t surface_ram_bytes) {
     display_out_ = display;
+    if (display_out_) {
+      display_out_->set_release_callback(
+          [](void* ctx, uint64_t name, uint64_t value) {
+            static_cast<Host*>(ctx)->display_signal(name, value);
+          },
+          this,
+          [](void* ctx, uint64_t name) {
+            return static_cast<Host*>(ctx)->display_event_admit(name);
+          });
+    }
     RvgMemoryRange ram_range = {};
     RvgMemoryMap ram_map = {&ram_range, 1};
     if (surface_ram_bytes) {
@@ -708,6 +720,9 @@ class Host {
               },
               [&] {
                 if (g_verbose) copied_at = trace_now_ms();
+                if (display_out_ && display_event_ready(rq.in[6]) &&
+                    display_out_->defer_release(rq.in[2], rq.in[6], rq.in[7]))
+                  return true;
                 return display_signal(rq.in[6], rq.in[7]) == kIOReturnSuccess;
               }, g_ordered_copy);
           rp.out[0] = static_cast<uint64_t>(result);
@@ -2554,16 +2569,22 @@ class Host {
 
   // No process holds the port: its name goes, and the display's event of it.
   void event_unname(uint64_t name) {
+    if (display_out_) display_out_->begin_unname(name);
     std::lock_guard<std::mutex> display(display_lock_);
     EventPort e;
+    bool found = false;
     {
       std::lock_guard<std::mutex> hold(lock_);
       auto it = events_.find(name);
-      if (it == events_.end()) return;
-      e = it->second;
-      events_.erase(it);
-      events_changed_.notify_all();
+      if (it != events_.end()) {
+        found = true;
+        e = it->second;
+        events_.erase(it);
+        events_changed_.notify_all();
+      }
     }
+    if (display_out_) display_out_->end_unname(name);
+    if (!found) return;
     if (e.display_obj) {
       RgfxObjectDestroy destroy = {};
       destroy.header.type = RGFX_CMD_OBJECT_DESTROY;
@@ -3603,6 +3624,17 @@ class Host {
     }
   }
 
+  bool display_event_admit(uint64_t name) {
+    std::lock_guard<std::mutex> hold(lock_);
+    auto it = events_.find(name);
+    return it != events_.end() && it->second.exported && it->second.display_obj != 0;
+  }
+
+  bool display_event_ready(uint64_t name) {
+    if (display_event_admit(name)) return true;
+    return display_event(name) != 0;
+  }
+
   int32_t display_signal(uint64_t name, uint64_t value) {
     const uint64_t obj = display_event(name);
     if (!obj) return kIOReturnNotReady;
@@ -3911,7 +3943,7 @@ class Host {
   static constexpr int kPresentDrawnMs = 50;  // how long a present waits for its picture
   static constexpr int kHiddenPresentWaitMs = 500;  // paces backgrounded-app presents to ~2 Hz while keeping panel-link fallback alive
   std::atomic<uint64_t> presents_not_drawn_{0};
-  FrameHint frame_hint_{say};  // the host's part of each frame, for Android's performance hints
+  FrameHint frame_hint_{say, g_guest_work_hint};  // the host's part of each frame, for Android's performance hints
   using CopyState = PresentWaiters::State;
   std::mutex present_lock_;  // all below; held over a present's post, and under no other lock
   PresentWaiters copies_;
@@ -4029,6 +4061,8 @@ int main(int argc, char** argv) {
       g_batch = false;
     } else if (!strcmp(argv[arg], "--no-frame-hint")) {
       g_frame_hint = false;
+    } else if (!strcmp(argv[arg], "--no-guest-work-hint")) {
+      g_guest_work_hint = false;
     } else {
       break;
     }
@@ -4042,7 +4076,7 @@ int main(int argc, char** argv) {
   if (argc - arg != 1) {
     fprintf(stderr,
             "usage: gpu-host [-v] [--trace|--trace-draws] [--display RELAY [--mode WxH]] [--surface-ram MiB] [--no-batch]\n"
-            "                [--no-frame-hint] SOCKET\n"
+            "                [--no-frame-hint] [--no-guest-work-hint] SOCKET\n"
             "  SOCKET           \"@name\" is a socket in the abstract namespace\n"
             "  --surface-ram N  the IOSurfaces' memory, which the GPU uses in place: N MiB (1024; 0: none,\n"
             "                   every surface is copied)\n"
@@ -4055,6 +4089,7 @@ int main(int argc, char** argv) {
             "  --no-batch       the bundle's creates and destroys one a call, not held and sent together\n"
             "  --no-frame-hint  no performance hint session of this process's threads, which each frame's\n"
             "                   time from its swap to the window's picture is reported to (frame_hint.hpp)\n"
+            "  --no-guest-work-hint  use the host's work duration for both frame hint sessions\n"
             "  --display RELAY  the panel's pictures go to the app as the GPU's buffers; RELAY is the\n"
             "                   command that runs the display link's relay as the app's user\n");
     return 2;
