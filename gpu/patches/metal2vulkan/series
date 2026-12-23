@@ -105,3 +105,6 @@ perf-fix-runtime-restore-non-coherent-dma-buf-import.patch
 feat-air-decode-pre-3.7-FUNC_CODE_INST_STORE_OLD-cod.patch
 fix-runtime-serialize-driver-memory-frees-and-sync-t.patch
 fix-runtime-recycle-recorded-primary-buffers-before-.patch
+fix-runtime-use-timeline-completion-for-Android-queu.patch
+fix-runtime-isolate-Android-command-buffers-at-Vulka.patch
+fix-runtime-retain-draw-resources-through-reset-and-.patch
