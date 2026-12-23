@@ -1,0 +1,258 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fatxlist <140213329+fatxlist@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 13:55:57 +0400
+Subject: [PATCH] perf(vulkan,graphics,surface_cache): announce scratch pieces,
+ coalesce host_writes_done, exact indirect/index ranges, record precompile
+ answers
+
+Signed-off-by: fatxlist <140213329+fatxlist@users.noreply.github.com>
+---
+ .../src/core/platform/resource.rs             |  3 ++
+ .../src/rt_platform/buffer.rs                 |  5 +++
+ .../src/rt_platform/compute.rs                | 24 +++++++++---
+ .../src/rt_platform/render.rs                 | 38 +++++++++++++++++--
+ crates/reims-vgpu/src/graphics.rs             |  6 +++
+ .../src/graphics/decode/surface_cache.rs      | 27 +++++++++++++
+ 6 files changed, 94 insertions(+), 9 deletions(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/core/platform/resource.rs b/crates/reims-vgpu-vulkan/src/core/platform/resource.rs
+index cbd7fd2194fba9e6df5415090c2b2f9f0636e38b..d5ac041dc72e7998ebca762776c6e8e43d3c55a1 100644
+--- a/crates/reims-vgpu-vulkan/src/core/platform/resource.rs
++++ b/crates/reims-vgpu-vulkan/src/core/platform/resource.rs
+@@ -45,6 +45,9 @@ pub trait Buffer<P: Platform>: GpuResource<P> {
+     /// sel: didModifyRange:
+     /// Reached both under a handler and with none: `on` says which this call is.
+     fn did_modify_range(&self, on: OnFault, range: NsRange) -> RaiseResult<()>;
++    /// No Metal counterpart: tell the runtime the host wrote `start..end` in an announced Shared
++    /// buffer (e.g. a staging piece), so non-coherent flushes cover only written bytes.
++    fn host_writes_done(&self, _start: u64, _end: u64) {}
+     /// sel: gpuAddress SPI
+     fn gpu_address(&self) -> u64;
+     /// sel: length
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
+index ce74d21e5084c3786cc0d56fb22aadbd484f85fe..ae2463fb1fcc845a0c94d38ec8b3dd6e465b0c5d 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
+@@ -1131,6 +1131,7 @@ pub fn scratch_of_length(
+     let allocated = pool_allocations_here();
+     let began = clock.now_mono();
+     let block = take(device, sel, rt::MemoryClass::Shared, length).ok()?;
++    let _ = block.announce_host_writes();
+     let taken = clock.now_mono();
+     let allocations = pool_allocations_here().wrapping_sub(allocated);
+     let made = device.rt().new_buffer(block.id, 0, length, None);
+@@ -3312,6 +3313,10 @@ impl Buffer<RtPlatform> for RtObj<RtBuffer> {
+     /// as Metal. In a process that records, the recorder first writes each chunk
+     /// of the range whose bytes differ from those the stream last recorded
+     /// ([`crate::recorder::before_modify`]).
++    fn host_writes_done(&self, start: u64, end: u64) {
++        let _ = self.rt().host_writes_done(start, end);
++    }
++
+     fn did_modify_range(&self, on: OnFault, range: NsRange) -> RaiseResult<()> {
+         let recorded_call = crate::recorder::rec_call!("didModifyRange:", self, range);
+         crate::recorder::before_modify(&recorded_call, self, &range);
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/compute.rs b/crates/reims-vgpu-vulkan/src/rt_platform/compute.rs
+index cdb24e7f94bcf161bf6af0815ded45d6304f3873..76bfa48b8e3fb881210abef6b3d30906bcdec238 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/compute.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/compute.rs
+@@ -597,24 +597,38 @@ fn note_copies(used: &Used, cmd: &ComputeCmd<'_, RtPlatform>) {
+     match cmd {
+         ComputeCmd::DispatchThreadgroupsIndirect {
+             indirect_buffer: buffer,
++            indirect_buffer_offset,
+             ..
+         }
+         | ComputeCmd::DispatchThreadsIndirect {
+             indirect_buffer: buffer,
++            indirect_buffer_offset,
+             ..
++        } => {
++            if let Some(b) = buffer {
++                let buf_len = b.byte_length();
++                let start = (*indirect_buffer_offset).min(buf_len);
++                let end = start.saturating_add(12).min(buf_len);
++                used.buffer_ranges(b, false, std::iter::once(start..end));
++            }
+         }
+-        | ComputeCmd::EncodeStartIf { buffer, .. }
++        ComputeCmd::EncodeStartIf { buffer, .. }
+         | ComputeCmd::EncodeStartWhile { buffer, .. } => {
+             buffer.iter().for_each(|b| used.buffer_read(b));
+         }
+         ComputeCmd::ExecuteCommandsIndirect {
+             indirect_range_buffer: buffer,
+             ..
+-        }
+-        | ComputeCmd::SetStageInRegionIndirect {
+-            indirect_buffer: buffer,
+-            ..
+         } => used.buffer_read(buffer),
++        ComputeCmd::SetStageInRegionIndirect {
++            indirect_buffer: buffer,
++            indirect_buffer_offset,
++        } => {
++            let buf_len = buffer.byte_length();
++            let start = (*indirect_buffer_offset).min(buf_len);
++            let end = start.saturating_add(24).min(buf_len);
++            used.buffer_ranges(buffer, false, std::iter::once(start..end));
++        }
+         ComputeCmd::UseHeaps { heaps } => heaps.iter().flatten().for_each(|h| used.heap(h)),
+         ComputeCmd::UseResources { resources, usage } => {
+             resources
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/render.rs b/crates/reims-vgpu-vulkan/src/rt_platform/render.rs
+index bf266e406e15d18aa6fb67278070740f13c802e1..361506c89227de10ca394e990297c06b7760ce82 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/render.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/render.rs
+@@ -1358,11 +1358,18 @@ fn note_copies(copied_buffers: &mut CopiedBuffers, used: &Used, cmd: &RenderCmd<
+         }
+         RenderCmd::DrawIndexedPrimitivesIndirect {
+             index_buffer,
++            index_buffer_offset,
+             indirect_buffer,
++            indirect_buffer_offset,
+             ..
+         } => {
+-            used.buffer_read(index_buffer);
+-            used.buffer_read(indirect_buffer);
++            let ib_len = index_buffer.byte_length();
++            let ib_start = (*index_buffer_offset).min(ib_len);
++            used.buffer_ranges(index_buffer, false, std::iter::once(ib_start..ib_len));
++            let ind_len = indirect_buffer.byte_length();
++            let ind_start = (*indirect_buffer_offset).min(ind_len);
++            let ind_end = ind_start.saturating_add(20).min(ind_len);
++            used.buffer_ranges(indirect_buffer, false, std::iter::once(ind_start..ind_end));
+             copied_buffers.note_draw(used);
+         }
+         RenderCmd::DrawPatchesIndirect {
+@@ -1385,22 +1392,45 @@ fn note_copies(copied_buffers: &mut CopiedBuffers, used: &Used, cmd: &RenderCmd<
+             buffer.iter().for_each(|b| used.buffer_read(b));
+         }
+         RenderCmd::DrawIndexedPrimitives {
++            index_count,
++            index_type,
+             index_buffer: buffer,
++            index_buffer_offset,
+             ..
+         }
+         | RenderCmd::DrawIndexedPrimitivesInstances {
++            index_count,
++            index_type,
+             index_buffer: buffer,
++            index_buffer_offset,
+             ..
+         }
+         | RenderCmd::DrawIndexedPrimitivesBase {
++            index_count,
++            index_type,
+             index_buffer: buffer,
++            index_buffer_offset,
+             ..
++        } => {
++            let stride = match *index_type {
++                0 => 2u64,
++                _ => 4u64,
++            };
++            let buf_len = buffer.byte_length();
++            let start = (*index_buffer_offset).min(buf_len);
++            let end = start.saturating_add(index_count.saturating_mul(stride)).min(buf_len);
++            used.buffer_ranges(buffer, false, std::iter::once(start..end));
++            copied_buffers.note_draw(used);
+         }
+-        | RenderCmd::DrawPrimitivesIndirect {
++        RenderCmd::DrawPrimitivesIndirect {
+             indirect_buffer: buffer,
++            indirect_buffer_offset,
+             ..
+         } => {
+-            used.buffer_read(buffer);
++            let buf_len = buffer.byte_length();
++            let start = (*indirect_buffer_offset).min(buf_len);
++            let end = start.saturating_add(16).min(buf_len);
++            used.buffer_ranges(buffer, false, std::iter::once(start..end));
+             copied_buffers.note_draw(used);
+         }
+         RenderCmd::ExecuteCommandsIndirect {
+diff --git a/crates/reims-vgpu/src/graphics.rs b/crates/reims-vgpu/src/graphics.rs
+index 1406e24a9995453f6f609c2dd5e4ff60d44a1581..04f808302c7d2c8d27daf705fbd94671db014ab4 100644
+--- a/crates/reims-vgpu/src/graphics.rs
++++ b/crates/reims-vgpu/src/graphics.rs
+@@ -5939,6 +5939,7 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+         let job = decoder
+             .prepare_pipeline(&message)
+             .map_err(|e| format!("{e:?}"))?;
++        let key = job.key();
+         let (compiled, _) = stage::making(|| compile_refusing::<P>(&self.device, job));
+         // As `store_made`: a handle whose finish failed is kept, and its draws make what it left
+         // at their encode, so it is no warm pipeline.
+@@ -5947,6 +5948,11 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+             (true, false) => Replayed::Unfinished,
+             (true, true) => Replayed::Made,
+         };
++        if matches!(outcome, Replayed::Made)
++            && let Some(key) = key
++        {
++            self.answers.observe(&key, Some(&compiled.reflection));
++        }
+         drop(compiled);
+         Ok(outcome)
+     }
+diff --git a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs b/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
+index 2f9f08c7474a97a79056b83e727e71bbd8dc6176..4c9b0c22f6334ade56483600251a7fb265efa9be 100644
+--- a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
++++ b/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
+@@ -14518,6 +14518,20 @@ impl<P: Platform> Drop for OwedRead<P> {
+         if let (Some(now), Some(at)) = (&self.timed, at) {
+             FILLS.took(now, at);
+         }
++        let mut bounds: Vec<(u64, u64)> = vec![(u64::MAX, 0); self.pieces.len()];
++        for place in &self.places {
++            let len = place.bytes.end - place.bytes.start;
++            if len > 0 {
++                let b = &mut bounds[place.piece];
++                b.0 = b.0.min(place.at);
++                b.1 = b.1.max(place.at + len);
++            }
++        }
++        for (piece, (start, end)) in self.pieces.iter().zip(bounds) {
++            if start < end {
++                piece.host_writes_done(start, end);
++            }
++        }
+         self.made.land();
+     }
+ }
+@@ -15638,6 +15652,7 @@ fn copy_on<P: Platform>(
+                 None => false,
+             };
+             let mut from = 0u64;
++            let mut bounds: Vec<(u64, u64)> = vec![(u64::MAX, 0); pieces.len()];
+             for place in &packed.places {
+                 let (run, host, _) = carried.runs[place.of];
+                 let bytes = place.bytes.end - place.bytes.start;
+@@ -15655,6 +15670,11 @@ fn copy_on<P: Platform>(
+                             bytes.to_usize(),
+                         );
+                     }
++                    if bytes > 0 {
++                        let b = &mut bounds[place.piece];
++                        b.0 = b.0.min(place.at);
++                        b.1 = b.1.max(place.at + bytes);
++                    }
+                 }
+                 let parts = cache.moves([(place.bytes.clone(), place.at)]);
+                 let copied = between::<P>(
+@@ -15666,6 +15686,13 @@ fn copy_on<P: Platform>(
+                 fold(&mut whole, copied?);
+                 from += bytes;
+             }
++            if !deferred {
++                for (piece, (start, end)) in pieces.iter().zip(bounds) {
++                    if start < end {
++                        piece.host_writes_done(start, end);
++                    }
++                }
++            }
+             moved = true;
+             cache.staged = true;
+             if let (Some(now), Some(at)) = (timed, at) {

@@ -70,3 +70,5 @@ guest-support-opaque-pointees-and-note-argument-bind.patch
 perf-rt-Waves-12-14-idle-PSO-trim-hot-chunk-trackers.patch
 Allow-registering-external-dma-bufs-for-host-ranges-.patch
 fix-surface_cache-drop-orphaned-Piece-host_writes_do.patch
+fix-perf-vulkan-bundle-restore-setViewportTransformE.patch
+perf-vulkan-graphics-surface_cache-announce-scratch-.patch

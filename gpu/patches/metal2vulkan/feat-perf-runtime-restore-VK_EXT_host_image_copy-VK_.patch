@@ -1,0 +1,2117 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fatxlist <140213329+fatxlist@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 13:50:08 +0400
+Subject: [PATCH] feat,perf(runtime): restore VK_EXT_host_image_copy,
+ VK_KHR_pipeline_binary async cache, and PowerVR symmetric depth/stencil
+ stores
+
+Signed-off-by: fatxlist <140213329+fatxlist@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/README.md         |   8 +
+ crates/metal2vulkan-runtime/src/cache.rs      |   6 +-
+ crates/metal2vulkan-runtime/src/device.rs     |  50 +-
+ .../metal2vulkan-runtime/src/driver_bugs.rs   |   6 +
+ crates/metal2vulkan-runtime/src/floor.rs      | 222 +++++++
+ crates/metal2vulkan-runtime/src/host_bytes.rs |   5 +
+ crates/metal2vulkan-runtime/src/host_copy.rs  | 378 ++++++++++++
+ crates/metal2vulkan-runtime/src/lib.rs        |   2 +
+ crates/metal2vulkan-runtime/src/pass.rs       |  33 +
+ crates/metal2vulkan-runtime/src/pipeline.rs   |  38 +-
+ .../src/pipeline_binary.rs                    | 564 ++++++++++++++++++
+ crates/metal2vulkan-runtime/src/render.rs     |  26 +-
+ .../metal2vulkan-runtime/src/render_pass.rs   |  35 +-
+ .../src/tests/driver_bugs.rs                  |   5 +-
+ .../metal2vulkan-runtime/src/tests/floor.rs   |  26 +-
+ crates/metal2vulkan-runtime/src/texture.rs    | 156 +++++
+ 16 files changed, 1542 insertions(+), 18 deletions(-)
+ create mode 100644 crates/metal2vulkan-runtime/src/host_copy.rs
+ create mode 100644 crates/metal2vulkan-runtime/src/pipeline_binary.rs
+
+diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
+index 03b6c83a113e7dfddb4cf564c26c8c86967d9c88..92468836736aacc9701ba89e0015de4a5252b938 100644
+--- a/crates/metal2vulkan-runtime/README.md
++++ b/crates/metal2vulkan-runtime/README.md
+@@ -8755,6 +8755,7 @@ Presenting runs on the runtime's own device; nothing is exported or imported.
+ | `VK_KHR_maintenance8` | device, where listed | a sample at a texel offset the shader computes, with the offset as the sample's own `Offset` operand, through the optional feature `maintenance8` below |
+ | `VK_EXT_extended_dynamic_state` | device, where listed | no state and no form of the runtime's: every render pipeline's dynamic state is Vulkan 1.3's. Enabled, with the extended-dynamic-state feature below, for a driver that keys work of its own on it (Extended dynamic state, below) |
+ | `VK_EXT_sample_locations` | device, where listed | a render pass's sample positions (`RenderPassDescriptor::sample_positions`), as the dynamic sample locations of pipelines made for them, where its properties hold what `Device::programmable_sample_positions_supported` asks; it has no feature |
++| `VK_EXT_host_image_copy` | device, where listed | host image copies, through the optional feature `hostImageCopy` below |
+ | `VK_EXT_custom_border_color` | device, where reported from the image | Vulkan requires it of a device that enables the border swizzle below; none of its features is enabled |
+ | `VK_EXT_border_color_swizzle` | device, where reported from the image | an opaque-black border sampled through a view whose component mapping is not the identity, defined and read through that mapping (Border swizzle, below) |
+ | `VK_EXT_device_generated_commands` | device, with indirect command buffers | an indirect command buffer's execution, through `deviceGeneratedCommands`, enabled where the device reports it with the limits an execution needs (Indirect command buffers, above) |
+@@ -8762,6 +8763,8 @@ Presenting runs on the runtime's own device; nothing is exported or imported.
+ | `VK_KHR_fragment_shader_barycentric` | device, where reported | a fragment function's `[[barycentric_coord]]`, through the barycentric feature below; `Device::extensions` names it only where that feature is enabled |
+ | `VK_EXT_mesh_shader` | device, with the mesh stages | Metal's object and mesh functions, as task and mesh shaders, through the mesh-stage features below (Mesh stages, below); `Device::extensions` names it only with all three |
+ | `VK_KHR_pipeline_library` | device, with pipeline libraries | pipeline libraries, which the extension below requires (Pipeline libraries, below) |
++| `VK_KHR_pipeline_binary` | device, with pipeline binaries | cached pipeline binaries, through the pipeline-binary feature below |
++| `VK_KHR_maintenance5` | device, with pipeline binaries | `VK_KHR_pipeline_binary`'s `VkPipelineCreateFlags2CreateInfoKHR` |
+ | `VK_EXT_graphics_pipeline_library` | device, with pipeline libraries | every render content's `VkPipeline`s as fast links of the content's graphics pipeline libraries, through the pipeline-library feature below (Pipeline libraries, below); `Device::extensions` names both only with the feature and both properties |
+ 
+ ### Features
+@@ -9175,6 +9178,7 @@ The other six are one feature each:
+ | `robustImageAccess2` | `VkPhysicalDeviceRobustness2FeaturesEXT` | an image read or fetch out of range, past the view's levels included, answering Metal's texel (zero, alpha 1 for a format without alpha), with no check in the shader; where it is false, the translator emits an in-shader bounds check |
+ | `storageBuffer8BitAccess` | `VkPhysicalDeviceVulkan12Features` | 8-bit values in storage buffers and device addresses: narrow 8-bit loads and stores where enabled; where it is false, the translator lowers 8-bit buffer accesses to 32-bit word loads and masked atomic stores |
+ | `storageBuffer16BitAccess` | `VkPhysicalDeviceVulkan11Features` | 16-bit values in storage buffers: narrow 16-bit loads and stores where enabled; where not, the translator joins sub-word loads from 32-bit words and stores through an atomic AND and OR of the word (Adreno 6xx under Turnip) |
++| `hostImageCopy` | `VkPhysicalDeviceHostImageCopyFeaturesEXT` | host image copies (`vkCopyMemoryToImageEXT`, `vkCopyImageToMemoryEXT`) |
+ 
+ `sparseBinding` (`VkPhysicalDeviceFeatures`) chooses no form: device creation enables it only
+ where the device offers imports over several dma-bufs (`Device::import_dma_bufs`, Imported
+@@ -9289,6 +9293,10 @@ shaders' SPIR-V and GLSL.
+ |---|---|---|
+ | `graphicsPipelineLibrary` | `VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT` | every render content's `VkPipeline`s as fast links of its libraries |
+ 
++| Pipeline-binary feature | Structure | Used for |
++|---|---|---|
++| `pipelineBinaries` | `VkPhysicalDevicePipelineBinaryFeaturesKHR` | cached pipeline binaries |
++
+ ### Bound kernel buffers
+ 
+ Where the device lists `VK_EXT_pipeline_robustness`, reports the feature below, and its
+diff --git a/crates/metal2vulkan-runtime/src/cache.rs b/crates/metal2vulkan-runtime/src/cache.rs
+index b00803714a86329d3620793e49a5f681a34da25a..f20935c839e47eb217ccaeb1a92dc873eb119104 100644
+--- a/crates/metal2vulkan-runtime/src/cache.rs
++++ b/crates/metal2vulkan-runtime/src/cache.rs
+@@ -1282,7 +1282,7 @@ pub(crate) fn keep_record(core: &Core, content: &Hash256, lowerings: &Lowerings)
+ }
+ 
+ /// Hands `bytes` to the reaper, to write as `file` in the store ([`keep_translation`]).
+-fn keep(core: &Core, file: String, bytes: Vec<u8>) {
++pub(crate) fn keep(core: &Core, file: String, bytes: Vec<u8>) {
+     if core.caches.store.is_none() {
+         return;
+     }
+@@ -1448,6 +1448,10 @@ unsafe fn data_size(device: &ash::Device, cache: vk::PipelineCache) -> u64 {
+ }
+ 
+ impl Caches {
++    /// Returns the persistent cache store when a cache directory is configured.
++    pub(crate) fn store(&self) -> Option<&Arc<Store>> {
++        self.store.as_ref()
++    }
+     /// A device's caches, in `dir` where there is one, the lowerings at most `cap` bytes; its
+     /// removal thread counts in `counters`' thread gauge.
+     pub(crate) fn new(dir: Option<&Path>, cap: u64, counters: &Counters) -> Caches {
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 1804983c818046f15e9ebc349df6881c85939d18..f82ffe12cc1139c426c73594c52a061c6b96238f 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -362,6 +362,14 @@ pub(crate) struct Core {
+     /// (`floor::Capabilities::pipeline_libraries`): every render content is made as libraries,
+     /// each of its `VkPipeline`s a fast link of them (`crate::render`).
+     pub(crate) pipeline_libraries: bool,
++    /// `VK_EXT_host_image_copy` loaded entry points, where enabled.
++    pub(crate) host_copy: Option<crate::host_copy::HostCopy>,
++    /// Supported `VK_EXT_host_image_copy` layout transitions.
++    pub(crate) host_copy_support: crate::host_copy::Support,
++    /// `VK_KHR_pipeline_binary` loaded entry points, where enabled and preferred.
++    pub(crate) pipeline_binaries: Option<crate::pipeline_binary::PipelineBinaries>,
++    /// Whether combined depth/stencil attachments must not mix `STORE` with `DONT_CARE`.
++    pub(crate) symmetric_depth_stencil_store: bool,
+     /// The driver-bug row `floor::DriverBug::LinearPlanePitch` applies to the device's driver
+     /// (`floor::Capabilities::driver_bugs`): a texture over a dma-buf whose explicit
+     /// `DRM_FORMAT_MOD_LINEAR` plane's pitch the driver misreads is the counted copy
+@@ -953,6 +961,8 @@ impl Device {
+             mut tile_image,
+             mut unified_layouts,
+             mut graphics_pipeline_library,
++            mut host_image_copy,
++            mut pipeline_binary,
+         } = enabled_features;
+         // `sparseBinding` for imports over several dma-bufs (`Device::import_dma_bufs`), only where
+         // the device's queries offer that import: it changes no other path, as only that import
+@@ -1048,6 +1058,12 @@ impl Device {
+         if capabilities.pipeline_libraries {
+             features = features.push_next(&mut graphics_pipeline_library);
+         }
++        if enabled(floor::HOST_IMAGE_COPY) {
++            features = features.push_next(&mut host_image_copy);
++        }
++        if capabilities.pipeline_binary {
++            features = features.push_next(&mut pipeline_binary);
++        }
+         // SAFETY: as for the floor check.
+         let listed = unsafe { vk_instance.enumerate_device_extension_properties(raw) }
+             .map_err(Error::vulkan("vkEnumerateDeviceExtensionProperties"))?;
+@@ -1096,10 +1112,19 @@ impl Device {
+         {
+             pointers.push(ash::ext::image_compression_control::NAME.as_ptr());
+         }
++        let disable_internal_pipeline_cache = capabilities.pipeline_binary
++            && capabilities.pipeline_binary_internal_cache_control
++            && !capabilities.pipeline_binary_prefers_internal_cache
++            && options.pipeline_cache_dir.is_some();
++        let mut pb_cache_control = floor::DevicePipelineBinaryInternalCacheControl::default();
++        pb_cache_control.disable_internal_cache = vk::TRUE;
+         let mut info = vk::DeviceCreateInfo::default()
+             .queue_create_infos(std::slice::from_ref(&queue_info))
+             .enabled_extension_names(&pointers)
+             .push_next(&mut features);
++        if disable_internal_pipeline_cache {
++            info = info.push_next(&mut pb_cache_control);
++        }
+         // SAFETY: `info.p_next` heads the floor's chain, and the links live through the call.
+         info.p_next = unsafe { extension::chain(info.p_next, &mut links) };
+         // SAFETY: `info` and everything it points to live through the call; the floor checked
+@@ -1311,10 +1336,24 @@ impl Device {
+         let adreno_two_subpasses = qualcomm;
+         let rebinds_arrays = qualcomm;
+         let adreno_drain_compute_bda = qualcomm;
++        let host_copy = capabilities
++            .host_image_copy
++            .then(|| {
++                // SAFETY: `device` was made from `vk_instance` with `VK_EXT_host_image_copy` enabled.
++                unsafe { crate::host_copy::HostCopy::load(vk_instance, device.handle()) }
++            })
++            .flatten();
++        let pipeline_binaries = (capabilities.pipeline_binary
++            && !capabilities.pipeline_binary_prefers_internal_cache)
++            .then(|| {
++                // SAFETY: `device` was made from `vk_instance` with `VK_KHR_pipeline_binary` enabled.
++                unsafe { crate::pipeline_binary::PipelineBinaries::load(vk_instance, device.handle()) }
++            })
++            .flatten();
+         let driver_id = vulkan12.driver_id.as_raw();
+         if std::env::var_os("M2V_DUMP_SPIRV").is_some() {
+             eprintln!(
+-                "metal2vulkan: device: driver_id={} driver_version=0x{:08x} feedback_loop={} render_pass_inputs={} tile_image_color_read={} raster_order={} adreno_two_subpasses={} driver_bugs={} ({:?})",
++                "metal2vulkan: device: driver_id={} driver_version=0x{:08x} feedback_loop={} render_pass_inputs={} tile_image_color_read={} raster_order={} adreno_two_subpasses={} host_image_copy={} pipeline_binary={} prefers_internal_cache={} disable_internal_cache={} driver_bugs={} ({:?})",
+                 driver_id,
+                 driver_version,
+                 capabilities.feedback_loop,
+@@ -1322,6 +1361,10 @@ impl Device {
+                 capabilities.tile_image_color_read,
+                 capabilities.raster_order,
+                 adreno_two_subpasses,
++                capabilities.host_image_copy,
++                capabilities.pipeline_binary,
++                capabilities.pipeline_binary_prefers_internal_cache,
++                disable_internal_pipeline_cache,
+                 capabilities.driver_bugs.len(),
+                 capabilities.driver_bugs
+             );
+@@ -1417,6 +1460,11 @@ impl Device {
+             multi_viewport: capabilities.features.core.multi_viewport == vk::TRUE,
+             render_passes,
+             pipeline_libraries: capabilities.pipeline_libraries,
++            host_copy,
++            host_copy_support: capabilities.host_copy,
++            pipeline_binaries,
++            symmetric_depth_stencil_store: (capabilities.driver_bugs)
++                .contains(&floor::DriverBug::CombinedDepthStencilAsymmetricStore),
+             linear_plane_pitch: (capabilities.driver_bugs)
+                 .contains(&crate::floor::DriverBug::LinearPlanePitch),
+             avoid_optimal_color_afbc,
+diff --git a/crates/metal2vulkan-runtime/src/driver_bugs.rs b/crates/metal2vulkan-runtime/src/driver_bugs.rs
+index 04491dfd28ff15dc97f9ed6831631de2d0593863..0e7935a715f22dd8f14342c455f6b88367434ec2 100644
+--- a/crates/metal2vulkan-runtime/src/driver_bugs.rs
++++ b/crates/metal2vulkan-runtime/src/driver_bugs.rs
+@@ -79,6 +79,12 @@ const ROWS: &[Row] = rows! {
+         versions: 0..,
+         repro: "PowerVR DDK 26.1 FreeSubCommandList+0x41c SIGSEGV racing vkCmdBeginRendering DynamicFramebufferCacheInsert",
+     },
++    DriverBug {
++        bug: DriverBug::CombinedDepthStencilAsymmetricStore,
++        driver: vk::DriverId::IMAGINATION_PROPRIETARY,
++        versions: 0..,
++        repro: "https://github.com/flutter/flutter/issues/194034",
++    },
+     // AMD's open-source driver (AMDVLK): a `VkPipeline` linked from graphics pipeline libraries
+     // writes the colour of the fragments its fragment shader demoted where the shader needs the
+     // quad (a derivative, an interpolation at an offset) and a neighbour in the quad lives, and a
+diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
+index f2078904cf2567b5ef1d49e350cd1dade2b63363..2ebe94e189d3f9d77aeeeea009980f4ddb0d9ec9 100644
+--- a/crates/metal2vulkan-runtime/src/floor.rs
++++ b/crates/metal2vulkan-runtime/src/floor.rs
+@@ -104,8 +104,126 @@ pub const OPTIONAL_EXTENSIONS: &[&CStr] = &[
+     MAINTENANCE8,
+     ash::ext::extended_dynamic_state::NAME,
+     ash::ext::sample_locations::NAME,
++    HOST_IMAGE_COPY,
+ ];
+ 
++/// No Metal counterpart: `VK_EXT_host_image_copy`, which ash 0.38 does not bind: one of
++/// [`OPTIONAL_EXTENSIONS`], for its feature `hostImageCopy` ([`HostImageCopyFeatures`]).
++pub const HOST_IMAGE_COPY: &CStr = c"VK_EXT_host_image_copy";
++
++/// `VkPhysicalDeviceHostImageCopyFeaturesEXT`.
++#[repr(C)]
++#[derive(Clone, Copy)]
++pub struct HostImageCopyFeatures {
++    s_type: vk::StructureType,
++    pub(crate) p_next: *mut std::ffi::c_void,
++    /// `hostImageCopy`.
++    pub host_image_copy: vk::Bool32,
++}
++
++unsafe impl Send for HostImageCopyFeatures {}
++unsafe impl Sync for HostImageCopyFeatures {}
++unsafe impl vk::ExtendsPhysicalDeviceFeatures2 for HostImageCopyFeatures {}
++unsafe impl vk::ExtendsDeviceCreateInfo for HostImageCopyFeatures {}
++
++impl Default for HostImageCopyFeatures {
++    fn default() -> HostImageCopyFeatures {
++        HostImageCopyFeatures {
++            s_type: vk::StructureType::from_raw(1_000_270_000),
++            p_next: std::ptr::null_mut(),
++            host_image_copy: vk::FALSE,
++        }
++    }
++}
++
++/// No Metal counterpart: `VK_KHR_pipeline_binary`, which ash 0.38 does not bind.
++pub const PIPELINE_BINARY: &CStr = c"VK_KHR_pipeline_binary";
++
++/// `VkPhysicalDevicePipelineBinaryFeaturesKHR`.
++#[repr(C)]
++#[derive(Clone, Copy)]
++pub struct PipelineBinaryFeatures {
++    s_type: vk::StructureType,
++    pub(crate) p_next: *mut std::ffi::c_void,
++    /// `pipelineBinaries`.
++    pub pipeline_binaries: vk::Bool32,
++}
++
++unsafe impl Send for PipelineBinaryFeatures {}
++unsafe impl Sync for PipelineBinaryFeatures {}
++unsafe impl vk::ExtendsPhysicalDeviceFeatures2 for PipelineBinaryFeatures {}
++unsafe impl vk::ExtendsDeviceCreateInfo for PipelineBinaryFeatures {}
++
++impl Default for PipelineBinaryFeatures {
++    fn default() -> PipelineBinaryFeatures {
++        PipelineBinaryFeatures {
++            s_type: vk::StructureType::from_raw(1_000_483_000),
++            p_next: std::ptr::null_mut(),
++            pipeline_binaries: vk::FALSE,
++        }
++    }
++}
++
++/// `VkPhysicalDevicePipelineBinaryPropertiesKHR` of `VK_KHR_pipeline_binary`.
++#[repr(C)]
++#[derive(Clone, Copy)]
++pub struct PipelineBinaryProperties {
++    s_type: vk::StructureType,
++    pub(crate) p_next: *mut std::ffi::c_void,
++    /// `pipelineBinaryInternalCache`.
++    pub pipeline_binary_internal_cache: vk::Bool32,
++    /// `pipelineBinaryInternalCacheControl`.
++    pub pipeline_binary_internal_cache_control: vk::Bool32,
++    /// `pipelineBinaryPrefersInternalCache`.
++    pub pipeline_binary_prefers_internal_cache: vk::Bool32,
++    /// `pipelineBinaryPrecompiledInternalCache`.
++    pub pipeline_binary_precompiled_internal_cache: vk::Bool32,
++    /// `pipelineBinaryCompressedData`.
++    pub pipeline_binary_compressed_data: vk::Bool32,
++}
++
++unsafe impl Send for PipelineBinaryProperties {}
++unsafe impl Sync for PipelineBinaryProperties {}
++unsafe impl vk::ExtendsPhysicalDeviceProperties2 for PipelineBinaryProperties {}
++
++impl Default for PipelineBinaryProperties {
++    fn default() -> PipelineBinaryProperties {
++        PipelineBinaryProperties {
++            s_type: vk::StructureType::from_raw(1_000_483_004),
++            p_next: std::ptr::null_mut(),
++            pipeline_binary_internal_cache: vk::FALSE,
++            pipeline_binary_internal_cache_control: vk::FALSE,
++            pipeline_binary_prefers_internal_cache: vk::FALSE,
++            pipeline_binary_precompiled_internal_cache: vk::FALSE,
++            pipeline_binary_compressed_data: vk::FALSE,
++        }
++    }
++}
++
++/// `VkDevicePipelineBinaryInternalCacheControlKHR` of `VK_KHR_pipeline_binary`.
++#[repr(C)]
++#[derive(Clone, Copy)]
++pub struct DevicePipelineBinaryInternalCacheControl {
++    s_type: vk::StructureType,
++    pub(crate) p_next: *const std::ffi::c_void,
++    /// `disableInternalCache`.
++    pub disable_internal_cache: vk::Bool32,
++}
++
++unsafe impl Send for DevicePipelineBinaryInternalCacheControl {}
++unsafe impl Sync for DevicePipelineBinaryInternalCacheControl {}
++unsafe impl vk::ExtendsDeviceCreateInfo for DevicePipelineBinaryInternalCacheControl {}
++
++impl Default for DevicePipelineBinaryInternalCacheControl {
++    fn default() -> DevicePipelineBinaryInternalCacheControl {
++        DevicePipelineBinaryInternalCacheControl {
++            s_type: vk::StructureType::from_raw(1_000_483_008),
++            p_next: std::ptr::null(),
++            disable_internal_cache: vk::FALSE,
++        }
++    }
++}
++
+ /// No Metal counterpart: `VK_KHR_maintenance8`, which ash 0.38 does not bind: one of
+ /// [`OPTIONAL_EXTENSIONS`], for its feature `maintenance8` ([`Maintenance8Features`]), through
+ /// which a sample at a texel offset the shader computes takes the offset as its own `Offset`
+@@ -645,6 +763,12 @@ pub struct Features {
+     /// `VK_EXT_graphics_pipeline_library`: read where the device lists it, and
+     /// `graphicsPipelineLibrary` enabled with [`PIPELINE_LIBRARY_EXTENSIONS`] alone.
+     pub graphics_pipeline_library: vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT<'static>,
++    /// `VkPhysicalDeviceHostImageCopyFeaturesEXT`, of `VK_EXT_host_image_copy`
++    /// ([`HOST_IMAGE_COPY`]): read where the device lists it.
++    pub host_image_copy: HostImageCopyFeatures,
++    /// `VkPhysicalDevicePipelineBinaryFeaturesKHR`, of `VK_KHR_pipeline_binary`
++    /// ([`PIPELINE_BINARY`]): read where the device lists it.
++    pub pipeline_binary: PipelineBinaryFeatures,
+ }
+ 
+ /// One feature: the Vulkan structure that reports it, its member as ash spells it, the member, and
+@@ -744,6 +868,12 @@ macro_rules! feature {
+     (@structure graphics_pipeline_library) => {
+         "VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT"
+     };
++    (@structure host_image_copy) => {
++        "VkPhysicalDeviceHostImageCopyFeaturesEXT"
++    };
++    (@structure pipeline_binary) => {
++        "VkPhysicalDevicePipelineBinaryFeaturesKHR"
++    };
+     (@translator) => {
+         None
+     };
+@@ -952,8 +1082,15 @@ pub(crate) const OPTIONAL: &[Feature] = &[
+     // the translator joins sub-word loads from 32-bit words and stores through an atomic AND and
+     // OR of the word (Adreno 6xx under Turnip).
+     feature!(vulkan11.storage_buffer16_bit_access => StorageBuffer16BitAccess),
++    feature!(host_image_copy.host_image_copy),
+ ];
+ 
++/// Extensions required to enable `VK_KHR_pipeline_binary`.
++pub const PIPELINE_BINARY_EXTENSIONS: &[&CStr] = &[PIPELINE_BINARY, ash::khr::maintenance5::NAME];
++
++/// Feature required for `VK_KHR_pipeline_binary`.
++pub(crate) const PIPELINE_BINARIES: &[Feature] = &[feature!(pipeline_binary.pipeline_binaries)];
++
+ /// The feature device creation enables where the device reports it, for a render pipeline's logic
+ /// operation (private render state), the device's own `logicOp`. On a device without it the
+ /// translator takes `Copy` and `NoOp`, which need no operation, and refuses a pipeline of any
+@@ -1230,6 +1367,7 @@ pub(crate) const ENABLED: &[&[Feature]] = &[
+     TILE_IMAGE,
+     UNIFIED_LAYOUTS,
+     PIPELINE_LIBRARIES,
++    PIPELINE_BINARIES,
+ ];
+ 
+ /// Each feature of a table device creation enables ([`ENABLED`]) that the translator names, with
+@@ -1252,6 +1390,7 @@ pub(crate) fn creation_extensions() -> impl Iterator<Item = &'static CStr> {
+         .chain(TILE_IMAGE_EXTENSIONS)
+         .chain(UNIFIED_LAYOUT_EXTENSIONS)
+         .chain(PIPELINE_LIBRARY_EXTENSIONS)
++        .chain(PIPELINE_BINARY_EXTENSIONS)
+         .copied()
+ }
+ 
+@@ -1325,6 +1464,12 @@ pub(crate) struct Queried {
+     /// The graphics pipeline libraries' properties, read where the device lists
+     /// `VK_EXT_graphics_pipeline_library`.
+     pub(crate) pipeline_library: vk::PhysicalDeviceGraphicsPipelineLibraryPropertiesEXT<'static>,
++    /// Host image copy layout and memory-type support, read where the device lists
++    /// `VK_EXT_host_image_copy`.
++    pub(crate) host_copy: crate::host_copy::Support,
++    /// `VkPhysicalDevicePipelineBinaryPropertiesKHR`, read where the device lists
++    /// `VK_KHR_pipeline_binary`.
++    pub(crate) pipeline_binary_props: PipelineBinaryProperties,
+     /// The driver bugs of the driver-bug table's rows that apply to the device's driver
+     /// (`driver_bugs::applying`).
+     pub(crate) driver_bugs: Vec<DriverBug>,
+@@ -1379,6 +1524,10 @@ pub enum DriverBug {
+     /// against `vkResetCommandBuffer`, `vkResetCommandPool`, and `vkDestroyCommandPool` with a
+     /// leaf mutex.
+     DynamicRenderingResetRace,
++    /// On Imagination's PowerVR driver, mixing `STORE` with `DONT_CARE` on a combined depth/stencil
++    /// attachment can trigger `SetupZLSState` / `CmdBeginRenderPass2` failures (Flutter #194034).
++    /// Promote `DONT_CARE` to `STORE` when the sibling aspect is `STORE`.
++    CombinedDepthStencilAsymmetricStore,
+ }
+ 
+ /// No Metal counterpart: one item of the floor that a device lacks.
+@@ -1570,6 +1719,16 @@ pub struct Capabilities {
+     /// `VkPipeline`s a link of them without link-time optimization. Where it is false, each of a
+     /// content's `VkPipeline`s is made whole.
+     pub pipeline_libraries: bool,
++    /// The device lists [`HOST_IMAGE_COPY`] and reports `hostImageCopy`.
++    pub host_image_copy: bool,
++    /// Supported `VK_EXT_host_image_copy` layout transitions.
++    pub(crate) host_copy: crate::host_copy::Support,
++    /// The device lists [`PIPELINE_BINARY`] and `VK_KHR_maintenance5` and reports `pipelineBinaries`.
++    pub pipeline_binary: bool,
++    /// `VkPhysicalDevicePipelineBinaryPropertiesKHR::pipelineBinaryPrefersInternalCache`.
++    pub(crate) pipeline_binary_prefers_internal_cache: bool,
++    /// `VkPhysicalDevicePipelineBinaryPropertiesKHR::pipelineBinaryInternalCacheControl`.
++    pub(crate) pipeline_binary_internal_cache_control: bool,
+     /// The device lacks coherent tile-image reads, lists [`RASTER_ORDER_EXTENSIONS`] and reports
+     /// `rasterizationOrderColorAttachmentAccess`, which device creation then enables: a fragment
+     /// function's `[[color(n)]]` read in place through an input attachment sees the colour writes
+@@ -1656,6 +1815,16 @@ impl std::fmt::Debug for Capabilities {
+             .field("feedback_loop", &self.feedback_loop)
+             .field("unified_layouts", &self.unified_layouts)
+             .field("pipeline_libraries", &self.pipeline_libraries)
++            .field("host_image_copy", &self.host_image_copy)
++            .field("pipeline_binary", &self.pipeline_binary)
++            .field(
++                "pipeline_binary_prefers_internal_cache",
++                &self.pipeline_binary_prefers_internal_cache,
++            )
++            .field(
++                "pipeline_binary_internal_cache_control",
++                &self.pipeline_binary_internal_cache_control,
++            )
+             .field("raster_order", &self.raster_order)
+             .field("driver_bugs", &self.driver_bugs)
+             .field("extensions", &self.extensions)
+@@ -1751,6 +1920,8 @@ unsafe fn query(
+             generated_commands: crate::dgc::DgcProperties::default(),
+             tile_image: vk::PhysicalDeviceShaderTileImagePropertiesEXT::default(),
+             pipeline_library: vk::PhysicalDeviceGraphicsPipelineLibraryPropertiesEXT::default(),
++            host_copy: crate::host_copy::Support::default(),
++            pipeline_binary_props: PipelineBinaryProperties::default(),
+             driver_bugs: Vec::new(),
+         };
+         if version < VERSION {
+@@ -1770,6 +1941,8 @@ unsafe fn query(
+             .any(|name| name.as_c_str() == ash::ext::shader_tile_image::NAME);
+         let library_listed = (queried.extensions.iter())
+             .any(|name| name.as_c_str() == ash::ext::graphics_pipeline_library::NAME);
++        let pipeline_binary_props_listed = (queried.extensions.iter())
++            .any(|name| name.as_c_str() == PIPELINE_BINARY);
+         let mut properties =
+             vk::PhysicalDeviceProperties2::default().push_next(&mut queried.vulkan12);
+         if generated_listed {
+@@ -1781,6 +1954,9 @@ unsafe fn query(
+         if library_listed {
+             properties = properties.push_next(&mut queried.pipeline_library);
+         }
++        if pipeline_binary_props_listed {
++            properties = properties.push_next(&mut queried.pipeline_binary_props);
++        }
+         instance.get_physical_device_properties2(physical, &mut properties);
+         let read = properties.properties;
+         queried.limits = read.limits;
+@@ -1789,6 +1965,10 @@ unsafe fn query(
+         queried.generated_commands.p_next = std::ptr::null_mut();
+         queried.tile_image.p_next = std::ptr::null_mut();
+         queried.pipeline_library.p_next = std::ptr::null_mut();
++        queried.pipeline_binary_props.p_next = std::ptr::null_mut();
++        if (queried.extensions.iter()).any(|name| name.as_c_str() == HOST_IMAGE_COPY) {
++            queried.host_copy = crate::host_copy::query_support(instance, physical);
++        }
+         // An extension's feature structure may be read only from a device that lists the
+         // extension; on another, its features stay false.
+         let listed = |extension: &CStr| {
+@@ -1822,6 +2002,8 @@ unsafe fn query(
+         let extended_dynamic_state_listed = listed(ash::ext::extended_dynamic_state::NAME);
+         let mesh_listed = listed(ash::ext::mesh_shader::NAME);
+         let unified_layouts_listed = UNIFIED_LAYOUT_EXTENSIONS.iter().all(|&name| listed(name));
++        let host_image_copy_listed = listed(HOST_IMAGE_COPY);
++        let pipeline_binary_listed = listed(PIPELINE_BINARY);
+ 
+         let Features {
+             core,
+@@ -1853,6 +2035,8 @@ unsafe fn query(
+             tile_image,
+             unified_layouts,
+             graphics_pipeline_library,
++            host_image_copy,
++            pipeline_binary,
+         } = &mut queried.features;
+         let mut features = vk::PhysicalDeviceFeatures2::default()
+             .push_next(&mut *vulkan11)
+@@ -1933,6 +2117,12 @@ unsafe fn query(
+         if library_listed {
+             features = features.push_next(&mut *graphics_pipeline_library);
+         }
++        if host_image_copy_listed {
++            features = features.push_next(&mut *host_image_copy);
++        }
++        if pipeline_binary_listed {
++            features = features.push_next(&mut *pipeline_binary);
++        }
+         instance.get_physical_device_features2(physical, &mut features);
+         *core = features.features;
+         vulkan11.p_next = std::ptr::null_mut();
+@@ -1963,6 +2153,8 @@ unsafe fn query(
+         tile_image.p_next = std::ptr::null_mut();
+         unified_layouts.p_next = std::ptr::null_mut();
+         graphics_pipeline_library.p_next = std::ptr::null_mut();
++        host_image_copy.p_next = std::ptr::null_mut();
++        pipeline_binary.p_next = std::ptr::null_mut();
+ 
+         queried.families = instance.get_physical_device_queue_family_properties(physical);
+         queried.memory = instance.get_physical_device_memory_properties(physical);
+@@ -2176,6 +2368,15 @@ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities
+             *(feature.field)(&mut features) = vk::TRUE;
+         }
+     }
++    let host_image_copy = features.host_image_copy.host_image_copy == vk::TRUE;
++    let pipeline_binary = PIPELINE_BINARY_EXTENSIONS.iter().all(|&name| listed(name))
++        && (PIPELINE_BINARIES.iter()).all(|feature| *(feature.field)(&mut reported) == vk::TRUE)
++        && reported.maintenance5.maintenance5 == vk::TRUE;
++    if pipeline_binary {
++        for feature in PIPELINE_BINARIES {
++            *(feature.field)(&mut features) = vk::TRUE;
++        }
++    }
+     Ok(Capabilities {
+         float16: features.vulkan12.shader_float16 == vk::TRUE,
+         storage_read_without_format: features.core.shader_storage_image_read_without_format
+@@ -2196,6 +2397,22 @@ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities
+         tile_image_color_read,
+         unified_layouts,
+         pipeline_libraries,
++        host_image_copy,
++        host_copy: match host_image_copy {
++            true => device.host_copy,
++            false => crate::host_copy::Support::default(),
++        },
++        pipeline_binary,
++        pipeline_binary_prefers_internal_cache: pipeline_binary
++            && device
++                .pipeline_binary_props
++                .pipeline_binary_prefers_internal_cache
++                == vk::TRUE,
++        pipeline_binary_internal_cache_control: pipeline_binary
++            && device
++                .pipeline_binary_props
++                .pipeline_binary_internal_cache_control
++                == vk::TRUE,
+         raster_order,
+         driver_bugs: device.driver_bugs.clone(),
+         features,
+@@ -2227,6 +2444,11 @@ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities
+                     .iter()
+                     .filter(|_| pipeline_libraries),
+             )
++            .chain(
++                PIPELINE_BINARY_EXTENSIONS
++                    .iter()
++                    .filter(|_| pipeline_binary),
++            )
+             .copied()
+             .chain(
+                 CALIBRATED_TIMESTAMP_EXTENSIONS
+diff --git a/crates/metal2vulkan-runtime/src/host_bytes.rs b/crates/metal2vulkan-runtime/src/host_bytes.rs
+index d34e32e5f7e41d3ba4f1083098714ab4e3549b0d..28b82bb8ae107eddf591bd1573e51c009e9af56b 100644
+--- a/crates/metal2vulkan-runtime/src/host_bytes.rs
++++ b/crates/metal2vulkan-runtime/src/host_bytes.rs
+@@ -57,6 +57,11 @@ impl<'a> HostBytes<'a> {
+         self.len == 0
+     }
+ 
++    /// Raw pointer to the first byte.
++    pub(crate) fn as_ptr(&self) -> *const u8 {
++        self.start.as_ptr().cast_const()
++    }
++
+     /// Copies the `len` bytes at offset `from` to `to`, by a raw copy.
+     ///
+     /// # Safety
+diff --git a/crates/metal2vulkan-runtime/src/host_copy.rs b/crates/metal2vulkan-runtime/src/host_copy.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..60934851bdb2f78263b7d9cbe231be1f758b5a04
+--- /dev/null
++++ b/crates/metal2vulkan-runtime/src/host_copy.rs
+@@ -0,0 +1,378 @@
++//! `VK_EXT_host_image_copy`, which ash 0.38 does not bind: the structures, constants and entry
++//! points used to upload image memory directly from host pointers where the device offers it.
++
++use crate::error::Error;
++use ash::vk;
++use std::ffi::{c_void, CStr};
++
++/// `VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT`.
++pub(crate) const IMAGE_USAGE_HOST_TRANSFER: vk::ImageUsageFlags =
++    vk::ImageUsageFlags::from_raw(0x0040_0000);
++
++/// `VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT_EXT`.
++pub(crate) const FORMAT_FEATURE_HOST_TRANSFER: vk::FormatFeatureFlags2 =
++    vk::FormatFeatureFlags2::from_raw(1u64 << 46);
++
++const fn structure(offset: i32) -> vk::StructureType {
++    vk::StructureType::from_raw(1_000_270_000 + offset)
++}
++
++/// `VkPhysicalDeviceHostImageCopyPropertiesEXT`.
++#[repr(C)]
++#[derive(Clone, Copy)]
++pub(crate) struct HostImageCopyProperties {
++    s_type: vk::StructureType,
++    pub(crate) p_next: *mut c_void,
++    pub(crate) copy_src_layout_count: u32,
++    pub(crate) p_copy_src_layouts: *mut vk::ImageLayout,
++    pub(crate) copy_dst_layout_count: u32,
++    pub(crate) p_copy_dst_layouts: *mut vk::ImageLayout,
++    pub(crate) layout_tag: [u8; 16],
++    pub(crate) identical_memory_type_requirements: vk::Bool32,
++}
++
++// SAFETY: starts with `sType` and `pNext`, as the chain requires.
++unsafe impl vk::ExtendsPhysicalDeviceProperties2 for HostImageCopyProperties {}
++
++impl Default for HostImageCopyProperties {
++    fn default() -> HostImageCopyProperties {
++        HostImageCopyProperties {
++            s_type: structure(1),
++            p_next: std::ptr::null_mut(),
++            copy_src_layout_count: 0,
++            p_copy_src_layouts: std::ptr::null_mut(),
++            copy_dst_layout_count: 0,
++            p_copy_dst_layouts: std::ptr::null_mut(),
++            layout_tag: [0; 16],
++            identical_memory_type_requirements: vk::FALSE,
++        }
++    }
++}
++
++/// `VkMemoryToImageCopyEXT`.
++#[repr(C)]
++#[derive(Clone, Copy)]
++pub(crate) struct MemoryToImageCopy {
++    s_type: vk::StructureType,
++    p_next: *const c_void,
++    pub(crate) p_host_pointer: *const c_void,
++    pub(crate) memory_row_length: u32,
++    pub(crate) memory_image_height: u32,
++    pub(crate) image_subresource: vk::ImageSubresourceLayers,
++    pub(crate) image_offset: vk::Offset3D,
++    pub(crate) image_extent: vk::Extent3D,
++}
++
++impl MemoryToImageCopy {
++    pub(crate) fn new(
++        host_pointer: *const c_void,
++        memory_row_length: u32,
++        memory_image_height: u32,
++        image_subresource: vk::ImageSubresourceLayers,
++        image_offset: vk::Offset3D,
++        image_extent: vk::Extent3D,
++    ) -> MemoryToImageCopy {
++        MemoryToImageCopy {
++            s_type: structure(2),
++            p_next: std::ptr::null(),
++            p_host_pointer: host_pointer,
++            memory_row_length,
++            memory_image_height,
++            image_subresource,
++            image_offset,
++            image_extent,
++        }
++    }
++}
++
++/// `VkImageToMemoryCopyEXT`.
++#[repr(C)]
++#[derive(Clone, Copy)]
++pub(crate) struct ImageToMemoryCopy {
++    s_type: vk::StructureType,
++    p_next: *const c_void,
++    pub(crate) p_host_pointer: *mut c_void,
++    pub(crate) memory_row_length: u32,
++    pub(crate) memory_image_height: u32,
++    pub(crate) image_subresource: vk::ImageSubresourceLayers,
++    pub(crate) image_offset: vk::Offset3D,
++    pub(crate) image_extent: vk::Extent3D,
++}
++
++impl ImageToMemoryCopy {
++    pub(crate) fn new(
++        host_pointer: *mut c_void,
++        memory_row_length: u32,
++        memory_image_height: u32,
++        image_subresource: vk::ImageSubresourceLayers,
++        image_offset: vk::Offset3D,
++        image_extent: vk::Extent3D,
++    ) -> ImageToMemoryCopy {
++        ImageToMemoryCopy {
++            s_type: structure(3),
++            p_next: std::ptr::null(),
++            p_host_pointer: host_pointer,
++            memory_row_length,
++            memory_image_height,
++            image_subresource,
++            image_offset,
++            image_extent,
++        }
++    }
++}
++
++/// `VkCopyImageToMemoryInfoEXT`.
++#[repr(C)]
++#[derive(Clone, Copy)]
++pub(crate) struct CopyImageToMemoryInfo {
++    s_type: vk::StructureType,
++    p_next: *const c_void,
++    pub(crate) flags: u32,
++    pub(crate) src_image: vk::Image,
++    pub(crate) src_image_layout: vk::ImageLayout,
++    pub(crate) region_count: u32,
++    pub(crate) p_regions: *const ImageToMemoryCopy,
++}
++
++/// `VkCopyMemoryToImageInfoEXT`.
++#[repr(C)]
++#[derive(Clone, Copy)]
++pub(crate) struct CopyMemoryToImageInfo {
++    s_type: vk::StructureType,
++    p_next: *const c_void,
++    pub(crate) flags: u32,
++    pub(crate) dst_image: vk::Image,
++    pub(crate) dst_image_layout: vk::ImageLayout,
++    pub(crate) region_count: u32,
++    pub(crate) p_regions: *const MemoryToImageCopy,
++}
++
++/// `VkHostImageLayoutTransitionInfoEXT`.
++#[repr(C)]
++#[derive(Clone, Copy)]
++pub(crate) struct HostImageLayoutTransitionInfo {
++    s_type: vk::StructureType,
++    p_next: *const c_void,
++    pub(crate) image: vk::Image,
++    pub(crate) old_layout: vk::ImageLayout,
++    pub(crate) new_layout: vk::ImageLayout,
++    pub(crate) subresource_range: vk::ImageSubresourceRange,
++}
++
++#[cfg(target_pointer_width = "64")]
++const _: () = {
++    use std::mem::{offset_of, size_of};
++    assert!(size_of::<HostImageCopyProperties>() == 72);
++    assert!(offset_of!(HostImageCopyProperties, identical_memory_type_requirements) == 64);
++    assert!(size_of::<MemoryToImageCopy>() == 72);
++    assert!(offset_of!(MemoryToImageCopy, p_host_pointer) == 16);
++    assert!(offset_of!(MemoryToImageCopy, image_extent) == 60);
++    assert!(size_of::<ImageToMemoryCopy>() == 72);
++    assert!(size_of::<CopyImageToMemoryInfo>() == 48);
++    assert!(size_of::<CopyMemoryToImageInfo>() == 48);
++    assert!(offset_of!(CopyMemoryToImageInfo, dst_image) == 24);
++    assert!(size_of::<HostImageLayoutTransitionInfo>() == 56);
++    assert!(offset_of!(HostImageLayoutTransitionInfo, subresource_range) == 32);
++};
++
++/// Host image copy layout and memory-type support reported by `VkPhysicalDeviceHostImageCopyPropertiesEXT`.
++#[derive(Clone, Copy, Default, Debug)]
++pub(crate) struct Support {
++    pub(crate) identical_memory_type: bool,
++    pub(crate) src_general: bool,
++    pub(crate) dst_general: bool,
++    pub(crate) src_shader_read: bool,
++    pub(crate) dst_shader_read: bool,
++}
++
++impl Support {
++    pub(crate) fn dst_allows(self, layout: vk::ImageLayout) -> bool {
++        match layout {
++            vk::ImageLayout::GENERAL => self.dst_general,
++            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL => self.dst_shader_read,
++            _ => false,
++        }
++    }
++
++    pub(crate) fn src_allows(self, layout: vk::ImageLayout) -> bool {
++        match layout {
++            vk::ImageLayout::GENERAL => self.src_general,
++            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL => self.src_shader_read,
++            _ => false,
++        }
++    }
++}
++
++/// Queries `VkPhysicalDeviceHostImageCopyPropertiesEXT` on `physical`.
++///
++/// # Safety
++///
++/// `physical` is `instance`'s, of Vulkan 1.3 or later, listing `VK_EXT_host_image_copy`.
++pub(crate) unsafe fn query_support(
++    instance: &ash::Instance,
++    physical: vk::PhysicalDevice,
++) -> Support {
++    let mut src_layouts = [vk::ImageLayout::UNDEFINED; 32];
++    let mut dst_layouts = [vk::ImageLayout::UNDEFINED; 32];
++    let mut props = HostImageCopyProperties {
++        copy_src_layout_count: src_layouts.len() as u32,
++        p_copy_src_layouts: src_layouts.as_mut_ptr(),
++        copy_dst_layout_count: dst_layouts.len() as u32,
++        p_copy_dst_layouts: dst_layouts.as_mut_ptr(),
++        ..Default::default()
++    };
++    let mut properties2 = vk::PhysicalDeviceProperties2::default().push_next(&mut props);
++    // SAFETY: the caller's contract.
++    unsafe { instance.get_physical_device_properties2(physical, &mut properties2) };
++    let src_n = (props.copy_src_layout_count as usize).min(src_layouts.len());
++    let dst_n = (props.copy_dst_layout_count as usize).min(dst_layouts.len());
++    Support {
++        identical_memory_type: props.identical_memory_type_requirements == vk::TRUE,
++        src_general: src_layouts[..src_n].contains(&vk::ImageLayout::GENERAL),
++        src_shader_read: src_layouts[..src_n].contains(&vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL),
++        dst_general: dst_layouts[..dst_n].contains(&vk::ImageLayout::GENERAL),
++        dst_shader_read: dst_layouts[..dst_n].contains(&vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL),
++    }
++}
++
++pub(crate) type CopyMemoryToImageFn =
++    unsafe extern "system" fn(vk::Device, *const CopyMemoryToImageInfo) -> vk::Result;
++pub(crate) type CopyImageToMemoryFn =
++    unsafe extern "system" fn(vk::Device, *const CopyImageToMemoryInfo) -> vk::Result;
++pub(crate) type TransitionImageLayoutFn =
++    unsafe extern "system" fn(vk::Device, u32, *const HostImageLayoutTransitionInfo) -> vk::Result;
++
++/// Loaded `VK_EXT_host_image_copy` device entry points.
++pub(crate) struct HostCopy {
++    pub(crate) copy_memory_to_image: CopyMemoryToImageFn,
++    pub(crate) copy_image_to_memory: CopyImageToMemoryFn,
++    pub(crate) transition_image_layout: TransitionImageLayoutFn,
++}
++
++impl HostCopy {
++    /// Loads the extension's device entry points; `None` where any is missing.
++    ///
++    /// # Safety
++    ///
++    /// `device` was made from `instance` with `VK_EXT_host_image_copy` enabled.
++    pub(crate) unsafe fn load(instance: &ash::Instance, device: vk::Device) -> Option<HostCopy> {
++        let get = |name: &CStr| {
++            // SAFETY: the caller's contract.
++            unsafe { (instance.fp_v1_0().get_device_proc_addr)(device, name.as_ptr()) }
++        };
++        // SAFETY: each entry point's signature matches the Vulkan specification.
++        unsafe {
++            Some(HostCopy {
++                copy_memory_to_image: std::mem::transmute::<
++                    vk::PFN_vkVoidFunction,
++                    Option<CopyMemoryToImageFn>,
++                >(get(c"vkCopyMemoryToImageEXT"))?,
++                copy_image_to_memory: std::mem::transmute::<
++                    vk::PFN_vkVoidFunction,
++                    Option<CopyImageToMemoryFn>,
++                >(get(c"vkCopyImageToMemoryEXT"))?,
++                transition_image_layout: std::mem::transmute::<
++                    vk::PFN_vkVoidFunction,
++                    Option<TransitionImageLayoutFn>,
++                >(get(c"vkTransitionImageLayoutEXT"))?,
++            })
++        }
++    }
++
++    /// Transitions `image` on the host from `old_layout` to `new_layout`.
++    ///
++    /// # Safety
++    ///
++    /// `image` belongs to `device` and is in `old_layout` with no pending GPU accesses.
++    pub(crate) unsafe fn transition_to_home(
++        &self,
++        device: vk::Device,
++        image: vk::Image,
++        old_layout: vk::ImageLayout,
++        new_layout: vk::ImageLayout,
++        mip_levels: u32,
++        array_layers: u32,
++    ) -> Result<(), Error> {
++        let info = HostImageLayoutTransitionInfo {
++            s_type: structure(6),
++            p_next: std::ptr::null(),
++            image,
++            old_layout,
++            new_layout,
++            subresource_range: vk::ImageSubresourceRange {
++                aspect_mask: vk::ImageAspectFlags::COLOR,
++                base_mip_level: 0,
++                level_count: mip_levels,
++                base_array_layer: 0,
++                layer_count: array_layers,
++            },
++        };
++        // SAFETY: the caller's contract.
++        let r = unsafe { (self.transition_image_layout)(device, 1, &info) };
++        if r != vk::Result::SUCCESS {
++            return Err(Error::vulkan("vkTransitionImageLayoutEXT")(r));
++        }
++        Ok(())
++    }
++
++    /// Copies host memory directly into `image` in `layout`.
++    ///
++    /// # Safety
++    ///
++    /// `image` belongs to `device`, was created with `IMAGE_USAGE_HOST_TRANSFER`, is in `layout`,
++    /// and `region` points to valid readable host memory for its extent.
++    pub(crate) unsafe fn copy_memory_to_image(
++        &self,
++        device: vk::Device,
++        image: vk::Image,
++        layout: vk::ImageLayout,
++        region: &MemoryToImageCopy,
++    ) -> Result<(), Error> {
++        let info = CopyMemoryToImageInfo {
++            s_type: structure(5),
++            p_next: std::ptr::null(),
++            flags: 0,
++            dst_image: image,
++            dst_image_layout: layout,
++            region_count: 1,
++            p_regions: region,
++        };
++        // SAFETY: the caller's contract.
++        let r = unsafe { (self.copy_memory_to_image)(device, &info) };
++        if r != vk::Result::SUCCESS {
++            return Err(Error::vulkan("vkCopyMemoryToImageEXT")(r));
++        }
++        Ok(())
++    }
++
++    /// Copies `image` in `layout` directly into host memory.
++    ///
++    /// # Safety
++    ///
++    /// `image` belongs to `device`, was created with `IMAGE_USAGE_HOST_TRANSFER`, is in `layout`
++    /// with no pending GPU writes, and `region` points to valid writable host memory for its
++    /// extent.
++    pub(crate) unsafe fn copy_image_to_memory(
++        &self,
++        device: vk::Device,
++        image: vk::Image,
++        layout: vk::ImageLayout,
++        region: &ImageToMemoryCopy,
++    ) -> Result<(), Error> {
++        let info = CopyImageToMemoryInfo {
++            s_type: structure(4),
++            p_next: std::ptr::null(),
++            flags: 0,
++            src_image: image,
++            src_image_layout: layout,
++            region_count: 1,
++            p_regions: region,
++        };
++        // SAFETY: the caller's contract.
++        let r = unsafe { (self.copy_image_to_memory)(device, &info) };
++        if r != vk::Result::SUCCESS {
++            return Err(Error::vulkan("vkCopyImageToMemoryEXT")(r));
++        }
++        Ok(())
++    }
++}
+diff --git a/crates/metal2vulkan-runtime/src/lib.rs b/crates/metal2vulkan-runtime/src/lib.rs
+index a4dd08e85420ac17f7c20163faaf7968fc84967d..9f5d732a042bd93336f589ca5a0ff0d718238c26 100644
+--- a/crates/metal2vulkan-runtime/src/lib.rs
++++ b/crates/metal2vulkan-runtime/src/lib.rs
+@@ -43,6 +43,7 @@ mod function_table;
+ mod handed;
+ mod hazard;
+ mod host_bytes;
++mod host_copy;
+ mod import;
+ mod indirect;
+ mod instance;
+@@ -55,6 +56,7 @@ mod own;
+ mod pass;
+ mod pass_trace;
+ mod pipeline;
++mod pipeline_binary;
+ mod pixel_format_info;
+ mod places;
+ mod positions;
+diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
+index f7ea522127981b9e9a1a8d59439b09915ca65914..e991646709e5b856989777c1ac882ec15b3e9727 100644
+--- a/crates/metal2vulkan-runtime/src/pass.rs
++++ b/crates/metal2vulkan-runtime/src/pass.rs
+@@ -2048,6 +2048,39 @@ impl Pass {
+             },
+         };
+         pass.discard = discardable(&pass, d);
++        if core.symmetric_depth_stencil_store {
++            if let (Some(depth), Some(stencil)) = (pass.depth.as_mut(), pass.stencil.as_mut()) {
++                let combined = matches!(
++                    depth.attachment.format,
++                    vk::Format::D16_UNORM_S8_UINT
++                        | vk::Format::D24_UNORM_S8_UINT
++                        | vk::Format::D32_SFLOAT_S8_UINT
++                );
++                if combined {
++                    let eff = |store, disc| {
++                        if disc {
++                            vk::AttachmentStoreOp::DONT_CARE
++                        } else {
++                            store
++                        }
++                    };
++                    match (
++                        eff(depth.store, pass.discard.depth),
++                        eff(stencil.store, pass.discard.stencil),
++                    ) {
++                        (vk::AttachmentStoreOp::STORE, vk::AttachmentStoreOp::DONT_CARE) => {
++                            stencil.store = vk::AttachmentStoreOp::STORE;
++                            pass.discard.stencil = false;
++                        }
++                        (vk::AttachmentStoreOp::DONT_CARE, vk::AttachmentStoreOp::STORE) => {
++                            depth.store = vk::AttachmentStoreOp::STORE;
++                            pass.discard.depth = false;
++                        }
++                        _ => {}
++                    }
++                }
++            }
++        }
+         if let Some([hx, hy, hw, hh]) = d.render_area_hint {
+             let mut has_target = false;
+             let mut safe = !pass.resolving;
+diff --git a/crates/metal2vulkan-runtime/src/pipeline.rs b/crates/metal2vulkan-runtime/src/pipeline.rs
+index 6a78bc95fe9a680af90bd1b0aeff9dd4c235ce7a..9283eb7ca2bfc696c88728717f2a5e65a48145da 100644
+--- a/crates/metal2vulkan-runtime/src/pipeline.rs
++++ b/crates/metal2vulkan-runtime/src/pipeline.rs
+@@ -3546,10 +3546,40 @@ impl Kernel {
+                 // fixed, for the features device creation enabled.
+                 let module = unsafe { core.device.create_shader_module(&info, None) }
+                     .map_err(Error::vulkan("vkCreateShaderModule"))?;
+-                let made =
+-                    made_through_cache(core, "vkCreateComputePipelines", |cache, feedback| {
+-                        create(module, cache, vk::PipelineCreateFlags::empty(), feedback)
+-                    });
++                let mut cp_required = self.interface.required_subgroup_size.map(|size| {
++                    vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
++                        .required_subgroup_size(size)
++                });
++                let mut cp_stage = vk::PipelineShaderStageCreateInfo::default()
++                    .flags(self.interface.stage_flags)
++                    .stage(vk::ShaderStageFlags::COMPUTE)
++                    .module(module)
++                    .name(&self.entry);
++                if let Some(required) = &mut cp_required {
++                    cp_stage = cp_stage.push_next(required);
++                }
++                let mut cp_info = vk::ComputePipelineCreateInfo::default()
++                    .stage(cp_stage)
++                    .layout(core.pipeline_layout((self.interface.planes, false)));
++                let mut robustness = kernel_robustness(core);
++                if let Some(robustness) = &mut robustness {
++                    cp_info = cp_info.push_next(robustness);
++                }
++                // SAFETY: `cp_info` holds valid module and layout for `core.device`.
++                let made = match unsafe { crate::pipeline_binary::create_compute(core, cp_info) } {
++                    Some(res) => {
++                        if res.is_ok() {
++                            core.counters.count(Metric::PipelinesCreated);
++                            core.counters.rise(Gauge::Pipelines);
++                        }
++                        res
++                    }
++                    None => {
++                        made_through_cache(core, "vkCreateComputePipelines", |cache, feedback| {
++                            create(module, cache, vk::PipelineCreateFlags::empty(), feedback)
++                        })
++                    }
++                };
+                 // SAFETY: the module is the device's, and the create that used it has returned; a
+                 // module may be destroyed while pipelines made of it are in use.
+                 unsafe { core.device.destroy_shader_module(module, None) };
+diff --git a/crates/metal2vulkan-runtime/src/pipeline_binary.rs b/crates/metal2vulkan-runtime/src/pipeline_binary.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..e5123a0a31b31b572a694affc78badf8a82cee14
+--- /dev/null
++++ b/crates/metal2vulkan-runtime/src/pipeline_binary.rs
+@@ -0,0 +1,564 @@
++//! `VK_KHR_pipeline_binary`, which ash 0.38 does not bind: per-pipeline binary key lookup,
++//! extraction, disk caching in [`crate::cache::Store`], and fast creation from cached binaries.
++
++use crate::device::Core;
++use crate::error::Error;
++use ash::vk;
++use std::ffi::{c_void, CStr};
++
++const MAX_KEY_SIZE: usize = 32;
++const CAPTURE_DATA_BIT: u64 = 1u64 << 31;
++
++const fn structure(offset: i32) -> vk::StructureType {
++    vk::StructureType::from_raw(1_000_483_000 + offset)
++}
++
++const S_TYPE_CREATE_FLAGS_2: vk::StructureType = vk::StructureType::from_raw(1_000_470_005);
++
++/// `VkPipelineCreateFlags2CreateInfoKHR`.
++#[repr(C)]
++#[derive(Clone, Copy)]
++struct PipelineCreateFlags2CreateInfo {
++    s_type: vk::StructureType,
++    p_next: *const c_void,
++    flags: u64,
++}
++
++/// `VkPipelineCreateInfoKHR`.
++#[repr(C)]
++#[derive(Clone, Copy)]
++struct PipelineCreateInfo {
++    s_type: vk::StructureType,
++    p_next: *const c_void,
++}
++
++/// `VkPipelineBinaryKeyKHR`.
++#[repr(C)]
++#[derive(Clone, Copy)]
++struct PipelineBinaryKey {
++    s_type: vk::StructureType,
++    p_next: *mut c_void,
++    key_size: u32,
++    key: [u8; MAX_KEY_SIZE],
++}
++
++impl Default for PipelineBinaryKey {
++    fn default() -> PipelineBinaryKey {
++        PipelineBinaryKey {
++            s_type: structure(3),
++            p_next: std::ptr::null_mut(),
++            key_size: 0,
++            key: [0; MAX_KEY_SIZE],
++        }
++    }
++}
++
++/// `VkPipelineBinaryDataKHR`.
++#[repr(C)]
++#[derive(Clone, Copy)]
++struct PipelineBinaryData {
++    data_size: usize,
++    p_data: *mut c_void,
++}
++
++/// `VkPipelineBinaryKeysAndDataKHR`.
++#[repr(C)]
++#[derive(Clone, Copy)]
++struct PipelineBinaryKeysAndData {
++    binary_count: u32,
++    p_pipeline_binary_keys: *const PipelineBinaryKey,
++    p_pipeline_binary_data: *const PipelineBinaryData,
++}
++
++/// `VkPipelineBinaryCreateInfoKHR`.
++#[repr(C)]
++#[derive(Clone, Copy)]
++struct PipelineBinaryCreateInfo {
++    s_type: vk::StructureType,
++    p_next: *const c_void,
++    p_keys_and_data_info: *const PipelineBinaryKeysAndData,
++    pipeline: vk::Pipeline,
++    p_pipeline_create_info: *const PipelineCreateInfo,
++}
++
++/// `VkPipelineBinaryInfoKHR`.
++#[repr(C)]
++#[derive(Clone, Copy)]
++struct PipelineBinaryInfo {
++    s_type: vk::StructureType,
++    p_next: *const c_void,
++    binary_count: u32,
++    p_pipeline_binaries: *const u64,
++}
++
++/// `VkPipelineBinaryHandlesInfoKHR`.
++#[repr(C)]
++#[derive(Clone, Copy)]
++struct PipelineBinaryHandlesInfo {
++    s_type: vk::StructureType,
++    p_next: *mut c_void,
++    pipeline_binary_count: u32,
++    p_pipeline_binaries: *mut u64,
++}
++
++/// `VkPipelineBinaryDataInfoKHR`.
++#[repr(C)]
++#[derive(Clone, Copy)]
++struct PipelineBinaryDataInfo {
++    s_type: vk::StructureType,
++    p_next: *mut c_void,
++    pipeline_binary: u64,
++}
++
++/// `VkReleaseCapturedPipelineDataInfoKHR`.
++#[repr(C)]
++#[derive(Clone, Copy)]
++struct ReleaseCapturedPipelineDataInfo {
++    s_type: vk::StructureType,
++    p_next: *mut c_void,
++    pipeline: vk::Pipeline,
++}
++
++#[cfg(target_pointer_width = "64")]
++const _: () = {
++    use std::mem::{offset_of, size_of};
++    assert!(size_of::<PipelineCreateFlags2CreateInfo>() == 24);
++    assert!(offset_of!(PipelineCreateFlags2CreateInfo, flags) == 16);
++    assert!(size_of::<PipelineCreateInfo>() == 16);
++    assert!(size_of::<PipelineBinaryKey>() == 56);
++    assert!(offset_of!(PipelineBinaryKey, key_size) == 16);
++    assert!(offset_of!(PipelineBinaryKey, key) == 20);
++    assert!(size_of::<PipelineBinaryData>() == 16);
++    assert!(size_of::<PipelineBinaryKeysAndData>() == 24);
++    assert!(size_of::<PipelineBinaryCreateInfo>() == 40);
++    assert!(offset_of!(PipelineBinaryCreateInfo, pipeline) == 24);
++    assert!(size_of::<PipelineBinaryInfo>() == 32);
++    assert!(offset_of!(PipelineBinaryInfo, binary_count) == 16);
++    assert!(size_of::<PipelineBinaryHandlesInfo>() == 32);
++    assert!(size_of::<PipelineBinaryDataInfo>() == 24);
++    assert!(size_of::<ReleaseCapturedPipelineDataInfo>() == 24);
++};
++
++pub(crate) type CreateBinariesFn = unsafe extern "system" fn(
++    vk::Device,
++    *const PipelineBinaryCreateInfo,
++    *const c_void,
++    *mut PipelineBinaryHandlesInfo,
++) -> vk::Result;
++pub(crate) type DestroyBinaryFn = unsafe extern "system" fn(vk::Device, u64, *const c_void);
++pub(crate) type GetPipelineKeyFn = unsafe extern "system" fn(
++    vk::Device,
++    *const PipelineCreateInfo,
++    *mut PipelineBinaryKey,
++) -> vk::Result;
++pub(crate) type GetBinaryDataFn = unsafe extern "system" fn(
++    vk::Device,
++    *const PipelineBinaryDataInfo,
++    *mut PipelineBinaryKey,
++    *mut usize,
++    *mut c_void,
++) -> vk::Result;
++pub(crate) type ReleaseCapturedFn = unsafe extern "system" fn(
++    vk::Device,
++    *const ReleaseCapturedPipelineDataInfo,
++    *const c_void,
++) -> vk::Result;
++
++/// Loaded `VK_KHR_pipeline_binary` device entry points.
++pub(crate) struct PipelineBinaries {
++    create_binaries: CreateBinariesFn,
++    destroy_binary: DestroyBinaryFn,
++    get_pipeline_key: GetPipelineKeyFn,
++    get_binary_data: GetBinaryDataFn,
++    release_captured: ReleaseCapturedFn,
++}
++
++impl PipelineBinaries {
++    /// Loads the extension's device entry points; `None` where any is missing.
++    ///
++    /// # Safety
++    ///
++    /// `device` was made from `instance` with `VK_KHR_pipeline_binary` enabled.
++    pub(crate) unsafe fn load(
++        instance: &ash::Instance,
++        device: vk::Device,
++    ) -> Option<PipelineBinaries> {
++        let get = |name: &CStr| {
++            // SAFETY: the caller's contract.
++            unsafe { (instance.fp_v1_0().get_device_proc_addr)(device, name.as_ptr()) }
++        };
++        // SAFETY: each signature matches the Vulkan specification.
++        unsafe {
++            Some(PipelineBinaries {
++                create_binaries: std::mem::transmute::<
++                    vk::PFN_vkVoidFunction,
++                    Option<CreateBinariesFn>,
++                >(get(c"vkCreatePipelineBinariesKHR"))?,
++                destroy_binary: std::mem::transmute::<
++                    vk::PFN_vkVoidFunction,
++                    Option<DestroyBinaryFn>,
++                >(get(c"vkDestroyPipelineBinaryKHR"))?,
++                get_pipeline_key: std::mem::transmute::<
++                    vk::PFN_vkVoidFunction,
++                    Option<GetPipelineKeyFn>,
++                >(get(c"vkGetPipelineKeyKHR"))?,
++                get_binary_data: std::mem::transmute::<
++                    vk::PFN_vkVoidFunction,
++                    Option<GetBinaryDataFn>,
++                >(get(c"vkGetPipelineBinaryDataKHR"))?,
++                release_captured: std::mem::transmute::<
++                    vk::PFN_vkVoidFunction,
++                    Option<ReleaseCapturedFn>,
++                >(get(c"vkReleaseCapturedPipelineDataKHR"))?,
++            })
++        }
++    }
++
++    unsafe fn destroy_all(&self, device: vk::Device, handles: &[u64]) {
++        for &h in handles {
++            if h != 0 {
++                // SAFETY: each handle was created by `create_binaries` on `device`.
++                unsafe { (self.destroy_binary)(device, h, std::ptr::null()) };
++            }
++        }
++    }
++
++    unsafe fn key_of(
++        &self,
++        device: vk::Device,
++        p_next: *const c_void,
++    ) -> Option<([u8; MAX_KEY_SIZE], usize)> {
++        let create_info = PipelineCreateInfo {
++            s_type: structure(7),
++            p_next,
++        };
++        let mut key = PipelineBinaryKey::default();
++        // SAFETY: `create_info` chains a valid `Vk*PipelineCreateInfo` and `key` is writable.
++        if unsafe { (self.get_pipeline_key)(device, &create_info, &mut key) } != vk::Result::SUCCESS
++        {
++            return None;
++        }
++        let len = key.key_size as usize;
++        if len == 0 || len > MAX_KEY_SIZE {
++            return None;
++        }
++        Some((key.key, len))
++    }
++
++    unsafe fn make_from_blobs(
++        &self,
++        device: vk::Device,
++        blobs: &[([u8; MAX_KEY_SIZE], u32, Vec<u8>)],
++    ) -> Option<Vec<u64>> {
++        let keys: Vec<PipelineBinaryKey> = blobs
++            .iter()
++            .map(|(k, ksize, _)| PipelineBinaryKey {
++                s_type: structure(3),
++                p_next: std::ptr::null_mut(),
++                key_size: *ksize,
++                key: *k,
++            })
++            .collect();
++        let data: Vec<PipelineBinaryData> = blobs
++            .iter()
++            .map(|(_, _, bytes)| PipelineBinaryData {
++                data_size: bytes.len(),
++                p_data: bytes.as_ptr().cast_mut().cast(),
++            })
++            .collect();
++        let keys_and_data = PipelineBinaryKeysAndData {
++            binary_count: blobs.len() as u32,
++            p_pipeline_binary_keys: keys.as_ptr(),
++            p_pipeline_binary_data: data.as_ptr(),
++        };
++        let create_info = PipelineBinaryCreateInfo {
++            s_type: structure(1),
++            p_next: std::ptr::null(),
++            p_keys_and_data_info: &keys_and_data,
++            pipeline: vk::Pipeline::null(),
++            p_pipeline_create_info: std::ptr::null(),
++        };
++        let mut handles = vec![0u64; blobs.len()];
++        let mut out = PipelineBinaryHandlesInfo {
++            s_type: structure(9),
++            p_next: std::ptr::null_mut(),
++            pipeline_binary_count: handles.len() as u32,
++            p_pipeline_binaries: handles.as_mut_ptr(),
++        };
++        // SAFETY: `create_info` and `out` remain valid through the call.
++        let r = unsafe { (self.create_binaries)(device, &create_info, std::ptr::null(), &mut out) };
++        if r != vk::Result::SUCCESS || out.pipeline_binary_count as usize != handles.len() {
++            unsafe { self.destroy_all(device, &handles) };
++            return None;
++        }
++        Some(handles)
++    }
++
++    unsafe fn extract_and_store(
++        &self,
++        core: &Core,
++        device: vk::Device,
++        pipeline: vk::Pipeline,
++        file: &str,
++    ) {
++        let create_info = PipelineBinaryCreateInfo {
++            s_type: structure(1),
++            p_next: std::ptr::null(),
++            p_keys_and_data_info: std::ptr::null(),
++            pipeline,
++            p_pipeline_create_info: std::ptr::null(),
++        };
++        let mut count_info = PipelineBinaryHandlesInfo {
++            s_type: structure(9),
++            p_next: std::ptr::null_mut(),
++            pipeline_binary_count: 0,
++            p_pipeline_binaries: std::ptr::null_mut(),
++        };
++        // SAFETY: query count of captured binaries on `pipeline`.
++        if unsafe { (self.create_binaries)(device, &create_info, std::ptr::null(), &mut count_info) }
++            != vk::Result::SUCCESS
++            || count_info.pipeline_binary_count == 0
++            || count_info.pipeline_binary_count > 16
++        {
++            return;
++        }
++        let mut handles = vec![0u64; count_info.pipeline_binary_count as usize];
++        let mut handles_info = PipelineBinaryHandlesInfo {
++            s_type: structure(9),
++            p_next: std::ptr::null_mut(),
++            pipeline_binary_count: handles.len() as u32,
++            p_pipeline_binaries: handles.as_mut_ptr(),
++        };
++        // SAFETY: retrieve binary handles into `handles`.
++        if unsafe {
++            (self.create_binaries)(device, &create_info, std::ptr::null(), &mut handles_info)
++        } != vk::Result::SUCCESS
++        {
++            unsafe { self.destroy_all(device, &handles) };
++            return;
++        }
++        let count = (handles_info.pipeline_binary_count as usize).min(handles.len());
++        let mut entries = Vec::with_capacity(count);
++        let mut ok = count > 0;
++        for &bin in &handles[..count] {
++            let data_info = PipelineBinaryDataInfo {
++                s_type: structure(6),
++                p_next: std::ptr::null_mut(),
++                pipeline_binary: bin,
++            };
++            let mut key = PipelineBinaryKey::default();
++            let mut size = 0usize;
++            // SAFETY: query binary byte length.
++            if unsafe {
++                (self.get_binary_data)(device, &data_info, &mut key, &mut size, std::ptr::null_mut())
++            } != vk::Result::SUCCESS
++                || size == 0
++                || key.key_size == 0
++                || key.key_size as usize > MAX_KEY_SIZE
++            {
++                ok = false;
++                break;
++            }
++            let mut bytes = vec![0u8; size];
++            // SAFETY: retrieve binary bytes into `bytes`.
++            if unsafe {
++                (self.get_binary_data)(
++                    device,
++                    &data_info,
++                    &mut key,
++                    &mut size,
++                    bytes.as_mut_ptr().cast(),
++                )
++            } != vk::Result::SUCCESS
++            {
++                ok = false;
++                break;
++            }
++            bytes.truncate(size);
++            entries.push((key.key, key.key_size, bytes));
++        }
++        unsafe { self.destroy_all(device, &handles[..count]) };
++        if ok {
++            let encoded = encode_blobs(&entries);
++            crate::cache::keep(core, file.to_owned(), encoded);
++        }
++    }
++
++    unsafe fn release_captured_data(&self, device: vk::Device, pipeline: vk::Pipeline) {
++        let info = ReleaseCapturedPipelineDataInfo {
++            s_type: structure(5),
++            p_next: std::ptr::null_mut(),
++            pipeline,
++        };
++        // SAFETY: `pipeline` was created with `CAPTURE_DATA_BIT`.
++        unsafe { (self.release_captured)(device, &info, std::ptr::null()) };
++    }
++}
++
++fn encode_blobs(entries: &[([u8; MAX_KEY_SIZE], u32, Vec<u8>)]) -> Vec<u8> {
++    let total: usize = 8 + entries.iter().map(|(_, _, b)| 40 + b.len()).sum::<usize>();
++    let mut out = Vec::with_capacity(total);
++    out.extend_from_slice(b"M2PB");
++    out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
++    for (key, key_size, bytes) in entries {
++        out.extend_from_slice(&key_size.to_le_bytes());
++        out.extend_from_slice(key);
++        out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
++        out.extend_from_slice(bytes);
++    }
++    out
++}
++
++fn decode_blobs(bytes: &[u8]) -> Option<Vec<([u8; MAX_KEY_SIZE], u32, Vec<u8>)>> {
++    if bytes.len() < 8 || &bytes[..4] != b"M2PB" {
++        return None;
++    }
++    let count = u32::from_le_bytes(bytes[4..8].try_into().ok()?) as usize;
++    if count == 0 || count > 16 {
++        return None;
++    }
++    let mut at = 8usize;
++    let mut entries = Vec::with_capacity(count);
++    for _ in 0..count {
++        if at + 40 > bytes.len() {
++            return None;
++        }
++        let key_size = u32::from_le_bytes(bytes[at..at + 4].try_into().ok()?);
++        if key_size == 0 || key_size as usize > MAX_KEY_SIZE {
++            return None;
++        }
++        let mut key = [0u8; MAX_KEY_SIZE];
++        key.copy_from_slice(&bytes[at + 4..at + 36]);
++        let data_len = u32::from_le_bytes(bytes[at + 36..at + 40].try_into().ok()?) as usize;
++        at += 40;
++        if at.checked_add(data_len)? > bytes.len() {
++            return None;
++        }
++        entries.push((key, key_size, bytes[at..at + data_len].to_vec()));
++        at += data_len;
++    }
++    if at != bytes.len() {
++        return None;
++    }
++    Some(entries)
++}
++
++/// Attempts compute pipeline creation via `VK_KHR_pipeline_binary` disk cache; `None` falls back
++/// to the standard `VkPipelineCache` path.
++///
++/// # Safety
++///
++/// `info` is a valid `VkComputePipelineCreateInfo` for `core.device`.
++pub(crate) unsafe fn create_compute(
++    core: &Core,
++    info: vk::ComputePipelineCreateInfo<'_>,
++) -> Option<Result<vk::Pipeline, Error>> {
++    let pb = core.pipeline_binaries.as_ref()?;
++    let store = core.caches.store()?;
++    let dev = core.device.handle();
++    let (key, key_len) = unsafe { pb.key_of(dev, (&raw const info).cast()) }?;
++    let file = format!("pb-{}", crate::cache::hex(&key[..key_len]));
++
++    if let Some(blobs) = store.get(&file, decode_blobs) {
++        if let Some(handles) = unsafe { pb.make_from_blobs(dev, &blobs) } {
++            let mut hit_info = info;
++            let binary_info = PipelineBinaryInfo {
++                s_type: structure(2),
++                p_next: hit_info.p_next,
++                binary_count: handles.len() as u32,
++                p_pipeline_binaries: handles.as_ptr(),
++            };
++            hit_info.p_next = (&raw const binary_info).cast();
++            let made = crate::driver_guard::guarded(|| unsafe {
++                core.device
++                    .create_compute_pipelines(vk::PipelineCache::null(), &[hit_info], None)
++            });
++            unsafe { pb.destroy_all(dev, &handles) };
++            if let Ok(Ok(mut pipes)) = made {
++                if let Some(pipe) = pipes.pop() {
++                    return Some(Ok(pipe));
++                }
++            }
++        }
++    }
++
++    let mut miss_info = info;
++    let flags2 = PipelineCreateFlags2CreateInfo {
++        s_type: S_TYPE_CREATE_FLAGS_2,
++        p_next: miss_info.p_next,
++        flags: u64::from(miss_info.flags.as_raw()) | CAPTURE_DATA_BIT,
++    };
++    miss_info.p_next = (&raw const flags2).cast();
++    let Ok(Ok(mut pipes)) = crate::driver_guard::guarded(|| unsafe {
++        core.device
++            .create_compute_pipelines(vk::PipelineCache::null(), &[miss_info], None)
++    }) else {
++        return None;
++    };
++    let pipe = pipes.pop()?;
++    unsafe {
++        pb.extract_and_store(core, dev, pipe, &file);
++        pb.release_captured_data(dev, pipe);
++    }
++    Some(Ok(pipe))
++}
++
++/// Attempts graphics pipeline creation via `VK_KHR_pipeline_binary` disk cache; `None` falls back
++/// to the standard `VkPipelineCache` path.
++///
++/// # Safety
++///
++/// `info` is a valid `VkGraphicsPipelineCreateInfo` for `core.device`.
++pub(crate) unsafe fn create_graphics(
++    core: &Core,
++    info: vk::GraphicsPipelineCreateInfo<'_>,
++) -> Option<Result<vk::Pipeline, Error>> {
++    let pb = core.pipeline_binaries.as_ref()?;
++    let store = core.caches.store()?;
++    let dev = core.device.handle();
++    let (key, key_len) = unsafe { pb.key_of(dev, (&raw const info).cast()) }?;
++    let file = format!("pb-{}", crate::cache::hex(&key[..key_len]));
++
++    if let Some(blobs) = store.get(&file, decode_blobs) {
++        if let Some(handles) = unsafe { pb.make_from_blobs(dev, &blobs) } {
++            let mut hit_info = info;
++            let binary_info = PipelineBinaryInfo {
++                s_type: structure(2),
++                p_next: hit_info.p_next,
++                binary_count: handles.len() as u32,
++                p_pipeline_binaries: handles.as_ptr(),
++            };
++            hit_info.p_next = (&raw const binary_info).cast();
++            let made = crate::driver_guard::guarded(|| unsafe {
++                core.device
++                    .create_graphics_pipelines(vk::PipelineCache::null(), &[hit_info], None)
++            });
++            unsafe { pb.destroy_all(dev, &handles) };
++            if let Ok(Ok(mut pipes)) = made {
++                if let Some(pipe) = pipes.pop() {
++                    return Some(Ok(pipe));
++                }
++            }
++        }
++    }
++
++    let mut miss_info = info;
++    let flags2 = PipelineCreateFlags2CreateInfo {
++        s_type: S_TYPE_CREATE_FLAGS_2,
++        p_next: miss_info.p_next,
++        flags: u64::from(miss_info.flags.as_raw()) | CAPTURE_DATA_BIT,
++    };
++    miss_info.p_next = (&raw const flags2).cast();
++    let Ok(Ok(mut pipes)) = crate::driver_guard::guarded(|| unsafe {
++        core.device
++            .create_graphics_pipelines(vk::PipelineCache::null(), &[miss_info], None)
++    }) else {
++        return None;
++    };
++    let pipe = pipes.pop()?;
++    unsafe {
++        pb.extract_and_store(core, dev, pipe, &file);
++        pb.release_captured_data(dev, pipe);
++    }
++    Some(Ok(pipe))
++}
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index 0e7872f9a3a96552a9f8ad0f79778a70acd5e6f9..78a7e0440dee649847f678f68b8ee39000742050 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -3942,14 +3942,24 @@ impl RenderCompiled {
+             eprintln!("metal2vulkan: pipeline: {}", described());
+         }
+         let made = if subset.is_empty() {
+-            made_through_cache(core, "vkCreateGraphicsPipelines", |cache, feedback| {
+-                let info = info.push_next(feedback);
+-                // SAFETY: the modules, the layout and the cache are the device's; each module
+-                // holds its constants fixed; the formats are the attachments' the translator maps
+-                // for the device, for the features device creation enabled; the feedback is
+-                // Vulkan 1.3's.
+-                unsafe { core.device.create_graphics_pipelines(cache, &[info], None) }
+-            })
++            // SAFETY: `info` holds valid modules, layout and render pass for `core.device`.
++            match unsafe { crate::pipeline_binary::create_graphics(core, info) } {
++                Some(res) => {
++                    if res.is_ok() {
++                        core.counters.count(Metric::PipelinesCreated);
++                        core.counters.rise(Gauge::Pipelines);
++                    }
++                    res
++                }
++                None => made_through_cache(core, "vkCreateGraphicsPipelines", |cache, feedback| {
++                    let info = info.push_next(feedback);
++                    // SAFETY: the modules, the layout and the cache are the device's; each module
++                    // holds its constants fixed; the formats are the attachments' the translator maps
++                    // for the device, for the features device creation enabled; the feedback is
++                    // Vulkan 1.3's.
++                    unsafe { core.device.create_graphics_pipelines(cache, &[info], None) }
++                }),
++            }
+         } else {
+             let mut library = vk::GraphicsPipelineLibraryCreateInfoEXT::default().flags(subset);
+             let info = (info.flags(vk::PipelineCreateFlags::LIBRARY_KHR)).push_next(&mut library);
+diff --git a/crates/metal2vulkan-runtime/src/render_pass.rs b/crates/metal2vulkan-runtime/src/render_pass.rs
+index 47d12d6518eec858da6d36fe75c71d05f0c5d8aa..73d79f3d366d00249fd2e1358f0df59a8058d4f7 100644
+--- a/crates/metal2vulkan-runtime/src/render_pass.rs
++++ b/crates/metal2vulkan-runtime/src/render_pass.rs
+@@ -212,6 +212,30 @@ impl Shape {
+         shape
+     }
+ 
++    /// On combined depth/stencil formats, promote `DONT_CARE` to `STORE` when the sibling
++    /// aspect is `STORE` (workaround for `DriverBug::CombinedDepthStencilAsymmetricStore`).
++    pub(crate) fn normalize_depth_stencil_stores(&mut self) {
++        if let Some(at) = self.depth_stencil {
++            let a = &mut self.attachments[at as usize];
++            if matches!(
++                a.format,
++                vk::Format::D16_UNORM_S8_UINT
++                    | vk::Format::D24_UNORM_S8_UINT
++                    | vk::Format::D32_SFLOAT_S8_UINT
++            ) {
++                match (a.store, a.stencil_store) {
++                    (vk::AttachmentStoreOp::STORE, vk::AttachmentStoreOp::DONT_CARE) => {
++                        a.stencil_store = vk::AttachmentStoreOp::STORE;
++                    }
++                    (vk::AttachmentStoreOp::DONT_CARE, vk::AttachmentStoreOp::STORE) => {
++                        a.store = vk::AttachmentStoreOp::STORE;
++                    }
++                    _ => {}
++                }
++            }
++        }
++    }
++
+     /// The same object with every attachment but a resolve's loaded: a pass's begin again after
+     /// its encoder ended its rendering early, which loads what it stored. A resolve's attachment,
+     /// which each resolve writes whole, keeps its load.
+@@ -1192,7 +1216,7 @@ fn begun_form(
+     // Declared before the lock, so they drop after it, on every way out.
+     let mut gone = Vec::new();
+     let mut kept = lock(&passes.kept);
+-    let shape = Shape {
++    let mut shape = Shape {
+         attachments: laid.iter().map(|l| l.described).collect(),
+         colors,
+         inputs: input_refs,
+@@ -1200,6 +1224,9 @@ fn begun_form(
+         depth_stencil,
+         depth_stencil_resolve,
+     };
++    if core.symmetric_depth_stencil_store {
++        shape.normalize_depth_stencil_stores();
++    }
+     let begin = kept.pass(core, &shape)?;
+     let framebuffer = kept.framebuffer(core, &begin, pass, &laid, &mut gone)?;
+     let mask = if allow_discard {
+@@ -1208,8 +1235,12 @@ fn begun_form(
+         DiscardMask::EMPTY
+     };
+     let discard = if !mask.is_empty() {
++        let mut discarded = shape.discarding(mask);
++        if core.symmetric_depth_stencil_store {
++            discarded.normalize_depth_stencil_stores();
++        }
+         // This variant is optional. The regular pass is still valid if it cannot be made.
+-        kept.pass(core, &shape.discarding(mask))
++        kept.pass(core, &discarded)
+             .ok()
+             .map(|object| (object, mask))
+     } else {
+diff --git a/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs b/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
+index a0f8f1ebe163ef5eecaced9236c045b1244ca82b..a1c3ddca83b18524d201ecf3fe5da970361c83e3 100644
+--- a/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
++++ b/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
+@@ -48,7 +48,10 @@ fn rows_of(driver: vk::DriverId) -> &'static [DriverBug] {
+         }
+         vk::DriverId::MESA_RADV => &[DriverBug::LinearPlanePitch],
+         vk::DriverId::MESA_PANVK => &[DriverBug::OptimalColorAfbc],
+-        vk::DriverId::IMAGINATION_PROPRIETARY => &[DriverBug::DynamicRenderingResetRace],
++        vk::DriverId::IMAGINATION_PROPRIETARY => &[
++            DriverBug::DynamicRenderingResetRace,
++            DriverBug::CombinedDepthStencilAsymmetricStore,
++        ],
+         _ => &[],
+     }
+ }
+diff --git a/crates/metal2vulkan-runtime/src/tests/floor.rs b/crates/metal2vulkan-runtime/src/tests/floor.rs
+index 47c20c3041701ebdeaa297377306759fddd5455a..8d9a3bb3c2f2a743df2a67e8b737edc89c8d86c7 100644
+--- a/crates/metal2vulkan-runtime/src/tests/floor.rs
++++ b/crates/metal2vulkan-runtime/src/tests/floor.rs
+@@ -158,6 +158,8 @@ pub(super) fn at_the_floor() -> Queried {
+         generated_commands: crate::dgc::DgcProperties::default(),
+         tile_image: vk::PhysicalDeviceShaderTileImagePropertiesEXT::default(),
+         pipeline_library: vk::PhysicalDeviceGraphicsPipelineLibraryPropertiesEXT::default(),
++        host_copy: crate::host_copy::Support::default(),
++        pipeline_binary_props: crate::floor::PipelineBinaryProperties::default(),
+         driver_bugs: Vec::new(),
+     }
+ }
+@@ -2242,7 +2244,7 @@ fn a_set_layout_the_device_does_not_support_is_named() {
+ #[test]
+ fn the_optional_features_decide_the_capabilities() {
+     type Set = fn(&mut Features);
+-    let cases: [(Set, &str); 12] = [
++    let cases: [(Set, &str); 13] = [
+         (|f| f.vulkan12.shader_float16 = vk::TRUE, "float16"),
+         (
+             |f| f.core.shader_storage_image_read_without_format = vk::TRUE,
+@@ -2288,6 +2290,10 @@ fn the_optional_features_decide_the_capabilities() {
+             |f| f.vulkan11.storage_buffer16_bit_access = vk::TRUE,
+             "storage_buffer16_bit_access",
+         ),
++        (
++            |f| f.host_image_copy.host_image_copy = vk::TRUE,
++            "host_image_copy",
++        ),
+     ];
+     assert_eq!(
+         cases.len(),
+@@ -2326,6 +2332,7 @@ fn the_optional_features_decide_the_capabilities() {
+                 "storage_buffer16_bit_access",
+                 capabilities.features.vulkan11.storage_buffer16_bit_access == vk::TRUE,
+             ),
++            ("host_image_copy", capabilities.host_image_copy),
+         ];
+         for (name, value) in answers {
+             assert_eq!(
+@@ -2461,6 +2468,11 @@ fn the_readme_states_the_floor() {
+                 .iter()
+                 .map(|name| (name, "device, with pipeline libraries")),
+         )
++        .chain(
++            crate::floor::PIPELINE_BINARY_EXTENSIONS
++                .iter()
++                .map(|name| (name, "device, with pipeline binaries")),
++        )
+         .map(|(name, place)| (name.to_string_lossy().into_owned(), place.to_string()))
+         .collect();
+     let created: BTreeSet<String> = crate::floor::creation_extensions()
+@@ -2575,6 +2587,10 @@ fn the_readme_states_the_floor() {
+             ["Pipeline-library feature", "Structure", "Used for"],
+             crate::floor::PIPELINE_LIBRARIES,
+         ),
++        (
++            ["Pipeline-binary feature", "Structure", "Used for"],
++            crate::floor::PIPELINE_BINARIES,
++        ),
+     ] {
+         let stated: BTreeSet<(String, String)> = table(&section, &header)
+             .into_iter()
+@@ -2768,6 +2784,8 @@ fn every_device_the_loader_lists_is_above_the_floor() {
+             mut tile_image,
+             mut unified_layouts,
+             mut graphics_pipeline_library,
++            mut host_image_copy,
++            mut pipeline_binary,
+         } = capabilities.features;
+         let mut features = vk::PhysicalDeviceFeatures2::default()
+             .features(core)
+@@ -2810,6 +2828,12 @@ fn every_device_the_loader_lists_is_above_the_floor() {
+         if capabilities.pipeline_libraries {
+             features = features.push_next(&mut graphics_pipeline_library);
+         }
++        if enabled(crate::floor::HOST_IMAGE_COPY) {
++            features = features.push_next(&mut host_image_copy);
++        }
++        if capabilities.pipeline_binary {
++            features = features.push_next(&mut pipeline_binary);
++        }
+         if capabilities.raster_order {
+             features = features.push_next(&mut raster_order);
+         }
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 4276dc1c22dec702becd4bcb43b65fbcf8875577..1051b9144308978563473ac99398a92f510d6208 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -1034,6 +1034,10 @@ pub(crate) struct Image {
+     /// exported surface's plane in place is moved by its making's command buffer instead, on the
+     /// submit thread ([`making_move`](Self::making_move)).
+     homed: AtomicBool,
++    /// Image was created with `VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT` for direct host copies.
++    host_transfer: bool,
++    /// Image was transitioned on the host to `home` without a queue submission.
++    host_homed: AtomicBool,
+     /// How the move home zeroes it, for an image the runtime places for a texture of its own
+     /// (`Source::Plain`); `None` for every other image.
+     zero: Option<Zero>,
+@@ -1767,6 +1771,8 @@ impl Image {
+             stand_ins: None,
+             first: vk::ImageLayout::UNDEFINED,
+             homed: AtomicBool::new(false),
++            host_transfer: false,
++            host_homed: AtomicBool::new(false),
+             released: Mutex::new(None),
+             zero: None,
+             imported: None,
+@@ -2616,6 +2622,8 @@ impl Device {
+             first: vk::ImageLayout::UNDEFINED,
+             // No move home until the consumer acquires it.
+             homed: AtomicBool::new(true),
++            host_transfer: false,
++            host_homed: AtomicBool::new(false),
+             released: Mutex::new(None),
+             imported: None,
+             zero: None,
+@@ -3114,6 +3122,9 @@ impl Device {
+             imported,
+             // Unmoved, it owes the uploads no move (`crate::alias`).
+             homed: AtomicBool::new(unmoved),
++            host_transfer: matches!(backing, Backing::Placed(_) | Backing::Own(..))
++                && can_host_transfer(core, &plan),
++            host_homed: AtomicBool::new(false),
+             released: Mutex::new(None),
+             zero,
+             drawable: None,
+@@ -5970,6 +5981,8 @@ fn second_plane(
+         stand_ins: None,
+         first: vk::ImageLayout::UNDEFINED,
+         homed: AtomicBool::new(false),
++        host_transfer: false,
++        host_homed: AtomicBool::new(false),
+         released: Mutex::new(None),
+         zero: zeroed.then(|| Zero::of(plan, d.mipmap_level_count, shape)),
+         imported: None,
+@@ -6844,6 +6857,20 @@ enum Bind {
+     },
+ }
+ 
++fn can_host_transfer(core: &Core, plan: &Plan) -> bool {
++    core.host_copy.is_some()
++        && core.host_copy_support.identical_memory_type
++        && plan.samples == vk::SampleCountFlags::TYPE_1
++        && plan.aspects == vk::ImageAspectFlags::COLOR
++        && !plan
++            .image_usage()
++            .intersects(vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::STORAGE)
++        && core
++            .format_features(plan.image_format())
++            .1
++            .contains(crate::host_copy::FORMAT_FEATURE_HOST_TRANSFER)
++}
++
+ /// The image of a texture of `d`, of `shape`, as `plan` makes it.
+ fn image_info<'a, 'b: 'a>(
+     d: &TextureDescriptor,
+@@ -6986,6 +7013,9 @@ impl Made {
+         let mut compression =
+             vk::ImageCompressionControlEXT::default().flags(vk::ImageCompressionFlagsEXT::DISABLED);
+         let mut info = image_info(d, shape, plan, &mut list);
++        if matches!(bind, Bind::Pooled) && can_host_transfer(core, plan) {
++            info = info.usage(info.usage | crate::host_copy::IMAGE_USAGE_HOST_TRANSFER);
++        }
+         if core.avoid_optimal_color_afbc
+             && matches!(bind, Bind::Pooled | Bind::Heap { .. })
+             && info.tiling == vk::ImageTiling::OPTIMAL
+@@ -9014,6 +9044,84 @@ impl Texture {
+             return named.buffer.did_modify_range(start, span);
+         }
+         let core = &inner.core;
++        let image = inner.imaged();
++        let texel_bytes = u64::from(copy.unit.bytes);
++        let align = (copy.unit.bytes as usize).min(4).max(1);
++        if let Some(hc) = &core.host_copy {
++            if image.host_transfer
++                && inner.placement().is_none()
++                && inner.copies_own_image()
++                && copy.unit.aspect == vk::ImageAspectFlags::COLOR
++                && copy.unit.block == [1, 1]
++                && core.host_copy_support.dst_allows(image.home)
++                && texel_bytes != 0
++                && bytes_per_row % texel_bytes == 0
++                && (copy.images <= 1 || (bytes_per_row > 0 && bytes_per_image % bytes_per_row == 0))
++                && (bytes.as_ptr() as usize) % align == 0
++            {
++                let ready = if image.host_homed.load(Ordering::Acquire) {
++                    true
++                } else if inner.descriptor.mipmap_level_count == 1
++                    && inner.view.is_none()
++                    && inner.descriptor.array_length == 1
++                    && !matches!(
++                        inner.descriptor.texture_type,
++                        TextureType::Cube | TextureType::CubeArray
++                    )
++                    && inner.writes_whole(&copy.placed, copy.unit.aspect)
++                    && !image.homed.swap(true, Ordering::AcqRel)
++                {
++                    // SAFETY: `image` is freshly created (`UNDEFINED`), has 1 mip/layer, and no
++                    // GPU work has touched it yet.
++                    unsafe {
++                        hc.transition_to_home(
++                            core.device.handle(),
++                            image.image,
++                            vk::ImageLayout::UNDEFINED,
++                            image.home,
++                            1,
++                            1,
++                        )?;
++                    }
++                    image.host_homed.store(true, Ordering::Release);
++                    true
++                } else {
++                    false
++                };
++                if ready {
++                    let memory_row_length = if bytes_per_row == 0 {
++                        0
++                    } else {
++                        (bytes_per_row / texel_bytes) as u32
++                    };
++                    let memory_image_height = if copy.images <= 1 || bytes_per_image == 0 {
++                        0
++                    } else {
++                        (bytes_per_image / bytes_per_row) as u32
++                    };
++                    let region = crate::host_copy::MemoryToImageCopy::new(
++                        bytes.as_ptr().cast(),
++                        memory_row_length,
++                        memory_image_height,
++                        copy.placed.layers(copy.unit.aspect),
++                        copy.placed.offset(),
++                        copy.placed.extent(),
++                    );
++                    // SAFETY: `image` is in `image.home`, created with `IMAGE_USAGE_HOST_TRANSFER`,
++                    // and `bytes` is valid for the duration of `replace_region`.
++                    unsafe {
++                        hc.copy_memory_to_image(
++                            core.device.handle(),
++                            image.image,
++                            image.home,
++                            &region,
++                        )?;
++                    }
++                    core.counters.copied(copy.len());
++                    return Ok(());
++                }
++            }
++        }
+         for (index, (start, band)) in copy.bands().enumerate() {
+             let stage = core.work.stage(core, band.len(), false)?;
+             let host = stage.host.get().as_ptr();
+@@ -9178,6 +9286,52 @@ impl Texture {
+     fn read_image(&self, bytes: &mut [u8], copy: &Transfer) -> Result<(), Error> {
+         let inner = &self.inner;
+         let core = &inner.core;
++        let image = inner.imaged();
++        let texel_bytes = u64::from(copy.unit.bytes);
++        let align = (copy.unit.bytes as usize).min(4).max(1);
++        if let Some(hc) = &core.host_copy {
++            if image.host_transfer
++                && image.host_homed.load(Ordering::Acquire)
++                && inner.placement().is_none()
++                && inner.copies_own_image()
++                && copy.unit.aspect == vk::ImageAspectFlags::COLOR
++                && copy.unit.block == [1, 1]
++                && core.host_copy_support.src_allows(image.home)
++                && texel_bytes != 0
++                && copy.bytes_per_row % texel_bytes == 0
++                && (copy.images <= 1
++                    || (copy.bytes_per_row > 0 && copy.bytes_per_image % copy.bytes_per_row == 0))
++                && (bytes.as_ptr() as usize) % align == 0
++            {
++                let value = core.work.flush();
++                core.done.wait(core, value)?;
++                let memory_row_length = if copy.bytes_per_row == 0 {
++                    0
++                } else {
++                    (copy.bytes_per_row / texel_bytes) as u32
++                };
++                let memory_image_height = if copy.images <= 1 || copy.bytes_per_image == 0 {
++                    0
++                } else {
++                    (copy.bytes_per_image / copy.bytes_per_row) as u32
++                };
++                let region = crate::host_copy::ImageToMemoryCopy::new(
++                    bytes.as_mut_ptr().cast(),
++                    memory_row_length,
++                    memory_image_height,
++                    copy.placed.layers(copy.unit.aspect),
++                    copy.placed.offset(),
++                    copy.placed.extent(),
++                );
++                // SAFETY: `image` is in `image.home`, created with `IMAGE_USAGE_HOST_TRANSFER`,
++                // prior internal uploads finished above, and `bytes` is valid for `get_bytes`.
++                unsafe {
++                    hc.copy_image_to_memory(core.device.handle(), image.image, image.home, &region)?;
++                }
++                core.counters.copied(copy.len());
++                return Ok(());
++            }
++        }
+         for (start, band) in copy.bands() {
+             let stage = core.work.stage(core, band.len(), true)?;
+             core.work.upload(
+@@ -12334,6 +12488,8 @@ impl Device {
+             // A Direct3D 11 plane owes no move: each acquire takes it from the general layout
+             // (`Image::handed`). An exported one's is its making's (`Image::making_move`).
+             homed: AtomicBool::new(general),
++            host_transfer: false,
++            host_homed: AtomicBool::new(false),
+             released: Mutex::new(None),
+             imported: None,
+             zero: None,

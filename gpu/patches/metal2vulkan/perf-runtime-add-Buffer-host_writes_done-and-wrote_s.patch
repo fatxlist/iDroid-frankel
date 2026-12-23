@@ -1,0 +1,140 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fatxlist <140213329+fatxlist@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 13:55:18 +0400
+Subject: [PATCH] perf(runtime): add Buffer::host_writes_done and
+ wrote_shared_span for exact blit coherence
+
+Signed-off-by: fatxlist <140213329+fatxlist@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/blit.rs    | 51 ++++++++++++++++++++--
+ crates/metal2vulkan-runtime/src/buffer.rs  | 17 ++++++++
+ crates/metal2vulkan-runtime/src/command.rs |  7 ++-
+ 3 files changed, 71 insertions(+), 4 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/blit.rs b/crates/metal2vulkan-runtime/src/blit.rs
+index d4be9ad0fbd54b6ced9bed6c5511a4f8ac68068f..4546b11110e5e0261d7e34fbb4493a7c7acbce83 100644
+--- a/crates/metal2vulkan-runtime/src/blit.rs
++++ b/crates/metal2vulkan-runtime/src/blit.rs
+@@ -711,7 +711,7 @@ impl BlitCommandEncoder {
+         if destination.is_shared() {
+             building.wrote_host();
+         }
+-        building.wrote_shared_buffer(destination);
++        building.wrote_shared_span(destination, destination_offset, size);
+         let earlier = [memory_barrier(Reach::Commands)];
+         let between = [between()];
+         let written = [written()];
+@@ -908,7 +908,52 @@ impl BlitCommandEncoder {
+         }
+         match into_image {
+             true => building.wrote_shared_texture(texture),
+-            false => building.wrote_shared_buffer(buffer),
++            false => {
++                let base = buffer.device_range().1;
++                let mut span: Option<(u64, u64)> = None;
++                let mut overflow = false;
++                for copy in copies {
++                    let bw = u64::from(copy.unit.block[0]).max(1);
++                    let bh = u64::from(copy.unit.block[1]).max(1);
++                    let texel = u64::from(copy.unit.bytes);
++                    for region in copy.slabs().flatten() {
++                        let Some(start) = region.buffer_offset.checked_sub(base) else {
++                            overflow = true;
++                            break;
++                        };
++                        let row_texels = if region.buffer_row_length != 0 {
++                            u64::from(region.buffer_row_length)
++                        } else {
++                            u64::from(region.image_extent.width)
++                        };
++                        let row_blocks = row_texels.div_ceil(bw);
++                        let rows = u64::from(region.image_extent.height).div_ceil(bh);
++                        let cols = u64::from(region.image_extent.width).div_ceil(bw);
++                        let used = rows
++                            .checked_sub(1)
++                            .and_then(|r| r.checked_mul(row_blocks))
++                            .and_then(|b| b.checked_add(cols))
++                            .and_then(|b| b.checked_mul(texel));
++                        let Some(end) = used.and_then(|u| start.checked_add(u)) else {
++                            overflow = true;
++                            break;
++                        };
++                        span = Some(match span {
++                            Some((lo, hi)) => (lo.min(start), hi.max(end)),
++                            None => (start, end),
++                        });
++                    }
++                    if overflow {
++                        break;
++                    }
++                }
++                match (overflow, span) {
++                    (false, Some((lo, hi))) if hi > lo => {
++                        building.wrote_shared_span(buffer, lo, hi - lo);
++                    }
++                    _ => building.wrote_shared_buffer(buffer),
++                }
++            }
+         }
+         let (layout, access) = match into_image {
+             true => (
+@@ -1067,7 +1112,7 @@ impl BlitCommandEncoder {
+         if buffer.is_shared() {
+             building.wrote_host();
+         }
+-        building.wrote_shared_buffer(buffer);
++        building.wrote_shared_span(buffer, offset - base, end - offset);
+         let earlier = [memory_barrier(Reach::Commands)];
+         let device = &core.device;
+         // SAFETY: the command buffer records outside any render pass.
+diff --git a/crates/metal2vulkan-runtime/src/buffer.rs b/crates/metal2vulkan-runtime/src/buffer.rs
+index f875a8cd5c054c1b63a6b260b04df2aa029b32a5..8fcfaf52edd17374f0a9fbdb2e42a71e90734862 100644
+--- a/crates/metal2vulkan-runtime/src/buffer.rs
++++ b/crates/metal2vulkan-runtime/src/buffer.rs
+@@ -601,6 +601,23 @@ impl Buffer {
+         BufferObject::did_modify_range(self, start, length)
+     }
+ 
++    /// No Metal counterpart: the consumer wrote bytes `start..end` of this buffer's Shared block
++    /// on the host ([`Block::announce_host_writes`](crate::Block::announce_host_writes)). Marks their atoms dirty for the next
++    /// submission and notifies any textures over them; no-op for unannounced blocks or empty ranges.
++    pub fn host_writes_done(&self, start: u64, end: u64) -> Result<(), Error> {
++        crate::command::not_in_scheduled_handler()?;
++        let inner = self.object();
++        if inner.copy.is_none() && inner.block.is_announced() && start < end {
++            let len = end.min(inner.length).saturating_sub(start);
++            if len > 0 {
++                let at = inner.offset + start;
++                inner.core.work.private_changed(inner.block.memory.id, (at, at + len));
++                inner.block.mark_dirty(at, len);
++            }
++        }
++        Ok(())
++    }
++
+     /// `length`.
+     pub fn length(&self) -> u64 {
+         BufferObject::length(self)
+diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
+index ac9018036658478095227b04dfc2a6249415ce65..aa03119d420571a3f83d665e3096a22e1cdb7558 100644
+--- a/crates/metal2vulkan-runtime/src/command.rs
++++ b/crates/metal2vulkan-runtime/src/command.rs
+@@ -2811,12 +2811,17 @@ impl Building {
+     /// host-coherent (`crate::coherence`). A buffer with no Shared block takes nothing: it has no
+     /// such range either.
+     pub(crate) fn wrote_shared_buffer(&mut self, buffer: &impl BufferObject) {
++        self.wrote_shared_span(buffer, 0, u64::MAX);
++    }
++
++    /// Marks `offset..offset+len` (clamped to the buffer's length) written in its Shared block.
++    pub(crate) fn wrote_shared_span(&mut self, buffer: &impl BufferObject, offset: u64, len: u64) {
+         let Some(id) = buffer.shared_block() else {
+             return;
+         };
+         self.gpu.kept.wrote_blocks.insert(id);
+         if let Some(held) = self.coherence() {
+-            let range = buffer.shared_range(held.atom);
++            let range = buffer.shared_span(offset, len, held.atom);
+             held.wrote(buffer.held().0, range);
+         }
+     }

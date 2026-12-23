@@ -108,5 +108,10 @@ fix-runtime-recycle-recorded-primary-buffers-before-.patch
 fix-runtime-use-timeline-completion-for-Android-queu.patch
 fix-runtime-isolate-Android-command-buffers-at-Vulka.patch
 fix-runtime-retain-draw-resources-through-reset-and-.patch
-fix-runtime-enable-PowerVR-dma-buf-buffer-imports-de.patch
-perf-runtime-tighten-Android-idle-memory-pool-bounds.patch
+fix-format-blend-pass-restore-XChannel-RGBX8Unorm-re.patch
+feat-render-runtime-restore-viewport_transform_disab.patch
+feat-runtime-support-Apple-private-primitives-5.8-Li.patch
+feat-perf-runtime-restore-VK_EXT_host_image_copy-VK_.patch
+perf-runtime-flush-only-dirty-host-write-ranges-on-P.patch
+perf-runtime-add-Buffer-host_writes_done-and-wrote_s.patch
+perf-fix-metal2vulkan-runtime-restore-Wave-4-tile-im.patch
