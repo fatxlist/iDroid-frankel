@@ -2,7 +2,7 @@
   <img src="assets/idroid-logo.svg" alt="iDroid-frankel" width="112" height="112">
 </p>
 
-<h1 align="center">iDroid-frankel</h1>
+<h1 align="center">iFrankel</h1>
 
 <p align="center">
   Run iOS on the <strong>Google Pixel 10</strong> inside an Android app.<br>
@@ -10,13 +10,13 @@
 </p>
 
 <p align="center">
-  <strong><a href="https://github.com/fatxlist/iDroid-frankel/releases/download/beta/iDroid-beta.apk">Download beta APK</a></strong> ·
-  <a href="https://github.com/fatxlist/iDroid-frankel/releases/download/beta/iDroid-beta.apk.sha256">SHA-256</a> ·
-  <a href="https://github.com/fatxlist/iDroid-frankel/actions/workflows/apk.yml?query=branch%3Amain">Builds from main</a> ·
+  <strong><a href="https://github.com/fatxlist/iFrankel/releases/download/beta/iDroid-beta.apk">Download beta APK</a></strong> ·
+  <a href="https://github.com/fatxlist/iFrankel/releases/download/beta/iDroid-beta.apk.sha256">SHA-256</a> ·
+  <a href="https://github.com/fatxlist/iFrankel/actions/workflows/apk.yml?query=branch%3Amain">Builds from main</a> ·
   <a href="KNOWN-ISSUES.md">Known issues</a>
 </p>
 
-**iDroid-frankel** is an experimental, independent fork of [iDroid](https://github.com/tiann/iDroid)
+**iFrankel** (iDroid-frankel) is an experimental, independent fork of [iDroid](https://github.com/tiann/iDroid)
 for the base Pixel 10 (`frankel`). It runs ARM64 code directly on Tensor G5 and translates
 Metal graphics to Vulkan for the PowerVR GPU. For other devices, check the upstream project.
 
@@ -44,8 +44,8 @@ You are responsible for complying with Apple's license.
 > installation only with a compatible signing key and version. If you need to uninstall
 > first, save anything you want to keep. Uninstalling deletes the app's local iOS data.
 
-1. Download **[iDroid-beta.apk](https://github.com/fatxlist/iDroid-frankel/releases/download/beta/iDroid-beta.apk)**
-   and its [checksum](https://github.com/fatxlist/iDroid-frankel/releases/download/beta/iDroid-beta.apk.sha256) from the [beta release](https://github.com/fatxlist/iDroid-frankel/releases/tag/beta).
+1. Download **[iDroid-beta.apk](https://github.com/fatxlist/iFrankel/releases/download/beta/iDroid-beta.apk)**
+   and its [checksum](https://github.com/fatxlist/iFrankel/releases/download/beta/iDroid-beta.apk.sha256) from the [beta release](https://github.com/fatxlist/iFrankel/releases/tag/beta).
 2. Open the APK on your Pixel 10 and approve installation, or install it from a computer
    with USB debugging enabled. For ADB, run these commands in the download directory
    with only the Pixel connected. Check for a matching checksum and a device status of
@@ -57,7 +57,7 @@ adb devices
 adb install -r iDroid-beta.apk
 ```
 
-For a specific commit, open a successful [APK workflow run](https://github.com/fatxlist/iDroid-frankel/actions/workflows/apk.yml)
+For a specific commit, open a successful [APK workflow run](https://github.com/fatxlist/iFrankel/actions/workflows/apk.yml)
 while its artifacts are available. Sign in to GitHub and download the `iDroid-<short SHA>`
 artifact. The ZIP contains the APK and its checksum. The beta release may lag behind `main`.
 
@@ -115,7 +115,7 @@ installing with `adb install -r build/apk/idroid.apk`.
 **Startup stalled or the app crashed?** Before starting iOS again, long-press the
 iDroid icon and choose **Settings → Share logs**. Each boot overwrites the previous
 log. Review the ZIP for private information before attaching it to a
-[bug report](https://github.com/fatxlist/iDroid-frankel/issues/new). Include the APK
+[bug report](https://github.com/fatxlist/iFrankel/issues/new). Include the APK
 version or commit, your Android build and steps to reproduce the problem.
 
 Check [known issues](KNOWN-ISSUES.md) for current limitations and workarounds.
