@@ -108,3 +108,5 @@ fix-runtime-recycle-recorded-primary-buffers-before-.patch
 fix-runtime-use-timeline-completion-for-Android-queu.patch
 fix-runtime-isolate-Android-command-buffers-at-Vulka.patch
 fix-runtime-retain-draw-resources-through-reset-and-.patch
+fix-runtime-enable-PowerVR-dma-buf-buffer-imports-de.patch
+perf-runtime-tighten-Android-idle-memory-pool-bounds.patch
