@@ -286,6 +286,58 @@
   - Двухпоколенный кэш с лимитами (`cache.rs:98-172`): `DEFAULT_CAP = 128 MiB`, `PENDING_BYTES = 8 MiB`, `PIPELINE_CACHE_BOUND = 256 MiB`. На устройстве: `files/gpu/.cache/reims-vgpu-rt` **28 MiB**, `reims-vgpu-pipeline-answers` **896 KiB** (`878 from earlier runs, 878 kept`), `files/gpu/precompile` **46 MiB**.
 - **Итог Фазы 3:** закрыта без дополнительных патчей (3.1 закрыта по трассе, 3.2–3.4 уже присутствуют и активны в `plan/pixel10`).
 
+## 13. Фаза 4A: Zero-copy BLOB (`dma-buf` на PowerVR — проба, тест и откат)
+
+Дата снятия: `2026-12-25`, ветка `plan/pixel10`, Pixel 10 (`frankel`), PowerVR `26.1@6967606`.
+
+### Причина 100% отказа импорта
+- **Баг драйвера PowerVR `26.1@6967606`:** `vkGetPhysicalDeviceExternalBufferProperties(DMA_BUF_EXT)` возвращает `externalMemoryFeatures = 0x0` (`importable = 0`) для всех масок `usage` (`min SRC|DST`, `no_sda`, `full_with_sda`), одновременно возвращая `compatibleHandleTypes = 0x200` (`DMA_BUF_EXT`). Из-за этого `import.rs:204-207` оставлял `imports.dma_buf = None` (`the device imports no DmaBuf`).
+- При этом реальный импорт работает полностью: `vkGetMemoryFdPropertiesKHR(DMA_BUF_EXT)` → `res = 0`, `memoryTypeBits = 0x6 [1, 2]`; `BufferReqs(full_with_sda)` → `size = 65536, align = 4096, memoryTypeBits = 0x7 [0, 1, 2]`; `vkAllocateMemory(VkImportMemoryFdInfoKHR + DEVICE_ADDRESS)`, `vkBindBufferMemory`, `vkGetBufferDeviceAddress` (`0x80003b1000`) и `vkMapMemory` возвращают `VK_SUCCESS`.
+
+### Матрица аппаратной когерентности (`dmabuf_probe`, `run-as dev.idroid.panel`, `/dev/dma_heap/system`)
+
+| Тип памяти | `raw` (без sync) | `DMA_BUF_IOCTL_SYNC` | `vkFlush/InvalidateMappedMemoryRanges` (отдельный `vkmap`) |
+| :--- | :--- | :--- | :--- |
+| **type 1** (`0x7`, `DEVICE_LOCAL\|HOST_VISIBLE\|HOST_COHERENT`) | CPU→GPU FAIL, GPU→CPU FAIL | **PASS / PASS** | FAIL / FAIL (no-op на coherent) |
+| **type 2** (`0xb`, `DEVICE_LOCAL\|HOST_VISIBLE\|HOST_CACHED`, `rt` Shared) | CPU→GPU FAIL, GPU→CPU FAIL | **PASS / PASS** | **PASS / PASS** (PIPT-кэши aarch64) |
+
+### Проверка патча `fdaef397`
+- **Сборка:** APK `0.9-927-gfdaef397` (`versionCode=1634`), CI run `51773418244`, SHA-256 `7ea3ee151ef84fcbf361ab9d82bea6494ec624cf63aa0aa784a4d0f589f3e2ce`.
+- **Стабильность и визуал:** `0` крашей (`libgpuhost.so` PID `11952 → 11952`, затем `17369 → 17369`), `0` строк `FATAL` / `SIGSEGV` / `SIGABRT` / `RGXKickTA` / `tombstone`. Скриншоты `home_4a.png` и `settings_4a.png` чистые, без артефактов когерентности, чёрных тайлов и искажений цветов.
+- **Счётчики `degradation counts` (`reims_import_debug.log` до vs `degrad_4a.txt` после):**
+
+| Счётчик | До (`878858a9`, 2 свайпа) | После (`fdaef397`, Home+AppLib+Spotlight+Settings) |
+| :--- | ---: | ---: |
+| `rt-imports` | 27 | 43 |
+| `rt-imports-dma-buf` | 0 | **43** |
+| `rt-imports-copied` | 27 | **0** |
+| `rt-imports-dma-buf-and-pointer-refused` | 27 | **0** |
+| `rt-copied-writable-compared-bytes` | 3 833 143 296 | **0** |
+| `rt-copied-sync-cpu-ns` | 863 948 021 | **0** |
+| `rt-over-copies` | 71 | **42 175** (`3.93 ГБ`; `36 194` `linear-features`, `5 981` `dma-buf`) |
+| `rt-shape-download-bytes` | 151 577 568 | **3 045 952 288** (`597 мс`) |
+| `rt-shared-flushed-bytes` | 251 386 240 | **7 588 296 132** (`244 мс`) |
+| `rt-shared-invalidated-bytes` | 200 162 644 | **3 858 775 376** (`111 мс`) |
+| `rt-fills-cache-view-cpu-ns` | 76 978 954 | **1 271 300 784** |
+| `rt-in-pass-barriers` | 0 | 0 |
+
+### Чистый A/B-замер (`bench_4a` vs `v0_base`, по 3 прогона без `-v`, мин–макс (медиана))
+
+| Сцена | Сборка | `temp` (°C) | Active FPS | Delivered FPS | `> 8.33 мс` (%) | `> 16.67 мс` (%) | `p95` (мс) | `swap-to-present` мед. / макс. (мс) |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `home_drag` | `v0_base` (`878858a9`) | 34.2–34.3 (34.3) | 12.1–15.0 (13.3) | 9.5–10.9 (9.9) | 89.3–98.0 (92.2) | 89.3–98.0 (92.2) | 108.2–141.4 (108.2) | 57.8–84.0 (72.3) / 182.4–194.3 (192.5) |
+| `home_drag` | `4a_dmabuf` (`fdaef397`) | 33.8–33.9 (33.9) | 14.9–15.0 (15.0) | 8.4–13.6 (9.3) | 100.0 | 72.7–88.9 (80.8) | 116.4 | 64.0–98.8 (77.6) / 195.6–209.8 (198.8) |
+| `app_library` | `v0_base` (`878858a9`) | 34.3–34.4 (34.3) | 12.5–38.2 (20.5) | 3.4–12.8 (11.6) | 65.0–91.6 (78.4) | 59.5–88.0 (65.0) | 49.9–133.1 (108.2) | 56.1–79.5 (56.5) / 132.0–260.2 (147.2) |
+| `app_library` | `4a_dmabuf` (`fdaef397`) | 34.5–34.6 (34.5) | 11.8–41.0 (23.0) | 3.9–21.1 (12.1) | 100.0 | 14.3–92.6 (50.0) | 50.0–149.7 (116.5) | 68.0–212.2 (**115.7**) / 215.2–601.4 (**297.3**) |
+| `keyboard` | `v0_base` (`878858a9`) | 34.6–35.0 (34.7) | 47.5–57.0 (48.8) | 3.5–5.1 (4.2) | 30.6–57.1 (51.0) | 19.4–30.6 (28.6) | 49.9–58.2 (58.2) | 34.3–43.4 (38.0) / 100.0–106.5 (103.1) |
+| `keyboard` | `4a_dmabuf` (`fdaef397`) | 34.7–34.9 (34.7) | 14.3–20.0 (**19.5**) | 13.0–17.2 (14.1) | 100.0 | 61.0–77.4 (**64.8**) | 99.9–116.5 (**116.5**) | 35.7–55.2 (39.2) / 135.4–157.0 (156.2) |
+| `settings_scroll` | `v0_base` (`878858a9`) | 34.5–34.7 (34.6) | 30.7–43.6 (38.3) | 5.6–8.3 (6.6) | 78.8–82.1 (81.8) | 50.0–54.5 (51.5) | 58.1–91.6 (58.2) | 53.7–68.5 (58.9) / 135.5–360.7 (236.7) |
+| `settings_scroll` | `4a_dmabuf` (`fdaef397`) | 35.3–35.3 (35.3) | 30.9–35.1 (34.9) | 14.6–28.7 (14.7) | 100.0 | 34.4–47.6 (34.7) | 49.9–83.2 (66.6) | 30.0–32.7 (31.0) / 117.7–140.2 (129.8) |
+
+- **Оговорки:** во время `bench_4a` SurfaceFlinger держал `period = 16.667 мс` (60 Гц) вместо `8.333 мс` (120 Гц), что дополнительно зафиксировало `> 8.33 мс = 100%`. В `degrad_4a.txt` после `4a` было больше UI-сцен, чем в `reims_import_debug.log`, однако взрыв `rt-over-copies` (`42 175`) и `rt-shared-flushed-bytes` (`7.59 ГБ`) подтверждает тяжёлые накладные расходы PowerVR на линейные текстуры поверх `dma-buf`.
+- **Вердикт:** патч `fdaef397` **откачен (`git revert`)** по правилу плана («Нет эффекта: откатить»). Следующая сборка APK (для 4B) заменит тестовый `0.9-927-gfdaef397` поверх без потери данных.
+
+
 
 
 
