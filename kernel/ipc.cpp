@@ -90,9 +90,9 @@ struct Msg {
   int32_t sender_auid;                // audit user id at send time
   int32_t sender_asid;                // audit session id at send time
 
-  // Short MIG replies, XPC messages, notifications and timer expiries fit in the same
-  // 256-byte arena block as Msg, avoiding a second size-class lock under the IPC lock.
-  uint8_t small_body[152];
+  // A short MIG reply, a port notification or a timer expiry fits in the same arena
+  // block as the message. Avoid taking a second size-class lock under the IPC lock.
+  uint8_t small_body[24];
 
   void init_body(uint32_t len) {
     body_len = len;
@@ -103,7 +103,7 @@ struct Msg {
     if (body && body != small_body) shm::free(body);
   }
 };
-static_assert(sizeof(Msg) <= 240);  // shm's 256-byte class includes a 16-byte header
+static_assert(sizeof(Msg) <= 112);  // shm's 128-byte class includes a 16-byte header
 
 struct NotifyRef {
   uint32_t port;
@@ -290,12 +290,9 @@ struct Ipc {
   uint32_t io_object[kMaxIoObjects];  // head of each node's live registry ports under the IPC lock
   uint32_t port_free_q[kMaxPorts];  // O(1) FIFO reuse maximizes reuse distance (avoids send-once/queued ABA)
   SetLink* setlink_free;            // pooled under g->lock to avoid nested shm::Lock on CFRunLoop member churn
-  Msg* msg_free;                    // bounded Msg pool under g->lock to avoid nested shm::Lock on mach_msg
-  uint32_t msg_free_count;
   Port ports[kMaxPorts];
   Task tasks[kMaxTasks];
 };
-constexpr uint32_t kMaxMsgPool = 512;
 
 Ipc* g;                // shared
 Entry* g_names_all;    // [kMaxTasks][kMaxNames], shared
@@ -363,47 +360,17 @@ struct IpcHold {
     g_wakes = &batch;
     g_gone_handles = &handles;
   }
-  [[gnu::noinline]] void flush_deferred() {
+  ~IpcHold() {
     shm::QuiesceGuard deferred;
+    g_wakes = nullptr;
+    g_gone_handles = nullptr;
     g->lock.unlock();
     batch.flush();
     handles.flush();
   }
-  ~IpcHold() {
-    g_wakes = nullptr;
-    g_gone_handles = nullptr;
-    if (__builtin_expect(batch.n == 0 && handles.n == 0, 1)) {
-      g->lock.unlock();
-      return;
-    }
-    flush_deferred();
-  }
   IpcHold(const IpcHold&) = delete;
   IpcHold& operator=(const IpcHold&) = delete;
 };
-
-// Allocates a zeroed Msg header from g->msg_free under g->lock (falling back to shm::make<Msg>).
-// Only fields before small_body are zeroed; callers that need a zeroed payload must fill it.
-Msg* alloc_msg_locked() {
-  if (Msg* m = g->msg_free) {
-    g->msg_free = m->next;
-    --g->msg_free_count;
-    memset(m, 0, offsetof(Msg, small_body));
-    return m;
-  }
-  return shm::make<Msg>();
-}
-
-void recycle_msg_locked(Msg* m) {
-  if (!m) return;
-  if (g->msg_free_count < kMaxMsgPool) {
-    m->next = g->msg_free;
-    g->msg_free = m;
-    ++g->msg_free_count;
-  } else {
-    shm::free(m);
-  }
-}
 
 Entry* names(int t) { return g_names_all + static_cast<size_t>(t) * kMaxNames; }
 uint32_t* rev(int t) { return g_rev_all + static_cast<size_t>(t) * kMaxPorts; }
@@ -552,7 +519,6 @@ void free_port(uint32_t id) {
 // A new port, or 0 when the system-wide port table is full.
 uint32_t try_alloc_port(Kind kind) {
   uint32_t id = 0;
-  bool recycled = false;
   // Reuse FIFO from port_free_q once >=512 slots are queued so repeated port alloc/destruct
   // cycles stay L2-hot and avoid faulting 16+ MiB of shared memfd pages while keeping 512-slot
   // FIFO reuse distance.
@@ -560,23 +526,16 @@ uint32_t try_alloc_port(Kind kind) {
   if (free_count >= 512 || (g->port_hi >= kMaxPorts && free_count > 0)) {
     id = g->port_free_q[g->port_free_head];
     g->port_free_head = (g->port_free_head + 1) & (kMaxPorts - 1);
-    recycled = true;
   } else if (g->port_hi < kMaxPorts) {
     id = g->port_hi++;
   }
   if (id) {
     Port& p = g->ports[id];
     // Reset all non-atomic fields while leaving seq, waiters, and gen intact.
-    // Fresh slots from zero-initialized memfd pages are already zero.
-    if (recycled)
-      memset(reinterpret_cast<uint8_t*>(&p) + offsetof(Port, used), 0, sizeof(Port) - offsetof(Port, used));
+    memset(reinterpret_cast<uint8_t*>(&p) + offsetof(Port, used), 0, sizeof(Port) - offsetof(Port, used));
     if (++p.gen == 0) p.gen = 1;
-    if (recycled) {
-      if (p.waiters.load(std::memory_order_acquire) > 0)
-        p.seq.store(p.seq.load(std::memory_order_relaxed) + 1, std::memory_order_release);
-      if (p.send_waiters.load(std::memory_order_acquire) > 0)
-        p.send_seq.fetch_add(1, std::memory_order_release);
-    }
+    p.seq.fetch_add(1, std::memory_order_release);
+    p.send_seq.fetch_add(1, std::memory_order_release);
     p.used = true;
     p.alive = true;
     p.kind = kind;
@@ -762,8 +721,8 @@ void free_name_in(int t, uint32_t name) {
 void free_name(uint32_t name) { free_name_in(g_task, name); }
 
 void wake_watch(Task& t) {
-  if (t.waiters.load(std::memory_order_acquire) > 0) {
-    t.events.store(t.events.load(std::memory_order_relaxed) + 1, std::memory_order_release);
+  t.events.fetch_add(1, std::memory_order_release);
+  if (t.waiters.load(std::memory_order_relaxed) > 0) {
     if (g_wakes) g_wakes->push(&t.events);
     else shm::futex_wake_all(&t.events);
   }
@@ -808,8 +767,8 @@ void hook_on_arrival(Port& p, uint32_t id, int t, uint32_t name) {
 // Threads blocked receiving on port `id` look again (its hook is not told).
 void wake_receivers(uint32_t id, bool all = true) {
   Port& p = g->ports[id];
-  if (p.waiters.load(std::memory_order_acquire) > 0) {
-    p.seq.store(p.seq.load(std::memory_order_relaxed) + 1, std::memory_order_release);
+  p.seq.fetch_add(1, std::memory_order_release);
+  if (p.waiters.load(std::memory_order_relaxed) > 0) {
     if (g_wakes) g_wakes->push(&p.seq, all);
     else if (all) shm::futex_wake_all(&p.seq);
     else shm::futex_wake_one(&p.seq);
@@ -824,10 +783,8 @@ void wake(uint32_t id, bool all = true) {
 // Threads blocked sending to a full port `id` look again when space opens or the port dies.
 void wake_senders(uint32_t id) {
   Port& p = g->ports[id];
-  if (p.send_waiters.load(std::memory_order_acquire) > 0) {
-    // Use fetch_add because signal delivery in signals.cpp can also bump send_seq
-    // through location_wait without holding ipc::g->lock.
-    p.send_seq.fetch_add(1, std::memory_order_release);
+  p.send_seq.fetch_add(1, std::memory_order_release);
+  if (p.send_waiters.load(std::memory_order_relaxed) > 0) {
     if (g_wakes) g_wakes->push(&p.send_seq, true);
     else shm::futex_wake_all(&p.send_seq);
   }
@@ -962,8 +919,7 @@ void destroy_set(uint32_t set_id, bool wake_self = true) {
   set_recv_task(s, -1);
   s.hook_task = -1;
   if (wake_self) wake(set_id);
-  else if (s.waiters.load(std::memory_order_acquire) > 0)
-    s.seq.store(s.seq.load(std::memory_order_relaxed) + 1, std::memory_order_release);
+  else s.seq.fetch_add(1, std::memory_order_release);
   free_port(set_id);
 }
 
@@ -973,7 +929,7 @@ void enqueue(uint32_t port_id, Msg* m);
 // A notification from the kernel: header + NDR + one u32 (mscount / name).
 void notify(NotifyRef r, uint32_t msgid, uint32_t value) {
   if (!notify_alive(r)) return;
-  Msg* m = alloc_msg_locked();
+  Msg* m = shm::make<Msg>();
   m->id = msgid;
   m->from_kernel = true;
   m->dest_right = R_SEND_ONCE;
@@ -1113,7 +1069,7 @@ void drop_send(uint32_t id) {
 // header), which ends a sync wait for a reply that will never come.
 void notify_send_once(uint32_t id) {
   if (!id || id == kDead || !g->ports[id].used || !g->ports[id].alive) return;
-  Msg* m = alloc_msg_locked();
+  Msg* m = shm::make<Msg>();
   m->id = 71;
   m->from_kernel = true;
   m->dest_right = R_SEND_ONCE;
@@ -1157,7 +1113,7 @@ void destroy_msg(Msg* m) {
   }
   shm::free(m->descs);
   m->free_body();
-  recycle_msg_locked(m);
+  shm::free(m);
 }
 
 // Destroys the messages of a queue whose port ends. Their receive rights end more ports, whose
@@ -1327,7 +1283,7 @@ void kill_port(uint32_t id, bool wake_self) {
       set_recv_task(p, -1);
       p.recv_moves++;
       p.hook_task = -1;
-      Msg* m = alloc_msg_locked();
+      Msg* m = shm::make<Msg>();
       m->id = 69;
       m->from_kernel = true;
       m->complex = true;
@@ -1421,8 +1377,7 @@ void kill_port(uint32_t id, bool wake_self) {
     shm::free(list);
   }
   if (wake_self) wake(id);
-  else if (p.waiters.load(std::memory_order_acquire) > 0)
-    p.seq.store(p.seq.load(std::memory_order_relaxed) + 1, std::memory_order_release);
+  else p.seq.fetch_add(1, std::memory_order_release);
   free_port(id);
 }
 
@@ -1715,7 +1670,7 @@ uint64_t validate_voucher(uint32_t bits, uint32_t voucher) {
 uint64_t copyin_msg(const uint8_t* buf, uint32_t size, uint32_t bits, uint32_t local,
                     uint32_t voucher, uint32_t id, Sender sender, Msg** out,
                     DeallocList* deallocs = nullptr) {
-  Msg* m = alloc_msg_locked();
+  Msg* m = shm::make<Msg>();
   m->complex = (bits & 0x80000000u) != 0;
   m->id = id;
   // Kernel replies and notifications carry the kernel's fixed tokens (fill_trailer). Avoid
@@ -1723,19 +1678,18 @@ uint64_t copyin_msg(const uint8_t* buf, uint32_t size, uint32_t bits, uint32_t l
   if (sender == Sender::kKernel) {
     m->from_kernel = true;
   } else {
-    const proc::Cred& cr = proc::cred();
     m->sender_pid = g->tasks[g_task].pid;
-    m->sender_uid = cr.euid;
-    m->sender_gid = cr.egid;
-    m->sender_ruid = cr.ruid;
-    m->sender_rgid = cr.rgid;
+    m->sender_uid = proc::cred().euid;
+    m->sender_gid = proc::cred().egid;
+    m->sender_ruid = proc::cred().ruid;
+    m->sender_rgid = proc::cred().rgid;
     m->sender_asid = proc::asid();
     m->sender_auid = trap::audit_auid_of(m->sender_asid);
   }
   const uint32_t vdisp = (bits >> 16) & 0x1F;
   if (vdisp) {
     if (uint64_t verr = validate_voucher(bits, voucher)) {
-      recycle_msg_locked(m);
+      shm::free(m);
       return verr;
     }
     if (voucher) {
@@ -1888,7 +1842,7 @@ uint64_t copyin_msg(const uint8_t* buf, uint32_t size, uint32_t bits, uint32_t l
 
 // Frees message arena buffers once all carried port rights have been transferred out
 // (runs outside g->lock so shm::free / madvise(MADV_REMOVE) never stall global IPC).
-void free_msg_storage(Msg* m, bool free_struct = true) {
+void free_msg_storage(Msg* m) {
   if (!m) return;
   for (uint32_t i = 0; i < m->ndesc; ++i) {
     Desc& d = m->descs[i];
@@ -1901,7 +1855,7 @@ void free_msg_storage(Msg* m, bool free_struct = true) {
   }
   if (m->descs) shm::free(m->descs);
   m->free_body();
-  if (free_struct) shm::free(m);
+  shm::free(m);
 }
 
 // A right prepare_copyout_msg inserted into this task for a message whose copyout may still
@@ -2071,22 +2025,7 @@ CopyoutMeta prepare_copyout_msg(Msg* m, uint32_t dest_id, uint64_t options) {
 // callback) has XNU's KERNEL_SECURITY_TOKEN {0, 1} and KERNEL_AUDIT_TOKEN (all zero): a
 // receiver tells the kernel's notifications from a task's messages by them (Chromium's mojo
 // drops a dead-name or no-senders notification with any other audit token).
-void fill_kernel_trailer(uint8_t tr[68], uint32_t tsize, uint32_t seqno, uint64_t context) {
-  const uint32_t zero = 0;
-  memcpy(tr, &zero, 4);
-  memcpy(tr + 4, &tsize, 4);
-  if (tsize <= 8) return;
-  memcpy(tr + 8, &seqno, 4);
-  if (tsize <= 12) return;
-  memset(tr + 12, 0, 68 - 12);
-  const int32_t security[2] = {0, 1};
-  memcpy(tr + 12, security, 8);
-  memcpy(tr + 52, &context, 8);
-}
-
 void fill_trailer(uint8_t tr[68], const Msg* m, uint32_t tsize, uint32_t seqno, uint64_t context) {
-  // Always populate the full 68-byte trailer: mach_port_peek() passes tsize=8
-  // (MACH_MSG_TRAILER_MINIMUM_SIZE) and still reads the extended security/audit/context fields.
   memset(tr, 0, 68);
   memcpy(tr + 4, &tsize, 4);
   memcpy(tr + 8, &seqno, 4);
@@ -2109,7 +2048,7 @@ void fill_trailer(uint8_t tr[68], const Msg* m, uint32_t tsize, uint32_t seqno, 
 // unmapped or read-only is MACH_RCV_INVALID_DATA, as XNU's copyout returns, not a fault in
 // ikernel.
 uint64_t finish_copyout_msg(Msg* m, const CopyoutMeta& meta, uint8_t* out, uint64_t options,
-                            uint64_t aux, bool free_struct = true) {
+                            uint64_t aux) {
   struct MappedRange {
     uint64_t addr, len;
   };
@@ -2117,7 +2056,7 @@ uint64_t finish_copyout_msg(Msg* m, const CopyoutMeta& meta, uint8_t* out, uint6
   auto fail = [&]() -> uint64_t {
     for (const MappedRange& r : mapped) vm::deallocate(r.addr, r.len);
     undo_copyout_rights(meta.undo);
-    free_msg_storage(m, free_struct);
+    free_msg_storage(m);
     return MACH_RCV_INVALID_DATA;
   };
   uint32_t bits = (m->complex ? 0x80000000u : 0u) |
@@ -2215,7 +2154,7 @@ uint64_t finish_copyout_msg(Msg* m, const CopyoutMeta& meta, uint8_t* out, uint6
       (void)key;
     }
   }
-  free_msg_storage(m, free_struct);
+  free_msg_storage(m);
   return MACH_MSG_SUCCESS;
 }
 
@@ -2264,9 +2203,7 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
     }
     uint32_t seq = 0;
     Port* waitp_ptr = nullptr;
-    Msg local{};
-    bool has_got = false;
-    Msg* overflow_free = nullptr;
+    Msg* got = nullptr;
     CopyoutMeta meta{};
     {
       IpcHold h;
@@ -2328,16 +2265,7 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
         meta = prepare_copyout_msg(m, id, options);
         meta.size = msg_bytes;
         *out_size = meta.size;
-        local = *m;
-        if (m->body == m->small_body) local.body = local.small_body;
-        if (g->msg_free_count < kMaxMsgPool) {
-          m->next = g->msg_free;
-          g->msg_free = m;
-          ++g->msg_free_count;
-        } else {
-          overflow_free = m;
-        }
-        has_got = true;
+        got = m;
         if (out_more) *out_more = e->pset ? (waitp.ready_head != nullptr) : (p.head != nullptr);
       } else {
         if (out_more) *out_more = false;
@@ -2351,10 +2279,8 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
         waitp.waiters.fetch_add(1, std::memory_order_relaxed);
       }
     }
-    if (has_got) {
-      if (overflow_free) shm::free(overflow_free);
-      if (uint64_t err = finish_copyout_msg(&local, meta, buf, options, aux, /*free_struct=*/false))
-        return err;
+    if (got) {
+      if (uint64_t err = finish_copyout_msg(got, meta, buf, options, aux)) return err;
       if (meta.io_interest) {
         IpcHold h;
         activate_io_interest(meta.io_interest);
@@ -2414,12 +2340,11 @@ bool timer_look(uint32_t id, uint64_t now, uint64_t* next) {
   if (!p.armed) return true;
   if (p.deadline <= now) {
     p.armed = false;
-    Msg* m = alloc_msg_locked();
+    Msg* m = shm::make<Msg>();
     m->from_kernel = true;
-    // mk_timer_expire_msg_t: header + 3 x uint64 (must be zeroed when reused from msg_free).
+    // mk_timer_expire_msg_t: header + 3 x uint64, zeroed by shm::make above.
     static_assert(sizeof(Msg::small_body) >= 24);
     m->init_body(24);
-    memset(m->body, 0, 24);
     m->dest_right = R_SEND;
     enqueue(id, m);
   } else if (p.deadline < *next) {
@@ -3272,7 +3197,7 @@ void kobject_destroy_key(uint64_t key) {
 }
 
 mig::Kobj kobject_of(uint32_t name, uint64_t* data) {
-  shm::Hold h(g->lock);
+  IpcHold h;
   Entry* e = entry(name);
   if (!e || e->dead_urefs || !port_alive(e->port, e->port_gen)) return mig::Kobj::kNone;
   Port& p = g->ports[e->port];
@@ -3282,7 +3207,7 @@ mig::Kobj kobject_of(uint32_t name, uint64_t* data) {
 }
 
 uint64_t kobject_key(uint32_t name, mig::Kobj kind) {
-  shm::Hold h(g->lock);
+  IpcHold h;
   Entry* e = entry(name);
   if (!e || !e->send_urefs || e->dead_urefs || e->port == kDead) return 0;
   const uint32_t id = e->port;
@@ -3296,7 +3221,7 @@ uint64_t kobject_key(uint32_t name, mig::Kobj kind) {
 
 uint32_t kobject_copyout_send(uint64_t key, mig::Kobj kind) {
   if (!key) return 0;
-  shm::Hold h(g->lock);
+  IpcHold h;
   const uint32_t id = port_for_key(key);
   if (!id) return 0;
   Port& p = g->ports[id];
@@ -3415,15 +3340,12 @@ uint64_t semaphore_wait(uint32_t name, int64_t timeout_ns, std::optional<uint32_
       p->waiters.fetch_add(1, std::memory_order_relaxed);
     }
     shm::wait(&p->seq, seq, left, &interrupted);
-    // Check seq while waiters > 0 so wake_receivers() cannot skip bumping seq before
-    // this check runs.
-    const bool unchanged = interrupted && p->seq.load(std::memory_order_acquire) == seq;
-    p->waiters.fetch_sub(1, std::memory_order_release);
+    p->waiters.fetch_sub(1, std::memory_order_relaxed);
     // A signal (a POSIX one) ends the wait, as it does XNU's abortable one: the caller gets
     // KERN_ABORTED (EINTR) rather than sleeping out the timeout. Only where the semaphore had
     // been signaled or destroyed by then is there an answer to look for first; what comes
     // after the interruption is for the other waiters.
-    if (unchanged) return 14;  // KERN_ABORTED
+    if (interrupted && p->seq.load(std::memory_order_acquire) == seq) return 14;  // KERN_ABORTED
   }
 }
 
@@ -3658,18 +3580,18 @@ int target_task_locked(uint32_t task) {
 
 int task_target(uint32_t task) {
   if (task == kTaskName) return g_task;
-  shm::Hold h(g->lock);
+  IpcHold h;
   return target_task_locked(task);
 }
 
 uint32_t port_allocate(uint32_t right, int* kr_out) {
-  shm::Hold h(g->lock);
+  IpcHold h;
   return port_allocate_locked(g_task, right, kr_out);
 }
 
 int port_allocate_task(uint32_t task, uint32_t right, uint32_t* name) {
-  shm::Hold h(g->lock);
-  int t = task == kTaskName ? g_task : target_task_locked(task);
+  IpcHold h;
+  int t = target_task_locked(task);
   if (t < 0) return task_target_error(t);
   int kr = 0;
   *name = port_allocate_locked(t, right, &kr);
@@ -3752,7 +3674,7 @@ uint32_t port_construct(uint64_t options_ptr, uint64_t context, int* kr_out) {
     if (kr_out) *kr_out = 18;  // KERN_INVALID_VALUE
     return 0;
   }
-  shm::Hold h(g->lock);
+  IpcHold h;
   if (!check_recv_port_limit(g_task)) {
     if (kr_out) *kr_out = 3;  // KERN_NO_SPACE
     return 0;
@@ -3850,7 +3772,7 @@ int port_deallocate_task(uint32_t task, uint32_t name) {
 }
 
 int port_get_refs(int task, uint32_t name, uint32_t right, uint32_t* refs) {
-  shm::Hold h(g->lock);
+  IpcHold h;
   if (task < 0 || task >= kMaxTasks || !g->tasks[task].used) return 4;
   if (right > 4) return 18;  // KERN_INVALID_VALUE
   if (!name || name == kDead) {
@@ -4214,13 +4136,13 @@ int port_type(uint32_t name, uint32_t* type) {
     *type = TYPE_DEAD_NAME;
     return 0;
   }
-  shm::Hold h(g->lock);
+  IpcHold h;
   return port_type_in(g_task, name, type);
 }
 
 int port_type_task(uint32_t task, uint32_t name, uint32_t* type) {
   if (task == kTaskName) return port_type(name, type);
-  shm::Hold h(g->lock);
+  IpcHold h;
   int t = target_task_locked(task);
   if (t < 0) return task_target_error(t);
   if (!name) return 15;
@@ -4430,7 +4352,7 @@ int port_peek(int task, int32_t expected_pid, uint32_t name, uint32_t trailer_ty
 }
 
 int port_get_context(uint32_t name, uint64_t* context) {
-  shm::Hold h(g->lock);
+  IpcHold h;
   Entry* e = entry(name);
   if (!e || !e->recv) return 15;
   *context = g->ports[e->port].context;
@@ -4438,7 +4360,7 @@ int port_get_context(uint32_t name, uint64_t* context) {
 }
 
 int port_set_context(uint32_t name, uint64_t context) {
-  shm::Hold h(g->lock);
+  IpcHold h;
   Entry* e = entry(name);
   if (!e || !e->recv) return 15;
   g->ports[e->port].context = context;
@@ -4446,7 +4368,7 @@ int port_set_context(uint32_t name, uint64_t context) {
 }
 
 int port_receive_waiters(int task, uint32_t name) {
-  shm::Hold h(g->lock);
+  IpcHold h;
   if (task < 0 || task >= kMaxTasks || !g->tasks[task].used) return -1;
   Entry* e = entry_in(task, name);
   if (!e || !(e->recv || e->pset)) return -1;
@@ -4454,7 +4376,7 @@ int port_receive_waiters(int task, uint32_t name) {
 }
 
 int port_send_waiters(int task, uint32_t name) {
-  shm::Hold h(g->lock);
+  IpcHold h;
   if (task < 0 || task >= kMaxTasks || !g->tasks[task].used) return -1;
   Entry* e = entry_in(task, name);
   if (!e || e->dead_urefs || e->port == kDead || !port_alive(e->port, e->port_gen)) return -1;
@@ -4462,7 +4384,7 @@ int port_send_waiters(int task, uint32_t name) {
 }
 
 bool port_is_receive(uint32_t name) {
-  shm::Hold h(g->lock);
+  IpcHold h;
   Entry* e = entry(name);
   return e && (e->recv || e->pset);
 }
@@ -4514,7 +4436,7 @@ bool io_interest_notify(uint64_t key, uint32_t msg_id, const void* body, uint32_
   if (!dest) return false;
   // One unread wakeup suffices: read the gauge or drain the matching iterator.
   if (notifier.interest_queued) return true;
-  Msg* m = alloc_msg_locked();
+  Msg* m = shm::make<Msg>();
   m->id = msg_id;
   m->from_kernel = true;
   m->dest_right = R_SEND;
@@ -4579,8 +4501,7 @@ uint64_t kernel_send(uint32_t dest_name, uint32_t dest_disposition, const uint8_
 
 static __attribute__((noinline)) uint64_t serve_kobject_message(trap::Ctx& c, const MsgArgs& a,
                                                                 mig::Kobj kind, uint64_t kdata,
-                                                                int32_t kpid, uint8_t* buf,
-                                                                bool* delivered_reply) {
+                                                                int32_t kpid, uint8_t* buf) {
   mig::Request rq{a.bits, a.send_size, a.remote, a.local, a.voucher, a.id, buf + 24};
   rq.kobj_data = kdata;
   rq.kobj_pid = kpid;
@@ -4591,55 +4512,6 @@ static __attribute__((noinline)) uint64_t serve_kobject_message(trap::Ctx& c, co
   mig::serve(c, kind, rq, reply, sizeof reply, &rsize, &reply_notifier);
   ILOG(kTrap, "  kobject %d id %u -> reply %u", static_cast<int>(kind), a.id, rsize);
   uint32_t local_disp = (a.bits >> 8) & 0x1F;
-  // Direct sync-reply fast path for simple kobject MIG RPCs (MACH_SEND_MSG | MACH_RCV_MSG
-  // receiving on the same MAKE_SEND_ONCE reply port): skip shm Msg alloc/enqueue/dequeue/free.
-  if ((a.options & 3) == 3 && !reply_notifier && a.local && a.local == a.rcv_name &&
-      a.local != kDead && local_disp == 21 && rsize >= 24 && !thread_ending() &&
-      !log_on(Log::kTrap)) {
-    uint32_t rbits = 0, rid = 0;
-    memcpy(&rbits, reply, 4);
-    memcpy(&rid, reply + 20, 4);
-    const uint32_t tsize = trailer_size(a.options);
-    if (!(rbits & 0x80000000u) && rsize <= a.rcv_size && tsize <= a.rcv_size - rsize) {
-      bool direct = false;
-      uint32_t seqno = 0;
-      uint64_t context = 0;
-      {
-        shm::Hold h(g->lock);
-        if (!thread_ending()) {
-          Entry* e = entry(a.local);
-          if (e && !e->dead_urefs && e->recv && !e->pset && e->port != kDead &&
-              port_alive(e->port, e->port_gen)) {
-            Port& dp = g->ports[e->port];
-            if (dp.kind == Kind::kNormal && !dp.head && dp.hook_task < 0 && !dp.sets &&
-                dp.waiters.load(std::memory_order_acquire) == 0) {
-              seqno = dp.seqno++;
-              context = dp.context;
-              direct = true;
-            }
-          }
-        }
-      }
-      if (direct) {
-        *delivered_reply = true;
-        uint32_t hdr[6] = {static_cast<uint32_t>(R_SEND_ONCE) << 8, rsize, 0, a.local, 0, rid};
-        if (idroid_guest_write(buf, hdr, sizeof hdr) != 0) return MACH_RCV_INVALID_DATA;
-        if (rsize > 24 && idroid_guest_write(buf + 24, reply + 24, rsize - 24) != 0)
-          return MACH_RCV_INVALID_DATA;
-        if (tsize) {
-          uint8_t tr[68];
-          fill_kernel_trailer(tr, tsize, seqno, context);
-          if (idroid_guest_write(buf + rsize, tr, tsize) != 0) return MACH_RCV_INVALID_DATA;
-        }
-        if (a.aux) {
-          static constexpr uint8_t kEmptyAux[8] = {};
-          if (idroid_guest_write(reinterpret_cast<void*>(a.aux), kEmptyAux, sizeof kEmptyAux) != 0)
-            return MACH_RCV_INVALID_DATA;
-        }
-        return MACH_MSG_SUCCESS;
-      }
-    }
-  }
   if ((a.local && rsize) || reply_notifier) {
     uint64_t r = kernel_send(rsize ? a.local : 0, local_disp, reply, rsize, reply_notifier);
     if (r && a.local && rsize) {
@@ -4838,9 +4710,8 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
       break;
     }
     if (kind != mig::Kobj::kNone) {
-      bool delivered_reply = false;
-      uint64_t reply_err = serve_kobject_message(c, a, kind, kdata, kpid, buf, &delivered_reply);
-      if (reply_err || delivered_reply) return reply_err;
+      uint64_t reply_err = serve_kobject_message(c, a, kind, kdata, kpid, buf);
+      if (reply_err) return reply_err;
     }
   }
   if (a.options & 2) {
@@ -4853,7 +4724,7 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
 }
 
 bool peek(uint32_t name, uint32_t* size, uint32_t* member_name, uint64_t key) {
-  shm::Hold h(g->lock);
+  IpcHold h;
   bool bad;
   uint32_t id = ready_port(name, &bad, key);
   if (!id) return false;
