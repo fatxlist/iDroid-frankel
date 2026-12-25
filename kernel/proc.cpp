@@ -2099,7 +2099,7 @@ namespace {
 // at work (dirty_control), and this looks and kills in one hold of it, so one that has said so
 // is not killed as an idle one. Returns whether it was killed.
 bool shed_picked(int32_t pid, pid_t host, int tier, long pct, const ShedLevels& levels, int64_t now,
-                 bool swap_daemons, bool allow_early_appex) {
+                 bool swap_daemons = false, bool allow_early_appex = true) {
   shm::Hold h(g->lock);
   Proc* p = by_pid(pid);
   if (!p || p->exited || p->host_pid != host) return false;
