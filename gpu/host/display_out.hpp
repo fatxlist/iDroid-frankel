@@ -50,12 +50,6 @@
 
 class DisplayOut {
  public:
-  // 120 Hz presentation with async release-fence feedback can legitimately keep 5-6 images
-  // in flight at once (app/jni/display.c caches up to kBuffers = 16).
-  static constexpr size_t kImages = 8;
-  static constexpr size_t kDefaultMaxInflightPresents = 3;
-  static constexpr size_t kMaxInflightPresents = kImages;
-
   // `say` writes a line of the host's log.
   explicit DisplayOut(void (*say)(const char* fmt, ...)) : say_(say) {}
 
@@ -102,15 +96,6 @@ class DisplayOut {
   void begin_unname(uint64_t name) { pace_.begin_unname(name); }
   void end_unname(uint64_t name) { pace_.end_unname(name); }
 
-  // Caps in-flight presents (pending + held + panvk polling) before deferring swap surface
-  // releases; 0 disables depth backpressure.
-  void set_max_inflight_presents(size_t max) { pace_.set_max_inflight(max); }
-
-  size_t inflight_presents() {
-    std::lock_guard<std::mutex> hold(lock_);
-    return inflight_locked();
-  }
-
   // A second's count, for the log: frames sent, and since the start. A present shows the
   // layer again. `swap`, where nonzero, is the id of the swap the present is of: the frame the
   // present makes is the swap's, and take_shown tells of the swap once that frame is on the glass.
@@ -132,16 +117,12 @@ class DisplayOut {
       sync_gate_locked();
     }
     if (swap) presents_.posted(swap, now_ns, not_before_ns);
-    pending_presents_.posted(swap);
-    sync_inflight_locked();
   }
 
   // The present of `swap` makes no frame (the device refused it).
   void forget_presented(uint32_t swap) {
     std::lock_guard<std::mutex> hold(lock_);
     if (swap) presents_.refused(swap);
-    pending_presents_.refused(swap);
-    sync_inflight_locked();
   }
 
   // The present of `swap` saw its picture drawn: no frame queued from now on is an earlier
@@ -149,16 +130,6 @@ class DisplayOut {
   void note_drawn(uint32_t swap) {
     std::lock_guard<std::mutex> hold(lock_);
     if (swap) presents_.drawn(swap, mono_ns());
-    pending_presents_.drawn(swap);
-    sync_inflight_locked();
-  }
-
-  // The present of `swap` timed out waiting for a copied frame: stop counting it against
-  // in-flight backpressure while keeping SwapImages intact in case a late image arrives.
-  void note_present_timed_out(uint32_t swap) {
-    std::lock_guard<std::mutex> hold(lock_);
-    pending_presents_.timed_out(swap);
-    sync_inflight_locked();
   }
 
   // A swap whose frame the screen has shown: when the panel lit it (CLOCK_MONOTONIC nanoseconds;
@@ -194,6 +165,9 @@ class DisplayOut {
   }
 
  private:
+  // 120 Hz presentation with async release-fence feedback can legitimately keep 5-6 images
+  // in flight at once (app/jni/display.c caches up to kBuffers = 16).
+  static constexpr int32_t kImages = 8;
   // One ID scheme per link. Android 11 has no AHardwareBuffer_getId.
   using GetId = int (*)(const AHardwareBuffer*, uint64_t*);
   const GetId get_id_ = reinterpret_cast<GetId>(dlsym(RTLD_DEFAULT, "AHardwareBuffer_getId"));
@@ -206,9 +180,8 @@ class DisplayOut {
            AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN)
         : (AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE | AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY);
     AImageReader* reader = nullptr;
-    media_status_t result =
-        AImageReader_newWithUsage(static_cast<int32_t>(width_), static_cast<int32_t>(height_),
-                                  AIMAGE_FORMAT_RGBA_8888, usage, static_cast<int32_t>(kImages), &reader);
+    media_status_t result = AImageReader_newWithUsage(static_cast<int32_t>(width_), static_cast<int32_t>(height_),
+                                                      AIMAGE_FORMAT_RGBA_8888, usage, kImages, &reader);
     if (result != AMEDIA_OK || !reader) {
       say_("the display: no image reader (%d)", result);
       return nullptr;
@@ -251,14 +224,12 @@ class DisplayOut {
         discard = reader_;
         reader_ = next;
         held_.clear();  // AImageReader_delete also deletes each acquired image.
-        pending_presents_.clear();
         retired_ = false;
         sync_gate_locked();
       }
       // Wait for any unlocked PanVK acquire-fence poll on the discarded reader to finish
       // before deleting that reader and its AImage ownership.
       image_released_.wait(hold, [&] { return panvk_polling_ == 0; });
-      sync_inflight_locked();
       drop = take_fallback_buffers_locked(discard);
     }
     if (!get_id_) AImageReader_setBufferRemovedListener(discard, nullptr);
@@ -363,14 +334,12 @@ class DisplayOut {
     uint64_t not_before_ns = 0;
     bool sure = false;
     const uint32_t swap = presents_.image(queued_ns, mono_ns(), &not_before_ns, &sure);
-    if (source == reader_ && !retired_) pending_presents_.acquired();
     // PanVK's acquire fence is not always signalled cleanly across MediaTek SurfaceFlinger;
     // wait here without holding lock_ so release-fence feedback and presents stay unblocked,
     // then publish without a fence only once the fence has signalled. Use a 500 ms monotonic
     // deadline so heavy 3D frames on 2-core Mali-G57 do not drop while wedged fences still time out.
     if (panvk_ && fence >= 0) {
       ++panvk_polling_;
-      sync_inflight_locked();
       hold.unlock();
       constexpr auto kPanvkFenceTimeout = std::chrono::milliseconds(500);
       const auto deadline = std::chrono::steady_clock::now() + kPanvkFenceTimeout;
@@ -395,7 +364,6 @@ class DisplayOut {
         if (++failures_ <= 5) say_("the display: PanVK acquire fence did not signal (%d)", waited);
         AImage_deleteAsync(image, fence);
         ++dropped_;
-        sync_inflight_locked();
         return;
       }
       close(fence);
@@ -403,7 +371,6 @@ class DisplayOut {
       if (source != next_reader_ && (source != reader_ || retired_)) {
         AImage_deleteAsync(image, fence);
         ++dropped_;
-        sync_inflight_locked();
         return;
       }
     }
@@ -411,7 +378,6 @@ class DisplayOut {
     if (link_ < 0 || !showing_ || hidden_ || AImage_getHardwareBuffer(image, &buffer) != AMEDIA_OK || !buffer) {
       AImage_deleteAsync(image, fence);
       ++dropped_;
-      sync_inflight_locked();
       return;
     }
     const uint64_t id = buffer_id_locked(source, buffer);
@@ -420,7 +386,6 @@ class DisplayOut {
       if (++failures_ <= 5) say_("the display: cannot get a buffer ID");
       AImage_deleteAsync(image, fence);
       ++dropped_;
-      sync_inflight_locked();
       return;
     }
     bool ok = true;
@@ -473,12 +438,10 @@ class DisplayOut {
       shutdown(link_, SHUT_RDWR);
       AImage_deleteAsync(image, fence);
       ++dropped_;
-      sync_inflight_locked();
       return;
     }
     if (fence >= 0) close(fence);
     held_[seq] = image;
-    sync_inflight_locked();
     // The swap is told of once the app says its frame is on the glass, in the frames' order:
     // with the screen's time where the image is its present's for certain, and with none where
     // it is not. Where the app does not say, at once and with no time.
@@ -496,14 +459,6 @@ class DisplayOut {
           frames_, t - since_, presented_, released_, dropped_, waited_, held_.size());
       reset_counts_locked(t);
     }
-  }
-
-  size_t inflight_locked() const {
-    return held_.size() + pending_presents_.active() + static_cast<size_t>(panvk_polling_);
-  }
-
-  void sync_inflight_locked() {
-    pace_.set_inflight(inflight_locked());
   }
 
   void sync_gate_locked() {
@@ -620,7 +575,6 @@ class DisplayOut {
             fence = -1;
             held_.erase(it);
             image_released_.notify_one();
-            sync_inflight_locked();
             ++released_;
           }
         } else if (p.magic == kDisplaySlack) {
@@ -750,7 +704,6 @@ class DisplayOut {
   // swaps shown that no one has been told of.
   static constexpr size_t kShownKept = 64;
   SwapImages presents_;
-  PendingPresents pending_presents_;
   FrameSwaps frame_swaps_;  // the frames the app is to tell of, and their swaps
   std::deque<Shown> shown_;
   std::condition_variable shown_changed_;

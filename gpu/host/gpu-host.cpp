@@ -3964,7 +3964,6 @@ class Host {
     } else {
       // Its picture may be drawn yet, after the next present is posted: the display then cannot
       // tell that frame from the next present's, and gives it no time.
-      display_out_->note_present_timed_out(swap);
       if (++presents_not_drawn_ <= 10 || presents_not_drawn_ % 256 == 0)
         say("the display: no copy of surface %u's present after %d ms (%llu so far)", surface, drawn_ms,
             (unsigned long long)presents_not_drawn_.load());
@@ -4343,18 +4342,6 @@ static bool parse_wait_ms(const char* text, int* out) {
   return true;
 }
 
-// Parses the in-flight present cap: 0 disables backpressure; 2..DisplayOut::kImages enables it.
-static bool parse_max_inflight_presents(const char* text, size_t* out) {
-  if (!text || text[0] < '0' || text[0] > '9') return false;
-  errno = 0;
-  char* end = nullptr;
-  long value = strtol(text, &end, 10);
-  if (errno == ERANGE || !end || *end) return false;
-  if (value == 1 || value > static_cast<long>(DisplayOut::kImages)) return false;
-  *out = static_cast<size_t>(value);
-  return true;
-}
-
 int main(int argc, char** argv) {
   exit_on_sigterm();
   int arg = 1;
@@ -4364,7 +4351,6 @@ int main(int argc, char** argv) {
   uint32_t mode_width = 1170, mode_height = 2532;
   uint64_t surface_ram_mib = 1024;
   int present_wait_ms = 0;
-  size_t max_inflight_presents = DisplayOut::kDefaultMaxInflightPresents;
   for (; arg < argc && argv[arg][0] == '-'; arg++) {
     if (!strcmp(argv[arg], "-v")) {
       g_verbose = true;
@@ -4403,17 +4389,6 @@ int main(int argc, char** argv) {
         fprintf(stderr, "gpu-host: --present-wait-ms takes a positive number of milliseconds\n");
         return 2;
       }
-    } else if (!strcmp(argv[arg], "--max-inflight-presents")) {
-      if (arg + 1 >= argc || !parse_max_inflight_presents(argv[++arg], &max_inflight_presents)) {
-        fprintf(stderr, "gpu-host: --max-inflight-presents takes 0 or 2..%zu\n", DisplayOut::kImages);
-        return 2;
-      }
-    } else if (!strncmp(argv[arg], "--max-inflight-presents=", sizeof("--max-inflight-presents=") - 1)) {
-      if (!parse_max_inflight_presents(argv[arg] + sizeof("--max-inflight-presents=") - 1,
-                                       &max_inflight_presents)) {
-        fprintf(stderr, "gpu-host: --max-inflight-presents takes 0 or 2..%zu\n", DisplayOut::kImages);
-        return 2;
-      }
     } else if (!strcmp(argv[arg], "--no-batch")) {
       g_batch = false;
     } else if (!strcmp(argv[arg], "--no-frame-hint")) {
@@ -4428,7 +4403,7 @@ int main(int argc, char** argv) {
     fprintf(stderr,
             "usage: gpu-host [-v] [--trace|--trace-draws] [--display RELAY [--mode WxH]] [--surface-ram MiB] [--no-batch]\n"
             "                [--trace-frames] [--trace-pipelines] [--no-frame-hint] [--no-guest-work-hint]\n"
-            "                [--driver DIR] [--adapt] [--present-wait-ms MS] [--max-inflight-presents N] SOCKET\n"
+            "                [--driver DIR] [--adapt] [--present-wait-ms MS] SOCKET\n"
             "  SOCKET           \"@name\" is a socket in the abstract namespace\n"
             "  --surface-ram N  the IOSurfaces' memory, which the GPU uses in place: N MiB (1024; 0: none,\n"
             "                   every surface is copied)\n"
@@ -4449,10 +4424,8 @@ int main(int argc, char** argv) {
             "  --adapt          show Vulkan 1.1 and 1.2 drivers to the runtime as 1.3\n"
             "  --present-wait-ms MS  how long a present waits for its picture before it goes on without it:\n"
             "                   default 50 (250 for PanVK); IDROID_PRESENT_WAIT_MS overrides the default\n"
-            "  --max-inflight-presents N  cap in-flight presents before deferring swap release (0: off, 2..%zu; default %zu)\n"
             "  --display RELAY  the panel's pictures go to the app as the GPU's buffers; RELAY is the\n"
-            "                   command that runs the display link's relay as the app's user\n",
-            DisplayOut::kImages, DisplayOut::kDefaultMaxInflightPresents);
+            "                   command that runs the display link's relay as the app's user\n");
     return 2;
   }
   if (present_wait_ms <= 0) {
@@ -4501,7 +4474,6 @@ int main(int argc, char** argv) {
   static Host host;
   static DisplayOut display(say);
   host.set_present_drawn_ms(present_wait_ms);
-  display.set_max_inflight_presents(max_inflight_presents);
   if (relay && !display.start(mode_width, mode_height, relay)) relay = nullptr;
   if (!host.start(relay ? &display : nullptr, surface_ram_mib << 20)) return 1;
   started.store(true);
