@@ -60,7 +60,7 @@ permissions:
 
 env:
   NDK_VERSION: 29.0.14206865
-  XCODE_VERSION: "27.2"
+  XCODE_VERSION: "macos-14"
   IPSW_URL: https://updates.cdn-apple.com/2026FallFCS/c88fcdd7-5c0b-4f57-81f3-42fc081327fc/iPhone14,7_27.2.1_24B156_Restore.ipsw
 
 jobs:
@@ -497,13 +497,19 @@ jobs:
   guest-build:
     needs: [plan, guest-kept]
     if: needs.plan.outputs.guest == 'true' && needs.guest-kept.outputs.hit != 'true'
-    runs-on: xcode-27
+    runs-on: macos-14
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
       - name: Xcode
         run: |
-          echo "DEVELOPER_DIR=/Applications/Xcode_${XCODE_VERSION}.app/Contents/Developer" >> "$GITHUB_ENV"
+          XCODE=$(ls -d /Applications/Xcode_2*.app /Applications/Xcode*.app 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -n "$XCODE" ]; then
+            echo "DEVELOPER_DIR=$XCODE/Contents/Developer" >> "$GITHUB_ENV"
+            export DEVELOPER_DIR="$XCODE/Contents/Developer"
+          fi
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
       - name: Installer transaction tests (macOS)
         run: |
           mkdir -p build/host
