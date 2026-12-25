@@ -2959,6 +2959,411 @@ int main() {
     if (m != MAP_FAILED) munmap(m, kLen);
   }
 
+  // Stage 5: MADV_ZERO on mostly-untouched shared anonymous (/dev/zero) memory does not fault
+  // untouched pages in, reclaims touched ones, and clears all aliases.
+  {
+    constexpr size_t kPages = 600, kLen = kPages * vm::kPage;
+    void* raw = mmap(nullptr, kLen + vm::kPage, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    void* m = MAP_FAILED;
+    void* twice = MAP_FAILED;
+    if (raw != MAP_FAILED) {
+      void* aligned = reinterpret_cast<void*>(vm::round_up(reinterpret_cast<uint64_t>(raw)));
+      m = mmap(aligned, kLen, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+      if (m != MAP_FAILED) {
+        small_pages(m, kLen);
+        twice = mremap(m, 0, kLen, MREMAP_MAYMOVE);
+      }
+    }
+    bool ok = raw != MAP_FAILED && m != MAP_FAILED && twice != MAP_FAILED;
+    size_t untouched_before = 0, held_after = 0, wrong = 0;
+    long minflt_delta = 0;
+    if (ok) {
+      auto* p = static_cast<uint8_t*>(m);
+      memset(p, 5, vm::kPage);                   // kept page before zeroed range
+      memset(p + 300 * vm::kPage, 7, vm::kPage);  // single touched page inside zeroed range
+      const size_t host_pg = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+      std::vector<unsigned char> in(kLen / host_pg);
+      ok &= mincore(m, kLen, in.data()) == 0;
+      const size_t h_per_g = vm::kPage / host_pg;
+      for (size_t i = h_per_g; i < 300 * h_per_g; ++i) untouched_before += in[i] & 1;
+
+      struct rusage ru_before{}, ru_after{};
+      getrusage(RUSAGE_THREAD, &ru_before);
+      ok &= memobj::zero(reinterpret_cast<uint64_t>(m) + vm::kPage, kLen - vm::kPage) == 0;
+      getrusage(RUSAGE_THREAD, &ru_after);
+      minflt_delta = ru_after.ru_minflt - ru_before.ru_minflt;
+
+      ok &= mincore(m, kLen, in.data()) == 0;
+      for (unsigned char c : in) held_after += c & 1;
+      held_after *= host_pg;
+      const auto* b = static_cast<const uint8_t*>(twice);
+      for (size_t i = 0; i < kLen; ++i) wrong += b[i] != (i < vm::kPage ? 5 : 0);
+    }
+    check(ok && untouched_before == 0 && held_after == vm::kPage && wrong == 0 &&
+              minflt_delta < 64,
+          "MADV_ZERO of untouched /dev/zero does not fault untouched pages");
+    if (twice != MAP_FAILED) munmap(twice, kLen);
+    if (raw != MAP_FAILED) munmap(raw, kLen + vm::kPage);
+  }
+
+  // Stage 5 boundary 1: writable /dev/zero followed immediately by PROT_READ returns
+  // kKernProtectionFailure (2) after clearing the writable prefix, without faulting PROT_READ.
+  {
+    constexpr size_t kZeroLen = 8 * vm::kPage, kRoLen = 2 * vm::kPage;
+    constexpr size_t kTotal = kZeroLen + kRoLen;
+    void* raw = mmap(nullptr, kTotal + vm::kPage, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    uint8_t* base = raw == MAP_FAILED
+                        ? nullptr
+                        : reinterpret_cast<uint8_t*>(vm::round_up(reinterpret_cast<uint64_t>(raw)));
+    bool ok = base != nullptr;
+    void* alias = MAP_FAILED;
+    int kr = -1;
+    size_t held_zero = 0, wrong_zero = 0, wrong_ro = 0;
+    if (ok) {
+      void* s1 = mmap(base, kZeroLen, PROT_READ | PROT_WRITE,
+                      MAP_SHARED | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+      if (s1 != MAP_FAILED) {
+        small_pages(s1, kZeroLen);
+        alias = mremap(s1, 0, kZeroLen, MREMAP_MAYMOVE);
+      }
+      void* s2 = mmap(base + kZeroLen, kRoLen, PROT_READ | PROT_WRITE,
+                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+      ok &= s1 == base && alias != MAP_FAILED && s2 == base + kZeroLen;
+      if (ok) {
+        memset(s1, 0x33, kZeroLen);
+        memset(s2, 0x5a, kRoLen);
+        ok &= mprotect(s2, kRoLen, PROT_READ) == 0;
+        memobj::bump_maps_gen();
+        kr = memobj::zero(reinterpret_cast<uint64_t>(base), kTotal);
+        std::vector<unsigned char> in(kZeroLen / static_cast<size_t>(sysconf(_SC_PAGESIZE)));
+        ok &= mincore(s1, kZeroLen, in.data()) == 0;
+        for (unsigned char c : in) held_zero += c & 1;
+        const auto* a = static_cast<const uint8_t*>(alias);
+        for (size_t i = 0; i < kZeroLen; ++i) wrong_zero += a[i] != 0;
+        const auto* ro = static_cast<const uint8_t*>(s2);
+        for (size_t i = 0; i < kRoLen; ++i) wrong_ro += ro[i] != 0x5a;
+      }
+    }
+    check(ok && kr == 2 && held_zero == 0 && wrong_zero == 0 && wrong_ro == 0,
+          "MADV_ZERO /dev/zero followed by PROT_READ clears prefix and returns kKernProtectionFailure");
+    if (alias != MAP_FAILED) munmap(alias, kZeroLen);
+    if (raw != MAP_FAILED) munmap(raw, kTotal + vm::kPage);
+  }
+
+  // Stage 5 boundary 2: unwritten CoW snapshot (at == copy_all) returns kKernNoAccess (8) without
+  // triggering a write fault or breaking cow_ro protection.
+  {
+    constexpr uint64_t src = 0x402000000ull, dst = 0x402100000ull;
+    constexpr size_t len = 128 * 1024;
+    if (mmap(reinterpret_cast<void*>(src), len, PROT_READ | PROT_WRITE,
+             MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED ||
+        mmap(reinterpret_cast<void*>(dst), len, PROT_READ | PROT_WRITE,
+             MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED)
+      fatal("mmap cow_ro zero test failed");
+    memset(reinterpret_cast<void*>(src), 0x42, len);
+    const int cp_kr = memobj::vm_copy(src, len, dst);
+    const int faults_before = g_cow_write_faults.load(std::memory_order_relaxed);
+    const int zero_kr = memobj::zero(dst, len);
+    const int faults_after = g_cow_write_faults.load(std::memory_order_relaxed);
+    const bool still_logical_rw = (memobj::logical_prot(dst, PROT_READ) & PROT_WRITE) != 0;
+    size_t wrong_bytes = 0;
+    const auto* pdst = reinterpret_cast<const uint8_t*>(dst);
+    for (size_t i = 0; i < len; ++i) wrong_bytes += pdst[i] != 0x42;
+    *reinterpret_cast<volatile uint8_t*>(dst) = 0x77;
+    const bool cow_isolated = *reinterpret_cast<volatile uint8_t*>(dst) == 0x77 &&
+                              *reinterpret_cast<volatile uint8_t*>(src) == 0x42;
+    check(cp_kr == 0 && zero_kr == 8 && faults_after == faults_before && still_logical_rw &&
+              wrong_bytes == 0 && cow_isolated,
+          "MADV_ZERO on unwritten cow_ro returns kKernNoAccess without write fault");
+    vm::release(src, len);
+    vm::release(dst, len);
+  }
+
+  // Stage 5 boundary 3: mixed [/dev/zero][MAP_PRIVATE writable] zeroes both halves via handoff_private
+  // and reclaims the /dev/zero half via MADV_REMOVE.
+  {
+    constexpr size_t kSharedLen = 6 * vm::kPage, kPrivLen = 6 * vm::kPage;
+    constexpr size_t kTotal = kSharedLen + kPrivLen;
+    void* raw = mmap(nullptr, kTotal + vm::kPage, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    uint8_t* base = raw == MAP_FAILED
+                        ? nullptr
+                        : reinterpret_cast<uint8_t*>(vm::round_up(reinterpret_cast<uint64_t>(raw)));
+    bool ok = base != nullptr;
+    void* alias = MAP_FAILED;
+    int kr = -1;
+    size_t held_shared = 0, wrong = 0;
+    if (ok) {
+      void* s1 = mmap(base, kSharedLen, PROT_READ | PROT_WRITE,
+                      MAP_SHARED | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+      if (s1 != MAP_FAILED) {
+        small_pages(s1, kSharedLen);
+        alias = mremap(s1, 0, kSharedLen, MREMAP_MAYMOVE);
+      }
+      void* s2 = mmap(base + kSharedLen, kPrivLen, PROT_READ | PROT_WRITE,
+                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+      if (s2 != MAP_FAILED) small_pages(s2, kPrivLen);
+      ok &= s1 == base && alias != MAP_FAILED && s2 == base + kSharedLen;
+      if (ok) {
+        memset(s1, 0x33, kSharedLen);
+        memset(s2, 0x44, kPrivLen);
+        memobj::bump_maps_gen();
+        kr = memobj::zero(reinterpret_cast<uint64_t>(base), kTotal);
+        std::vector<unsigned char> in(kSharedLen / static_cast<size_t>(sysconf(_SC_PAGESIZE)));
+        ok &= mincore(s1, kSharedLen, in.data()) == 0;
+        for (unsigned char c : in) held_shared += c & 1;
+        const auto* a = static_cast<const uint8_t*>(alias);
+        for (size_t i = 0; i < kSharedLen; ++i) wrong += a[i] != 0;
+        const auto* p2 = static_cast<const uint8_t*>(s2);
+        for (size_t i = 0; i < kPrivLen; ++i) wrong += p2[i] != 0;
+      }
+    }
+    check(ok && kr == 0 && held_shared == 0 && wrong == 0,
+          "MADV_ZERO mixed [/dev/zero][MAP_PRIVATE] zeroes both halves cleanly");
+    if (alias != MAP_FAILED) munmap(alias, kSharedLen);
+    if (raw != MAP_FAILED) munmap(raw, kTotal + vm::kPage);
+  }
+
+  // Stage 5 boundary 4: [MAP_PRIVATE][MAP_SHARED /dev/zero][MAP_PRIVATE] mid-step fallback zeroes
+  // all three segments cleanly without faulting and reclaims /dev/zero.
+  {
+    constexpr size_t kP1 = 2 * vm::kPage, kS2 = 6 * vm::kPage, kP3 = 2 * vm::kPage;
+    constexpr size_t kTotal = kP1 + kS2 + kP3;
+    void* raw = mmap(nullptr, kTotal + vm::kPage, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    uint8_t* p = raw == MAP_FAILED
+                     ? nullptr
+                     : reinterpret_cast<uint8_t*>(vm::round_up(reinterpret_cast<uint64_t>(raw)));
+    bool ok = p != nullptr;
+    void* alias = MAP_FAILED;
+    int kr = -1;
+    size_t held_s2 = 0, wrong = 0;
+    if (ok) {
+      void* s1 = mmap(p, kP1, PROT_READ | PROT_WRITE,
+                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+      void* s2 = mmap(p + kP1, kS2, PROT_READ | PROT_WRITE,
+                      MAP_SHARED | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+      if (s2 != MAP_FAILED) {
+        small_pages(s2, kS2);
+        alias = mremap(s2, 0, kS2, MREMAP_MAYMOVE);
+      }
+      void* s3 = mmap(p + kP1 + kS2, kP3, PROT_READ | PROT_WRITE,
+                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+      if (s3 != MAP_FAILED) small_pages(s3, kP3);
+      ok &= s1 == p && s2 == p + kP1 && alias != MAP_FAILED && s3 == p + kP1 + kS2;
+      if (ok) {
+        memset(s1, 0x11, kP1);
+        memset(s2, 0x22, kS2);
+        memset(s3, 0x33, kP3);
+        memobj::bump_maps_gen();
+        kr = memobj::zero(reinterpret_cast<uint64_t>(p), kTotal);
+        std::vector<unsigned char> in(kS2 / static_cast<size_t>(sysconf(_SC_PAGESIZE)));
+        ok &= mincore(p + kP1, kS2, in.data()) == 0;
+        for (unsigned char c : in) held_s2 += c & 1;
+        for (size_t i = 0; i < kP1; ++i) wrong += p[i] != 0;
+        const auto* a = static_cast<const uint8_t*>(alias);
+        for (size_t i = 0; i < kS2; ++i) wrong += a[i] != 0;
+        for (size_t i = kP1 + kS2; i < kTotal; ++i) wrong += p[i] != 0;
+      }
+    }
+    check(ok && kr == 0 && held_s2 == 0 && wrong == 0,
+          "MADV_ZERO [MAP_PRIVATE][MAP_SHARED /dev/zero][MAP_PRIVATE] zeroes all three cleanly");
+    if (alias != MAP_FAILED) munmap(alias, kS2);
+    if (raw != MAP_FAILED) munmap(raw, kTotal + vm::kPage);
+  }
+
+  // Stage 5 BUG-1 & BUG-2 regressions require 4 KiB host pages crossing a 16 KiB guest page.
+  if (sysconf(_SC_PAGESIZE) == 4096) {
+    // BUG-1a: [MAP_SHARED /dev/zero ending at 4*16KiB + 4KiB][MAP_PRIVATE writable up to 12*16KiB]
+    // followed by a 0x77 sentinel page must zero [0, 12*16KiB) without overshooting into sentinel.
+    {
+      constexpr size_t kV1 = 4 * vm::kPage + 4096;
+      constexpr size_t kRange = 12 * vm::kPage;
+      constexpr size_t kV2 = kRange - kV1;
+      constexpr size_t kSent = vm::kPage;
+      constexpr size_t kTotal = kRange + kSent;
+      void* raw = mmap(nullptr, kTotal + vm::kPage, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+      uint8_t* p = raw == MAP_FAILED
+                       ? nullptr
+                       : reinterpret_cast<uint8_t*>(vm::round_up(reinterpret_cast<uint64_t>(raw)));
+      bool ok = p != nullptr;
+      void* alias = MAP_FAILED;
+      int kr = -1;
+      size_t wrong_zero = 0, wrong_sent = 0;
+      if (ok) {
+        void* s1 = mmap(p, kV1, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+        if (s1 != MAP_FAILED) {
+          small_pages(s1, kV1);
+          alias = mremap(s1, 0, kV1, MREMAP_MAYMOVE);
+        }
+        void* s2 = mmap(p + kV1, kV2 + kSent, PROT_READ | PROT_WRITE,
+                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+        if (s2 != MAP_FAILED) small_pages(s2, kV2 + kSent);
+        ok &= s1 == p && alias != MAP_FAILED && s2 == p + kV1;
+        if (ok) {
+          memset(s1, 0x33, kV1);
+          memset(s2, 0x44, kV2);
+          memset(p + kRange, 0x77, kSent);
+          memobj::bump_maps_gen();
+          kr = memobj::zero(reinterpret_cast<uint64_t>(p), kRange);
+          const auto* a = static_cast<const uint8_t*>(alias);
+          for (size_t i = 0; i < kV1; ++i) wrong_zero += a[i] != 0;
+          for (size_t i = kV1; i < kRange; ++i) wrong_zero += p[i] != 0;
+          for (size_t i = kRange; i < kTotal; ++i) wrong_sent += p[i] != 0x77;
+        }
+      }
+      check(ok && kr == 0 && wrong_zero == 0 && wrong_sent == 0,
+            "Stage 5 BUG-1a: 4K-unaligned /dev/zero + MAP_PRIVATE preserves 0x77 sentinel past end");
+      if (alias != MAP_FAILED) munmap(alias, kV1);
+      if (raw != MAP_FAILED) munmap(raw, kTotal + vm::kPage);
+    }
+
+    // BUG-1b: same 4K-unaligned /dev/zero + MAP_PRIVATE boundary followed immediately by unmapped
+    // memory returns kr == 0 without overshooting into the unmapped gap.
+    {
+      constexpr size_t kV1 = 4 * vm::kPage + 4096;
+      constexpr size_t kRange = 12 * vm::kPage;
+      constexpr size_t kV2 = kRange - kV1;
+      constexpr size_t kGuard = vm::kPage;
+      constexpr size_t kTotal = kRange + kGuard;
+      void* raw = mmap(nullptr, kTotal + vm::kPage, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+      uint8_t* p = raw == MAP_FAILED
+                       ? nullptr
+                       : reinterpret_cast<uint8_t*>(vm::round_up(reinterpret_cast<uint64_t>(raw)));
+      bool ok = p != nullptr;
+      void* alias = MAP_FAILED;
+      int kr = -1;
+      size_t wrong_zero = 0;
+      if (ok) {
+        void* s1 = mmap(p, kV1, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+        if (s1 != MAP_FAILED) {
+          small_pages(s1, kV1);
+          alias = mremap(s1, 0, kV1, MREMAP_MAYMOVE);
+        }
+        void* s2 = mmap(p + kV1, kV2, PROT_READ | PROT_WRITE,
+                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+        if (s2 != MAP_FAILED) small_pages(s2, kV2);
+        ok &= s1 == p && alias != MAP_FAILED && s2 == p + kV1 && munmap(p + kRange, kGuard) == 0;
+        if (ok) {
+          memset(s1, 0x33, kV1);
+          memset(s2, 0x44, kV2);
+          memobj::bump_maps_gen();
+          kr = memobj::zero(reinterpret_cast<uint64_t>(p), kRange);
+          const auto* a = static_cast<const uint8_t*>(alias);
+          for (size_t i = 0; i < kV1; ++i) wrong_zero += a[i] != 0;
+          for (size_t i = kV1; i < kRange; ++i) wrong_zero += p[i] != 0;
+        }
+      }
+      check(ok && kr == 0 && wrong_zero == 0,
+            "Stage 5 BUG-1b: 4K-unaligned /dev/zero + MAP_PRIVATE before unmapped memory returns 0");
+      if (alias != MAP_FAILED) munmap(alias, kV1);
+      if (raw != MAP_FAILED) munmap(raw, kTotal + vm::kPage);
+    }
+
+    // BUG-1c: large multi-page MAP_PRIVATE continuation after 4K-unaligned /dev/zero hands back
+    // to zero() (16K-page step + MADV_FREE) instead of falling back to 4K write_guest_bytes().
+    {
+      constexpr size_t kV1 = 4 * vm::kPage + 4096;
+      constexpr size_t kRange = 256 * vm::kPage;  // 4 MiB: 1007 4K host pages in VMA 2
+      constexpr size_t kV2 = kRange - kV1;
+      constexpr size_t kSent = vm::kPage;
+      constexpr size_t kTotal = kRange + kSent;
+      void* raw = mmap(nullptr, kTotal + vm::kPage, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+      uint8_t* p = raw == MAP_FAILED
+                       ? nullptr
+                       : reinterpret_cast<uint8_t*>(vm::round_up(reinterpret_cast<uint64_t>(raw)));
+      bool ok = p != nullptr;
+      int kr = -1;
+      long minflt_delta = 0;
+      size_t wrong_sent = 0;
+      if (ok) {
+        void* s1 = mmap(p, kV1, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+        void* s2 = mmap(p + kV1, kV2 + kSent, PROT_READ | PROT_WRITE,
+                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+        if (s1 != MAP_FAILED) small_pages(s1, kV1);
+        if (s2 != MAP_FAILED) small_pages(s2, kV2 + kSent);
+        ok &= s1 == p && s2 == p + kV1;
+        if (ok) {
+          memset(s1, 0x33, kV1);
+          memset(p + 32 * vm::kPage, 0x55, vm::kPage);  // single touched page inside untouched VMA 2
+          memset(p + kRange, 0x77, kSent);
+          memobj::bump_maps_gen();
+          struct rusage ru_before{}, ru_after{};
+          getrusage(RUSAGE_THREAD, &ru_before);
+          kr = memobj::zero(reinterpret_cast<uint64_t>(p), kRange);
+          getrusage(RUSAGE_THREAD, &ru_after);
+          minflt_delta = ru_after.ru_minflt - ru_before.ru_minflt;
+          for (size_t i = kRange; i < kTotal; ++i) wrong_sent += p[i] != 0x77;
+        }
+      }
+      // write_guest_bytes on all 1003 4K host pages of VMA 2 would cause ~2000 minor faults
+      // (can_store ldaxr+stlxr per 4K); handoff_private + 16K can_store step takes ~506 (< 800).
+      check(ok && kr == 0 && wrong_sent == 0 && minflt_delta < 800 &&
+                *reinterpret_cast<const uint8_t*>(p + 32 * vm::kPage) == 0,
+            "Stage 5 BUG-1c: large MAP_PRIVATE continuation avoids 4K write_guest_bytes faults");
+      if (raw != MAP_FAILED) munmap(raw, kTotal + vm::kPage);
+    }
+
+    // BUG-2: adjacent 4K-unaligned /dev/zero VMAs (4*16KiB + 4KiB and 16MiB - kV1) align to
+    // vm::kPage and use MADV_REMOVE on VMA 2 instead of faulting all 4080 pages.
+    {
+      constexpr size_t kV1 = 4 * vm::kPage + 4096;
+      constexpr size_t kTotal = 16ull << 20;
+      constexpr size_t kV2 = kTotal - kV1;
+      void* raw = mmap(nullptr, kTotal + vm::kPage, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+      uint8_t* p = raw == MAP_FAILED
+                       ? nullptr
+                       : reinterpret_cast<uint8_t*>(vm::round_up(reinterpret_cast<uint64_t>(raw)));
+      bool ok = p != nullptr;
+      void* alias1 = MAP_FAILED;
+      void* alias2 = MAP_FAILED;
+      int kr = -1;
+      long minflt_delta = 0;
+      size_t held_total = 0, held_v2_aligned = 0, wrong = 0;
+      if (ok) {
+        void* s1 = mmap(p, kV1, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+        if (s1 != MAP_FAILED) {
+          small_pages(s1, kV1);
+          alias1 = mremap(s1, 0, kV1, MREMAP_MAYMOVE);
+        }
+        void* s2 = mmap(p + kV1, kV2, PROT_READ | PROT_WRITE,
+                        MAP_SHARED | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+        if (s2 != MAP_FAILED) {
+          small_pages(s2, kV2);
+          alias2 = mremap(s2, 0, kV2, MREMAP_MAYMOVE);
+        }
+        ok &= s1 == p && alias1 != MAP_FAILED && s2 == p + kV1 && alias2 != MAP_FAILED;
+        if (ok) {
+          memset(s1, 0x22, kV1);
+          memset(p + 512 * vm::kPage, 0x66, vm::kPage);  // single touched page inside 16 MiB VMA 2
+          memobj::bump_maps_gen();
+          struct rusage ru_before{}, ru_after{};
+          getrusage(RUSAGE_THREAD, &ru_before);
+          kr = memobj::zero(reinterpret_cast<uint64_t>(p), kTotal);
+          getrusage(RUSAGE_THREAD, &ru_after);
+          minflt_delta = ru_after.ru_minflt - ru_before.ru_minflt;
+
+          std::vector<unsigned char> in(kTotal / 4096);
+          ok &= mincore(p, kTotal, in.data()) == 0;
+          for (size_t i = 0; i < in.size(); ++i) {
+            held_total += in[i] & 1;
+            if (i >= (5 * vm::kPage) / 4096) held_v2_aligned += in[i] & 1;
+          }
+          const auto* a1 = static_cast<const uint8_t*>(alias1);
+          for (size_t i = 0; i < kV1; ++i) wrong += a1[i] != 0;
+          const auto* a2 = static_cast<const uint8_t*>(alias2);
+          for (size_t i = 0; i < kV2; ++i) wrong += a2[i] != 0;
+        }
+      }
+      // At most the single crossing guest page [4*16KiB, 5*16KiB) stays resident; the entire
+      // aligned VMA 2 tail [5*16KiB, 16MiB) is reclaimed via MADV_REMOVE with 0 held pages.
+      check(ok && kr == 0 && minflt_delta < 64 && held_total <= vm::kPage / 4096 &&
+                held_v2_aligned == 0 && wrong == 0,
+            "Stage 5 BUG-2: adjacent 4K-unaligned /dev/zero VMAs use MADV_REMOVE without faulting");
+      if (alias1 != MAP_FAILED) munmap(alias1, kV1);
+      if (alias2 != MAP_FAILED) munmap(alias2, kV2);
+      if (raw != MAP_FAILED) munmap(raw, kTotal + vm::kPage);
+    }
+  }
+
   cleanup_dir(path::g_shm_dir);
   if (rmdir(root) != 0) fatal("rmdir %s failed", root);
   printf("memobjtest: %d passed, %d failed\n", g_pass, g_fail);

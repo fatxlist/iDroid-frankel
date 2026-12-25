@@ -1294,25 +1294,43 @@ int zero_refused_at(uint64_t addr) {
 // Shared anonymous memory (MAP_JIT's too) gives its pages back and reads as zeroes through every
 // mapping of it. WebKit asks that of its whole 512 MB of JIT memory as it starts: written over,
 // all of it would stay in memory. Not for a memfd, whose pages the GPU's host may hold.
-bool give_back_shared(uint64_t lo, uint64_t hi, const char* path) {
+bool give_back_shared(uint64_t lo, uint64_t hi, int prot, const char* path) {
+  if (!(prot & PROT_WRITE) || lo >= hi || ((lo | hi) & (kHostPage - 1))) return false;
   while (*path == ' ') ++path;
-  if (strncmp(path, "/dev/zero", 9)) return false;
-  for (uint64_t at = lo; at < hi; at += kHostPage)
-    if (!can_store(at)) return false;
+  if (strncmp(path, "/dev/zero", 9) || (path[9] != '\0' && path[9] != ' ')) return false;
   return madvise(reinterpret_cast<void*>(lo), hi - lo, MADV_REMOVE) == 0;
 }
 
 // zero() for the writable pages [lo, hi) of whatever mappings are there, in order: each is
 // written over, up to the first that is not to be zeroed.
-int zero_mappings(uint64_t lo, uint64_t hi) {
+int zero_mappings(uint64_t* lo_io, uint64_t hi) {
   static const uint8_t zeroes[vm::kPage] = {};
-  uint64_t at = lo;
+  uint64_t at = *lo_io;
+  const uint64_t start = at;
   int kr = kKernInvalidAddress;
-  visit_maps(lo, [&](uint64_t map_lo, uint64_t map_hi, uint64_t, int prot, bool shared, const char* path) {
-    kr = map_lo > at ? kKernInvalidAddress : zero_refusal(at, prot, shared, path);
+  bool handoff_private = false;
+  visit_maps(at, [&](uint64_t map_lo, uint64_t map_hi, uint64_t, int prot, bool shared, const char* path) {
+    if (map_lo > at) {
+      kr = kKernInvalidAddress;
+      return false;
+    }
+    kr = zero_refusal(at, prot, shared, path);
+    if (kr) return false;
+    const char* p = path;
+    while (*p == ' ') ++p;
+    const bool is_private_anon = at > start && !shared && (*p == '\0' || *p == '[');
     const uint64_t end = std::min(map_hi, hi);
-    if (!kr && shared && give_back_shared(at, end, path)) at = end;
+    const uint64_t aligned_end = end & ~(kHostPage - 1);
     while (!kr && at < end) {
+      if (!(at & (vm::kPage - 1)) && is_private_anon) {
+        handoff_private = true;
+        return false;
+      }
+      if (shared && !(at & (kHostPage - 1)) && aligned_end > at &&
+          give_back_shared(at, aligned_end, prot, path)) {
+        at = aligned_end;
+        if (at == end) break;
+      }
       const uint64_t n = std::min(vm::round_down(at) + vm::kPage, end) - at;
       // All of the guest page or none of it: what it maps may end inside.
       for (uint64_t o = 0; !kr && o < n; o += kHostPage)
@@ -1322,6 +1340,8 @@ int zero_mappings(uint64_t lo, uint64_t hi) {
     }
     return !kr && at < hi;
   });
+  *lo_io = at;
+  if (handoff_private) return 0;
   if (!kr && at < hi) return kKernInvalidAddress;
   return kr;
 }
@@ -2190,15 +2210,40 @@ int zero(uint64_t addr, uint64_t size) {
   constexpr uint64_t kStep = 256 * vm::kPage;
   const uint64_t end = addr + size;
   for (uint64_t at = addr; at < end;) {
+    const uint64_t copy_all = unwritten_copy(at, end);
+    if (at == copy_all) return kKernNoAccess;
     const uint64_t stop = std::min(end, at + kStep);
-    const uint64_t copy = unwritten_copy(at, stop);
+    const uint64_t copy = std::min(copy_all, stop);
     uint64_t good = at;
-    while (good < copy && can_store(good)) good += vm::kPage;
+    // Probe one guest page for ranges >= 4 pages so MAP_SHARED /dev/zero is handled via
+    // MADV_REMOVE before faulting a full 4 MiB step; small MAP_PRIVATE calls avoid extra madvise.
+    if (copy - at >= 4 * vm::kPage) {
+      if (!can_store(at)) return zero_refused_at(at);
+      // Strict short-circuit ||: never call MADV_DONTNEED when MADV_FREE fails (e.g. files).
+      if (madvise(reinterpret_cast<void*>(at), vm::kPage, MADV_FREE) != 0 ||
+          madvise(reinterpret_cast<void*>(at), vm::kPage, MADV_DONTNEED) != 0) {
+        if (int kr = zero_mappings(&at, copy_all)) return kr;
+        continue;
+      }
+      at += vm::kPage;
+      good = at;
+    }
+    while (good + vm::kPage <= copy && can_store(good)) good += vm::kPage;
     // Private anonymous memory gives its pages back and reads as zeroes. The host refuses
     // MADV_FREE on any other, changing nothing of it: what that is decides.
     if (good > at && (madvise(reinterpret_cast<void*>(at), good - at, MADV_FREE) != 0 ||
-                      madvise(reinterpret_cast<void*>(at), good - at, MADV_DONTNEED) != 0))
-      if (int kr = zero_mappings(at, good)) return kr;
+                      madvise(reinterpret_cast<void*>(at), good - at, MADV_DONTNEED) != 0)) {
+      uint64_t cur = at;
+      if (int kr = zero_mappings(&cur, good)) return kr;
+      at = cur;
+      if (at < good) continue;  // handoff_private handed control back at a private anon VMA
+    }
+    if (good < copy && copy - good < vm::kPage) {
+      if (int kr = zero_mappings(&good, copy)) return kr;
+      at = good;
+      if (at < stop) return at == copy ? kKernNoAccess : 0;
+      continue;
+    }
     if (good < stop) return good == copy ? kKernNoAccess : zero_refused_at(good);
     at = good;
   }
