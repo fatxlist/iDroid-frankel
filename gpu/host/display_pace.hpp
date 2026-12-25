@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <mutex>
@@ -20,6 +21,89 @@
 #include <vector>
 
 #include "../../kernel/display_link.h"
+
+// Tracks presents posted to the graphics pipeline whose AImageReader buffers have
+// not yet been acquired (or confirmed refused/timed out). Guarded by caller lock.
+class PendingPresents {
+ public:
+  static constexpr size_t kMaxEntries = 16;
+
+  void posted(uint32_t swap) {
+    if (entries_.size() == kMaxEntries) {
+      if (!entries_.front().timed_out && active_ > 0) --active_;
+      entries_.pop_front();
+    }
+    entries_.push_back({swap, false, false});
+    ++active_;
+  }
+
+  void refused(uint32_t swap) {
+    for (size_t i = entries_.size(); i-- > 0;) {
+      if (swap != 0 ? entries_[i].swap == swap
+                    : (!entries_[i].drawn && !entries_[i].timed_out)) {
+        if (!entries_[i].timed_out && active_ > 0) --active_;
+        entries_.erase(entries_.begin() + static_cast<std::ptrdiff_t>(i));
+        return;
+      }
+    }
+  }
+
+  void drawn(uint32_t swap) {
+    for (size_t i = entries_.size(); i-- > 0;) {
+      if (swap != 0 ? entries_[i].swap == swap : !entries_[i].drawn) {
+        if (entries_[i].timed_out) {
+          entries_[i].timed_out = false;
+          ++active_;
+        }
+        entries_[i].drawn = true;
+        while (i > 0 && entries_.front().timed_out) {
+          entries_.pop_front();
+          --i;
+        }
+        return;
+      }
+    }
+  }
+
+  void timed_out(uint32_t swap) {
+    for (size_t i = entries_.size(); i-- > 0;) {
+      if ((swap != 0 ? entries_[i].swap == swap
+                     : (!entries_[i].drawn && !entries_[i].timed_out)) &&
+          !entries_[i].drawn) {
+        if (!entries_[i].timed_out) {
+          entries_[i].timed_out = true;
+          if (active_ > 0) --active_;
+        }
+        return;
+      }
+    }
+  }
+
+  void acquired() {
+    while (!entries_.empty() && entries_.front().timed_out) entries_.pop_front();
+    if (entries_.empty()) return;
+    if (active_ > 0) --active_;
+    entries_.pop_front();
+  }
+
+  void clear() {
+    entries_.clear();
+    active_ = 0;
+  }
+
+  size_t active() const { return active_; }
+  size_t size() const { return entries_.size(); }
+
+ private:
+  struct Entry {
+    uint32_t swap = 0;
+    bool drawn = false;
+    bool timed_out = false;
+  };
+
+  std::deque<Entry> entries_;
+  size_t active_ = 0;
+};
 
 class DisplayPace {
  public:
@@ -71,9 +155,32 @@ class DisplayPace {
     if (wake) changed_.notify_all();
   }
 
+  void set_max_inflight(size_t max_inflight) {
+    bool wake = false;
+    {
+      std::lock_guard<std::mutex> hold(lock_);
+      if (max_inflight_ == max_inflight) return;
+      max_inflight_ = max_inflight;
+      wake = true;
+    }
+    if (wake) changed_.notify_all();
+  }
+
+  void set_inflight(size_t inflight) {
+    bool wake = false;
+    {
+      std::lock_guard<std::mutex> hold(lock_);
+      if (inflight_ == inflight) return;
+      inflight_ = inflight;
+      wake = !pending_.empty() && (max_inflight_ == 0 || inflight_ < max_inflight_);
+    }
+    if (wake) changed_.notify_all();
+  }
+
   // Schedules a swap surface release when the panel is throttled below the guest
-  // rate. Returns true if queued for paced asynchronous release (the caller skips
-  // its immediate signal), or false if the caller should signal immediately.
+  // rate or in-flight presents reach max_inflight_. Returns true if queued for
+  // asynchronous release (the caller skips its immediate signal), or false if the
+  // caller should signal immediately.
   // Before returning false, guarantees all earlier queued or in-flight releases
   // have finished so shared-event values are never posted out of order.
   // When `admit_fn_` is set, verifies admission under lock_ (serialized with
@@ -85,31 +192,65 @@ class DisplayPace {
       changed_.wait(hold, [this, name] { return !name_in_flight_locked(name); });
       return false;
     }
-    if (stop_ || guest_ns <= 0 || !release_fn_ || !active_ ||
-        !is_throttled(guest_ns, live_period_ns_)) {
+    for (;;) {
+      if (stop_ || !release_fn_ || !active_) {
+        last_release_ = {};
+        flush_all_locked(hold);
+        return false;
+      }
+      const bool throttled = guest_ns > 0 && is_throttled(guest_ns, live_period_ns_);
+      const bool backpressured = max_inflight_ > 0 && inflight_ >= max_inflight_;
+      if (throttled || backpressured) break;
       last_release_ = {};
-      flush_all_locked(hold);
+      if (in_flight_ == 0 && pending_.empty()) return false;
+      if (in_flight_ > 0) {
+        changed_.wait(hold, [this] { return in_flight_ == 0; });
+        continue;
+      }
+      std::vector<Item> all(pending_.begin(), pending_.end());
+      pending_.clear();
+      emit_locked(hold, all);
+    }
+    if (closing_.count(name)) {
+      changed_.wait(hold, [this, name] { return !name_in_flight_locked(name); });
       return false;
     }
     if (admit_fn_ && !admit_fn_(release_ctx_, name)) {
       changed_.wait(hold, [this, name] { return !name_in_flight_locked(name); });
       return false;
     }
-    const auto now = Clock::now();
-    const auto period = std::chrono::nanoseconds(live_period_ns_);
-    if (pending_.empty() &&
-        (last_release_ == Clock::time_point{} || now - last_release_ >= period)) {
-      // Wait for any in-flight release callback so caller's immediate signal stays FIFO.
-      changed_.wait(hold, [this] { return in_flight_ == 0; });
-      if (closing_.count(name) || (admit_fn_ && !admit_fn_(release_ctx_, name))) return false;
-      if (pending_.empty()) {
-        const auto after = Clock::now();
-        if (last_release_ == Clock::time_point{} || after - last_release_ >= period * 2) {
-          last_release_ = after;
-        } else {
-          last_release_ += period;
+    const bool throttled = guest_ns > 0 && is_throttled(guest_ns, live_period_ns_);
+    const bool backpressured = max_inflight_ > 0 && inflight_ >= max_inflight_;
+    if (!backpressured && throttled && pending_.empty()) {
+      const auto now = Clock::now();
+      const auto period = std::chrono::nanoseconds(live_period_ns_);
+      if (last_release_ == Clock::time_point{} || now - last_release_ >= period) {
+        // Wait for any in-flight release callback so caller's immediate signal stays FIFO.
+        changed_.wait(hold, [this] { return in_flight_ == 0; });
+        if (closing_.count(name) || (admit_fn_ && !admit_fn_(release_ctx_, name))) {
+          return false;
         }
-        return false;
+        if (stop_ || !active_) {
+          last_release_ = {};
+          flush_all_locked(hold);
+          return false;
+        }
+        const bool still_backpressured = max_inflight_ > 0 && inflight_ >= max_inflight_;
+        if (!still_backpressured && pending_.empty()) {
+          if (!is_throttled(guest_ns, live_period_ns_)) {
+            last_release_ = {};
+            return false;
+          }
+          const auto after = Clock::now();
+          const auto after_period = std::chrono::nanoseconds(live_period_ns_);
+          if (last_release_ == Clock::time_point{} ||
+              after - last_release_ >= after_period * 2) {
+            last_release_ = after;
+          } else {
+            last_release_ += after_period;
+          }
+          return false;
+        }
       }
     }
     pending_.push_back({guest_ns, name, value});
@@ -216,16 +357,37 @@ class DisplayPace {
       // Wait for in_flight_ == 0 even during shutdown so a concurrent begin_unname
       // callback can reacquire lock_ and finish instead of spinning on stop_.
       changed_.wait(hold, [this] {
-        return (stop_ && pending_.empty()) || (!pending_.empty() && in_flight_ == 0);
+        if (stop_ && pending_.empty()) return true;
+        if (pending_.empty() || in_flight_ != 0) return false;
+        if (stop_ || !active_) return true;
+        return max_inflight_ == 0 || inflight_ < max_inflight_;
       });
       if (stop_ && pending_.empty()) return;
 
-      const Item front = pending_.front();
-      if (stop_ || !active_ || !is_throttled(front.guest_ns, live_period_ns_)) {
+      if (stop_ || !active_) {
         last_release_ = {};
         std::vector<Item> all(pending_.begin(), pending_.end());
         pending_.clear();
         emit_locked(hold, all);
+        continue;
+      }
+
+      if (max_inflight_ > 0 && inflight_ >= max_inflight_) {
+        continue;
+      }
+
+      const Item front = pending_.front();
+      if (!is_throttled(front.guest_ns, live_period_ns_)) {
+        last_release_ = {};
+        if (max_inflight_ == 0) {
+          std::vector<Item> all(pending_.begin(), pending_.end());
+          pending_.clear();
+          emit_locked(hold, all);
+        } else {
+          pending_.pop_front();
+          std::vector<Item> one = {front};
+          emit_locked(hold, one);
+        }
         continue;
       }
 
@@ -254,6 +416,8 @@ class DisplayPace {
   void* release_ctx_ = nullptr;
   AdmitFn admit_fn_ = nullptr;
   int64_t live_period_ns_ = 0;
+  size_t max_inflight_ = 0;
+  size_t inflight_ = 0;
   bool active_ = false;
   bool stop_ = false;
   int in_flight_ = 0;
