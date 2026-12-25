@@ -27,17 +27,16 @@ Weather animated backgrounds):
 
 Upstream-Status: Pending
 Signed-off-by: Ádám Hidegkuti <adam.hidegkuti@gmail.com>
-Signed-off-by: fatxlist <140213329+fatxlist@users.noreply.github.com>
 ---
  guest/bundle/src/RgfxPipelineReflection.mm   | 17 ++++++++++++++---
  guest/bundle/src/RgfxPipelineReflectionOf.mm |  5 +++++
  2 files changed, 19 insertions(+), 3 deletions(-)
 
 diff --git a/guest/bundle/src/RgfxPipelineReflection.mm b/guest/bundle/src/RgfxPipelineReflection.mm
-index 0a3f80e79f8836e94ccbbc9ea18f5bd924185dbe..15cbd3990aac91fc36dcf59e593783d708e52101 100644
+index aa82f4ff70e1e0350bd5f748ca2c838412c4d7a1..08c192f711840b8c2d7ffa57113235e64b68a3e4 100644
 --- a/guest/bundle/src/RgfxPipelineReflection.mm
 +++ b/guest/bundle/src/RgfxPipelineReflection.mm
-@@ -957,18 +957,29 @@ struct Maker {
+@@ -958,18 +958,29 @@ id resource(const RgfxAirNode &n, RgfxAirEntryStage stage, id __strong *info, co
  			fail([NSString stringWithFormat:@"a binding of %s was not measured", n.kind.c_str()]);
  			return nil;
  		}
@@ -71,7 +70,7 @@ index 0a3f80e79f8836e94ccbbc9ea18f5bd924185dbe..15cbd3990aac91fc36dcf59e593783d7
  			return nil;
  		}
 diff --git a/guest/bundle/src/RgfxPipelineReflectionOf.mm b/guest/bundle/src/RgfxPipelineReflectionOf.mm
-index ca097473c554cecac25bf5f46a8f664e6892d21c..18f1818d8a0a14271443e305d89c0d22f6565bbc 100644
+index aa9e1dcd6dd2e561a061e5504993f134ae649e4b..b34810812e486db2fef1092d4f8391b1f6a84ffa 100644
 --- a/guest/bundle/src/RgfxPipelineReflectionOf.mm
 +++ b/guest/bundle/src/RgfxPipelineReflectionOf.mm
 @@ -5,6 +5,7 @@
@@ -82,10 +81,10 @@ index ca097473c554cecac25bf5f46a8f664e6892d21c..18f1818d8a0a14271443e305d89c0d22
  #import "RgfxFunction.h"
  #import "RgfxGLFunction.h"
  #import "RgfxLibrary.h"
-@@ -111,6 +112,10 @@ bool RgfxStageReflectionOf(id<MTLFunction> function, NSString *prefix, const std
- 	if (!RgfxStageReflectionOfEntry(*module, entry, values.data(), static_cast<uint32_t>(values.size()), prefix,
- 	                                buffers, out, why, rgfxAppleGPU(f.device), [f rgfxUnspecialised]))
+@@ -119,6 +120,10 @@ bool RgfxStageReflectionOf(id<MTLFunction> function, NSString *prefix, const std
  		return false;
+ 	if (out.leftOut != nil && firstTime(out.leftOut))
+ 		rgfxLogLine(@"RGFX: function %@: a reflection of all but one built-in (%@)", f.name, out.leftOut);
 +	for (id<MTLBinding> binding in out.bindings) {
 +		if (binding.type == MTLBindingTypeBuffer)
 +			RgfxNoteArgumentBinding(binding, f);

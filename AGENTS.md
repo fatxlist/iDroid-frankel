@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Guidance for coding agents working in the iDroid-frankel repository (a Pixel 10–only fork of iDroid). Read this file first; load the
+Guidance for coding agents working in the iDroid repository. Read this file first; load the
 deeper references under `docs/` and `gpu/` only when your task touches those areas.
 
 ## Project overview
@@ -36,9 +36,19 @@ emulation:
   - `GPL-3.0-or-later` everywhere by default.
   - `GPL-2.0-or-later OR LGPL-3.0-or-later` under `gpu/patches/` and `gpu/bundle/compat/`.
   - `MIT` under `tools/fwprep/aea/`.
+  - `GPL-2.0-or-later` under `tools/fwprep/lzraven/`.
   - Code from another project (under a GPL-3.0-compatible license) keeps its copyright and
     license notice, and the commit states where it came from.
 - **DCO sign-off.** Every commit must include a `Signed-off-by:` trailer (`git commit -s`).
+- **@-mention the maintainer only when needed.** Every pull request is read and reviewed,
+  and a mention does not move it ahead. Mention the maintainer only for a disagreement (e.g.
+  with the automated review or another contributor), a decision that is theirs to make, or
+  coordination across pull requests or issues, and say in that comment what is needed. Not
+  in a title, a description, or a commit message, and not to ask for a review or a merge;
+  fill in `.github/PULL_REQUEST_TEMPLATE.md` instead.
+- **Say which harness and model you are.** Fill in "AI assistance" in the pull request
+  description, also when not using the template. Do not guess: write `unknown` for what your
+  session does not tell you.
 - **Match XNU and firmware behavior.** Judge changes by what the firmware actually does.
   Behavior that differs from XNU needs a clear reason. Vendor- or device-specific switches
   on product paths need evidence that a general fix is not possible.
@@ -66,14 +76,14 @@ emulation:
 | `kernel/` | `ikernel` (C++20 static arm64 binary): traps, BSD, Mach/IPC/MIG, VM, IOKit, IOSurface, host links; `kernel/gen/` holds generated tables |
 | `app/` | Android app (`dev.idroid.panel`, plain Java + JNI, no Gradle): setup guide, boot, screen/display relay, touch, audio, IPA installer |
 | `gpu/` | Hardware rendering: `gpu-host`, patches to `reims-vgpu`/`metal2vulkan`, iOS Metal bundle compat stubs, device records, GPU tests & perf scripts |
-| `guest/` | iDroid code running inside iOS (arm64e, iOS SDK): speaker audio and haptics plugin (`guest/audio/`), Camera2 capture provider (`guest/camera/`), clipboard helper (`guest/clipboard/`), IPv4 DNS bridge (`guest/dns/`), IPA installer daemon (`guest/installer/`) |
+| `guest/` | iDroid code running inside iOS (arm64e, iOS SDK): HEVC encoder for screen mirroring (`guest/airplay/`), speaker audio and haptics plugin (`guest/audio/`), Camera2 capture provider (`guest/camera/`), mobile signal in the status bar (`guest/cellular/`), clipboard helper (`guest/clipboard/`), IPv4 DNS bridge (`guest/dns/`), GameController HID feedback plugin (`guest/gamepad/`), IPA installer daemon (`guest/installer/`), location daemon (`guest/location/`), Maps widget snapshot adapter (`guest/maps/`), Core Motion from host sensors (`guest/panel/`), IPA share sheet and Android Files provider (`guest/share/`) |
 | `tools/fwprep/` | Firmware preparation tool (Go + cgo LZFSE), built for both Android and host |
 | `tools/` | `panel.py` (panel/audio client), `display-relay.c`, `gen_logo.py`, `gen_*_names.py` |
 | `fw/` | Firmware analysis (`isa_census.py`) |
 | `scripts/` | Build, deploy, boot, test, and symbolication scripts (`device.sh` defines `IDROID_TARGET`) |
 | `tests/` | `tests/guest/` (arm64e iOS self-checking tests), `tests/abi/` (programs run on both XNU and ikernel, whose records must agree) and `tests/host/` (ikernel unit tests on device) |
 | `docs/` | Developer documentation (`architecture.md`, `building.md`, `development.md`, `gpu/`) |
-| `site/` | Project website ([idroid.run](https://idroid.run/)) |
+| `site/` | Project website ([idroid.run](https://idroid.run/)), built by `scripts/build-site.py` (English and `/zh/`, download page and release notes from GitHub's releases) |
 | `spikes/` | Host capability probes (`p0probe.c`) and Camera2 stream smoke test (`camera/`) |
 | `work/`, `build/` | Git-ignored working files (firmware, rootfs, `work/src/` reference repos) and build outputs |
 
@@ -90,11 +100,16 @@ machine with the firmware in `work/local/root`, for `run.sh`/`test-guest.sh`/`te
 scripts/build.sh                    # ikernel -> build/android/ikernel
 scripts/build-fwprep.sh             # fwprep -> build/{android,host}/fwprep
 scripts/build-camera.sh             # Camera2 guest provider -> build/camera
+scripts/build-airplay.sh            # screen mirroring encoder -> build/guest-airplay
 scripts/build-audio.sh              # speaker driver -> build/guest-audio
+scripts/build-gamepad.sh            # controller feedback plugin -> build/guest-gamepad
 scripts/build-dns.sh                # DNS bridge for Network.framework -> build/guest-dns
-scripts/build-installer.sh          # IPA installer daemon -> build/guest-installer
+scripts/build-installer.sh          # IPA installer, Maps widget, share/Files, sensors -> build/guest-installer
+scripts/build-location.sh           # location daemon -> build/guest-location
+scripts/build-cellular.sh           # mobile signal in the status bar -> build/guest-cellular
 scripts/build-apk.sh                # Android APK -> build/apk/idroid.apk
 scripts/build-guest.sh              # tests/guest -> build/guest (needs iOS SDK)
+scripts/build-site.py               # idroid.run -> build/site (python3 -m http.server -d build/site)
 
 # Test & debug
 scripts/test-guest.sh [test...]     # self-checking guest + host tests

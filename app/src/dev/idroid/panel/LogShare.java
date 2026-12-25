@@ -6,12 +6,15 @@ import android.app.Activity;
 import android.content.ClipData;
 import android.content.Context;
 import android.content.Intent;
+import android.os.Build;
+import android.os.PowerManager;
 
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.RandomAccessFile;
+import java.nio.file.attribute.FileTime;
 import java.text.SimpleDateFormat;
 import java.util.Arrays;
 import java.util.Date;
@@ -29,8 +32,8 @@ import java.util.zip.ZipOutputStream;
 final class LogShare {
     private static final long LOG_TAIL = 16L << 20, LOGCAT_TAIL = 4L << 20, CRASH_TAIL = 1L << 20;
     private static final int CRASH_REPORTS = 30;
-    private static final String[] LOGS = {"ikernel.log", "gpu-host.log", "gpu-host.previous.log", "gpu-host.lost.log", "gpu-probe.log", "fwprep.log", "fwprep-job.log", "fwprep-camera.log", "fwprep-registry.log", "fwprep-locale.log", "root/private/var/tmp/sapd.log", "root/private/var/tmp/hakios.log"};
-    private static final String[] SETTINGS = {"ikernel.args", "ikernel.run", "gpu-host.args", "display-mode"};
+    private static final String[] LOGS = {"ikernel.log", "gpu-host.log", "gpu-probe.log", "fwprep.log", "fwprep-job.log", "fwprep-registry.log"};
+    private static final String[] SETTINGS = {"ikernel.args", "ikernel.run", "gpu-host.args"};
     private static final String[] CRASH_DIRS = {
         "root/private/var/mobile/Library/Logs/CrashReporter", "root/private/var/root/Library/Logs/CrashReporter",
     };
@@ -40,27 +43,32 @@ final class LogShare {
     /** Writes the archive (on a thread of the caller's: it reads megabytes) and returns it. */
     static File collect(Context c) throws IOException {
         return archive(LogProvider.dir(c), out -> {
-            File home = Kernel.home(c);
+            Device guest = Device.current(c);
+            File home = guest.home(c);
             text(out, "device.txt", "Collected " + new Date() + "\n\n" + SettingsActivity.device(c)
+                    + ThermalSnapshot.describe(new File("/sys"), thermalStatus(c)) + "\n"
                     + "- Saved IPv4 default route: " + NetworkSummary.ipv4(new File(home, "network-v4"))
-                    + "\n- Refresh mode selected: " + Gpu.RefreshMode.current(c)
-                    + "\n- CPU rendering selected: " + Gpu.cpuChosen(c)
-                    + "\n- Experiments selected: " + java.util.Arrays.toString(java.util.Arrays.stream(Experiment.values())
-                            .filter(option -> option.enabled(home)).toArray())
-                    + "\n- Camera delivery this process: " + CameraLink.deliverySummary()
-                    + "\n- Android network at export: " + NetworkCheck.androidNetwork(c)
-                    + "\n- Last network check: " + NetworkCheck.lastResult(c)
+                    + "\n- GPU driver: " + Gpu.driverSummary(c, home)
+                    + ExitReport.archiveDetail(c, guest.system)
                     + "\n\n" + listing(home));
             for (String name : LOGS) tail(out, name, new File(home, name), LOG_TAIL);
-            for (boolean old : new boolean[]{false, true}) {
-                String trace = GpuJournal.read(home, old);
-                if (!trace.isEmpty()) text(out, old ? "gpu-submit.previous.txt" : "gpu-submit.txt", trace);
-            }
             for (String name : SETTINGS) tail(out, name, new File(home, name), LOG_TAIL);
             tail(out, PREVIOUS, new File(home, PREVIOUS), PREVIOUS_BYTES);
             logcat(out);
             for (String d : CRASH_DIRS) crashReports(out, new File(home, d));
         });
+    }
+
+    private static int thermalStatus(Context c) {
+        if (Build.VERSION.SDK_INT >= 29) {
+            try {
+                PowerManager power = c.getSystemService(PowerManager.class);
+                if (power != null) return power.getCurrentThermalStatus();
+            } catch (RuntimeException ignored) {
+                // Failure of the thermal service must not prevent sharing the logs.
+            }
+        }
+        return -1;
     }
 
     // A small, editable alternative to an archive. No logcat, crash reports or file listing.
@@ -180,12 +188,24 @@ final class LogShare {
         out.closeEntry();
     }
 
+    // A new boot may already have replaced the path. Date the file we actually opened.
+    private static long modified(RandomAccessFile file) {
+        try {
+            return android.system.Os.fstat(file.getFD()).st_mtime * 1000L;
+        } catch (android.system.ErrnoException | IOException ignored) {
+            return 0;
+        }
+    }
+
     /** A file's last bytes, with a line that says what was left out. */
     static void tail(ZipOutputStream out, String name, File f, long max) throws IOException {
         if (!f.isFile()) return;
         try (RandomAccessFile r = new RandomAccessFile(f, "r")) {
             long len = r.length(), from = Math.max(0, len - max);
-            out.putNextEntry(new ZipEntry(name));
+            ZipEntry entry = new ZipEntry(name);
+            long time = modified(r);
+            if (time > 0) entry.setLastModifiedTime(FileTime.fromMillis(time));
+            out.putNextEntry(entry);
             if (from > 0) out.write(("[the first " + from + " of " + len + " bytes are left out]\n").getBytes("UTF-8"));
             // A boot can truncate the file and a running guest can keep appending.
             // Stop at EOF or the original end. Include the preceding byte in the scan
@@ -214,16 +234,12 @@ final class LogShare {
     // ProcessBuilder truncates ikernel.log even if the user only reopens the app to
     // share a failure. Keep one bounded tail per device, never a growing log history.
     static void beforeBoot(File home) {
-        keepTail(home, "ikernel.log", PREVIOUS, PREVIOUS_BYTES);
-    }
-
-    /** Keeps the last bytes of a log, in whole lines, under another name. */
-    static void keepTail(File home, String log, String as, int bytes) {
-        File previous = new File(home, as);
+        File previous = new File(home, PREVIOUS);
         File tmp = null;
-        try (RandomAccessFile in = new RandomAccessFile(new File(home, log), "r")) {
+        try (RandomAccessFile in = new RandomAccessFile(new File(home, "ikernel.log"), "r")) {
+            long time = modified(in);
             long end = in.length();
-            long start = Math.max(0, end - bytes);
+            long start = Math.max(0, end - PREVIOUS_BYTES);
             in.seek(start == 0 ? 0 : start - 1);
             int preceding = start == 0 ? '\n' : in.read();
             byte[] data = new byte[(int) (end - start)];
@@ -240,6 +256,8 @@ final class LogShare {
             try (FileOutputStream out = new FileOutputStream(tmp)) {
                 out.write(data, offset, data.length - offset);
             }
+            // Copying the tail on restart should not date the old failure to this boot.
+            if (time > 0) tmp.setLastModified(time);
             if (!tmp.renameTo(previous)) previous.delete();
             else tmp = null;
         } catch (IOException ignored) {

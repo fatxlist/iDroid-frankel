@@ -10,14 +10,7 @@
 // (kOpen), the others join it (kAttach). The client lives until one of its connections ends,
 // which is the process's close of it, or its death.
 #pragma once
-#include <atomic>
-#include <climits>
 #include <cstdint>
-#include <cstring>
-#include <linux/futex.h>
-#include <sys/syscall.h>
-#include <time.h>
-#include <unistd.h>
 
 namespace idroid::gpulink {
 
@@ -84,7 +77,8 @@ enum Op : uint32_t {
   // in the surface RAM and in[7] their length, both whole 16 KiB pages.
   //
   // The surface RAM: out[0] its size in bytes, the file as SCM_RIGHTS. kIOReturnUnsupported
-  // where the device uses no surface in place. Of no client.
+  // where the device uses no surface in place. An optional out[1] advertises kSurfacePoll.
+  // Of no client.
   kSurfaceRam = 12,
   // A CPU's lock of the surface in[0] (an IOSurface's id), in[1] nonzero for one that only
   // reads: returns once the surface's pages hold what the GPU drew, and has the GPU read them
@@ -96,8 +90,14 @@ enum Op : uint32_t {
 
   // One wait, one present and one release, in order. in[0..2] as kPresent,
   // in[3..5] as kEventWait and in[6..7] as kEventSignal; in[8..9], where given, as
-  // kPresent's in[3..4]. out[0] is SwapResult.
-  // An older host returns kIOReturnUnsupported before touching any event.
+  // kPresent's in[3..4]. out[0] is SwapResult. A host whose
+  // device orders the window's copy after the frame on the GPU (it shows a present once the
+  // surface's writers and the command buffer that signals the event are submitted) posts the
+  // present with the event instead of waiting for it, and waits for it only where the device
+  // declines the picture, before the panel link reads the pages.
+  // An older host returns kIOReturnUnsupported before touching any event. One from before
+  // in[8..9] takes eight scalars and no other count: it answers ten kIOReturnBadArgument, also
+  // before touching any event, and is asked again with eight (ask_swap).
   kSwap = 15,
   // The swaps the screen has shown, which a phone's framebuffer driver tells the compositor of
   // (its frame info, kernel/iokit.cpp): returns once the app that shows the display's pictures
@@ -108,45 +108,92 @@ enum Op : uint32_t {
   // picture (nanoseconds, 0 where it is not known). A swap is told of once, to whoever asks
   // first; one whose picture never reached the glass, never. kIOReturnUnsupported where nothing
   // shows the host's pictures. Of no client.
+  // Optional in[1] = 1 asks for four scalars per swap (at most three swaps).
+  // Fourth: period in ns in high 32 bits and signed deadline slack in ns in low
+  // 32 bits. Zero if unavailable. Old hosts still reply with three per swap.
+  // in[1] = 2 (transit) or 3 (transit and timeline) asks for a fifth
+  // scalar. Its high 32 bits are send-to-glass ns, low 32 bits are
+  // send-to-ready ns. Missing measurements are zero.
   kShown = 16,
 
   // The calling process's thread in[0] (a host thread id) carries iOS's frames: the
-  // compositor's render thread, or the main thread of a process spawned as an app. The host
-  // puts it under the frame's performance hint with the threads of its own that carry the frame
-  // (gpu/host/frame_hint.hpp). kIOReturnBadArgument where the thread is not the caller's. Of no
-  // client.
+  // compositor's render thread, or the main thread of a process spawned as an app. in[1] is 1
+  // for the first, the thread that gives the compositor's swaps, and 0 or absent for an app's.
+  // The host puts it under the frame's performance hint with the threads of its own that carry
+  // the frame, the compositor's before the apps' where the hint takes fewer threads than there
+  // are (gpu/host/frame_hint.hpp). kIOReturnBadArgument where the thread is not the caller's.
+  // Of no client.
   kFrameThread = 17,
 
-  // Upgrade this SOCK_SEQPACKET connection to a shared-memory futex channel (ShmChannel):
-  // out[0] = sizeof(ShmChannel), with the memfd passed via SCM_RIGHTS. After a successful
-  // reply, all subsequent requests on this connection run lock-free over the shared mapping.
-  // Returns kIOReturnUnsupported on older hosts.
-  kShmChannel = 18,
+  // For a host advertising kSurfacePolling, one IOSurfaceID per input, after the last
+  // guest reference. Bit i in out[0] means no block still names in[i]'s pages. Neither
+  // the guest nor the host waits for other blocks to go away. Of no client.
+  kSurfacePoll = 18,
+  // After an interrupted surface registration, in[0] is the client that
+  // submitted it. Echo its id only after teardown has finished. A surface
+  // poll on another connection is insufficient while that call can still run.
+  kSurfaceClientGone = 19,
+  // A CPU published surface in[0] while still writing it. Invalidate a clean
+  // device copy only; this is not a lock or a request for the GPU's pixels.
+  kSurfacePublish = 20,
 };
-inline constexpr uint32_t kShownMax = 5;
+inline constexpr unsigned kSurfacePolling = 1u;
+inline constexpr unsigned kTimeline = 1u, kTransit = 2u;
+inline constexpr unsigned kShownMax = (kScalars - 1) / 3;
+inline constexpr unsigned shown_stride(unsigned feedback) {
+  return (feedback & kTransit) ? 5 : (feedback & kTimeline) ? 4 : 3;
+}
+
+struct Shown {
+  uint32_t swap;
+  uint64_t glass_ns, lead_ns;
+  uint64_t budget = 0;    // timeline period and signed slack
+  uint64_t delivery = 0;  // send-to-glass and send-to-ready
+};
 
 enum class SwapResult : uint64_t {
   Separate,    // use the three individual requests
-  WaitFailed,  // the render wait failed
+  WaitFailed,  // only the wait was attempted
   Panel,       // waited, host declined the picture
   Held,        // host still needs the surface
   Copied,      // caller must send the release
   Released,    // host sent the release after copying
+  Unconfirmed, // local only: the host may have released the source already
 };
+
+// A reply can be lost after release. Neither a missing nor an invalid
+// result authorizes a read of the source by the panel.
+inline SwapResult swap_reply(bool answered, uint64_t out) {
+  if (!answered || !out || out > static_cast<uint64_t>(SwapResult::Released))
+    return SwapResult::Unconfirmed;
+  return static_cast<SwapResult>(out);
+}
 
 // The host may release a surface only once the window has its own copy.
 template <class Wait, class Present, class Signal>
-SwapResult run_swap(Wait wait, Present present, Signal signal, bool ordered_copy = false) {
-  // A device that queues the copy behind all writers supplies the ordering itself.
-  // The CPU panel still needs the producer event if the device declines the picture.
-  if (!ordered_copy && !wait()) return SwapResult::WaitFailed;
+SwapResult run_swap(Wait wait, Present present, Signal signal) {
+  if (!wait()) return SwapResult::WaitFailed;
   uint64_t copied = 0;
-  if (!present(&copied)) {
-    if (ordered_copy && !wait()) return SwapResult::WaitFailed;
-    return SwapResult::Panel;
-  }
+  if (!present(&copied)) return SwapResult::Panel;
   if (!copied) return SwapResult::Held;
   return signal() ? SwapResult::Released : SwapResult::Copied;
+}
+
+// A kSwap asked of a host that may be from before the swap's id and time (in[8..9]).
+// `ask(whole)` gives the request, with those two scalars or without, and returns the host's
+// result. That host answers the whole request `refused` (kIOReturnBadArgument) before it touches
+// an event, so the swap is given it once more without them, and `*plain` keeps that this host
+// takes no more: the swaps after it are asked that way at once. Any other result is the swap's
+// and stands: a reply that was lost may follow a present that was done, and nothing is asked
+// twice for it.
+template <class Ask>
+int32_t ask_swap(Ask ask, int32_t refused, bool* plain) {
+  if (*plain) return ask(false);
+  const int32_t result = ask(true);
+  if (result != refused) return result;
+  const int32_t again = ask(false);
+  if (again != refused) *plain = true;
+  return again;
 }
 
 struct Request {
@@ -176,140 +223,21 @@ struct Reply {
   uint64_t out[kScalars];
 };
 
-inline constexpr uint32_t kShmMagic = 0x4d485347u;  // "GSHM"
-inline constexpr uint32_t kShmVersion = 1u;
-inline constexpr uint32_t kShmClosedBit = 1u << 31;
-inline constexpr uint32_t kShmSeqMask = 0x7fffffffu;
-
-struct ShmChannel {
-  alignas(64) uint32_t magic;
-  uint32_t version;
-  alignas(64) std::atomic<uint32_t> req_seq;
-  std::atomic<uint32_t> host_waiting;
-  alignas(64) std::atomic<uint32_t> rep_seq;
-  std::atomic<uint32_t> client_waiting;
-  alignas(64) Request req;
-  Reply rep;
-  uint8_t in_buf[kStructMax];
-  uint8_t out_buf[kStructMax];
-};
-static_assert(std::atomic<uint32_t>::is_always_lock_free);
-
-inline void shm_cpu_relax() {
-#if defined(__aarch64__)
-  asm volatile("yield" ::: "memory");
-#elif defined(__x86_64__)
-  asm volatile("pause" ::: "memory");
-#endif
-}
-
-inline void shm_futex_wait(std::atomic<uint32_t>* addr, uint32_t expected, uint32_t timeout_ms) {
-  timespec ts{};
-  if (timeout_ms > 0) {
-    ts.tv_sec = static_cast<time_t>(timeout_ms / 1000);
-    ts.tv_nsec = static_cast<long>(timeout_ms % 1000) * 1000000L;
+// Infer the returned format from the reply. Older hosts ignore the second
+// input scalar and still return up to five triples per call.
+inline int read_shown(const Reply& rp, Shown* out, int max) {
+  const uint64_t count = rp.out[0];
+  if (!count) return 0;
+  if (count > kShownMax || !rp.scalars_out || rp.scalars_out > kScalars) return -1;
+  const unsigned stride = (rp.scalars_out - 1) / count;
+  if (stride < 3 || stride > 5 || rp.scalars_out != 1 + stride * count) return -1;
+  int n = 0;
+  for (; n < max && n < static_cast<int>(count); ++n) {
+    const auto* row = &rp.out[1 + stride * n];
+    out[n] = {static_cast<uint32_t>(row[0]), row[1], row[2], stride >= 4 ? row[3] : 0,
+              stride == 5 ? row[4] : 0};
   }
-  syscall(SYS_futex, addr, FUTEX_WAIT, expected, timeout_ms ? &ts : nullptr, nullptr, 0);
-}
-
-inline void shm_futex_wake(std::atomic<uint32_t>* addr, int count) {
-  syscall(SYS_futex, addr, FUTEX_WAKE, count, nullptr, nullptr, 0);
-}
-
-inline void shm_init(ShmChannel* ch) {
-  memset(ch, 0, sizeof *ch);
-  ch->magic = kShmMagic;
-  ch->version = kShmVersion;
-  std::atomic_thread_fence(std::memory_order_release);
-}
-
-inline void shm_close(ShmChannel* ch) {
-  ch->req_seq.fetch_or(kShmClosedBit, std::memory_order_seq_cst);
-  shm_futex_wake(&ch->req_seq, INT_MAX);
-  ch->rep_seq.fetch_or(kShmClosedBit, std::memory_order_seq_cst);
-  shm_futex_wake(&ch->rep_seq, INT_MAX);
-}
-
-inline uint32_t shm_next_seq(uint32_t seq) {
-  uint32_t n = (seq + 1) & kShmSeqMask;
-  return n ? n : 1u;
-}
-
-template <class OnBytes>
-inline bool shm_client_exchange(ShmChannel* ch, uint32_t& seq, const Request& rq, const void* struct_in,
-                                Reply& rp, OnBytes on_bytes) {
-  if (rq.struct_in_size > kStructMax) return false;
-  ch->req = rq;
-  if (rq.struct_in_size) memcpy(ch->in_buf, struct_in, rq.struct_in_size);
-  uint32_t expected = seq;
-  const uint32_t next = shm_next_seq(seq);
-  if (!ch->req_seq.compare_exchange_strong(expected, next, std::memory_order_seq_cst,
-                                           std::memory_order_acquire))
-    return false;
-  if (ch->host_waiting.load(std::memory_order_seq_cst)) shm_futex_wake(&ch->req_seq, 1);
-  for (int i = 0; i < 128; ++i) {
-    if (ch->rep_seq.load(std::memory_order_acquire) != seq) break;
-    shm_cpu_relax();
-  }
-  for (;;) {
-    uint32_t cur = ch->rep_seq.load(std::memory_order_acquire);
-    if (cur != seq) {
-      if ((cur & kShmClosedBit) || cur != next) return false;
-      break;
-    }
-    ch->client_waiting.store(1, std::memory_order_seq_cst);
-    cur = ch->rep_seq.load(std::memory_order_seq_cst);
-    if (cur == seq) shm_futex_wait(&ch->rep_seq, cur, 0);
-    ch->client_waiting.store(0, std::memory_order_relaxed);
-  }
-  seq = next;
-  rp = ch->rep;
-  if (rp.scalars_out > kScalars || rp.struct_out_size > kStructMax) {
-    shm_close(ch);
-    return false;
-  }
-  on_bytes(ch->out_buf, rp.struct_out_size);
-  return true;
-}
-
-template <class ShouldStop>
-inline bool shm_host_wait(ShmChannel* ch, uint32_t seen_seq, uint32_t poll_ms, ShouldStop should_stop,
-                          uint32_t* next_seq) {
-  for (int i = 0; i < 256; ++i) {
-    uint32_t cur = ch->req_seq.load(std::memory_order_acquire);
-    if (cur != seen_seq) {
-      if (cur & kShmClosedBit) return false;
-      *next_seq = cur;
-      return true;
-    }
-    shm_cpu_relax();
-  }
-  for (;;) {
-    uint32_t cur = ch->req_seq.load(std::memory_order_acquire);
-    if (cur != seen_seq) {
-      if (cur & kShmClosedBit) return false;
-      *next_seq = cur;
-      return true;
-    }
-    if (should_stop()) return false;
-    ch->host_waiting.store(1, std::memory_order_seq_cst);
-    cur = ch->req_seq.load(std::memory_order_seq_cst);
-    if (cur == seen_seq && !should_stop()) shm_futex_wait(&ch->req_seq, cur, poll_ms);
-    ch->host_waiting.store(0, std::memory_order_relaxed);
-  }
-}
-
-inline bool shm_host_reply(ShmChannel* ch, uint32_t seen_seq, uint32_t next_seq, const Reply& rp,
-                           const void* struct_out, uint32_t struct_out_size) {
-  if (struct_out_size > kStructMax) return false;
-  ch->rep = rp;
-  if (struct_out_size) memcpy(ch->out_buf, struct_out, struct_out_size);
-  uint32_t expected = seen_seq;
-  if (!ch->rep_seq.compare_exchange_strong(expected, next_seq, std::memory_order_seq_cst,
-                                           std::memory_order_acquire))
-    return false;
-  if (ch->client_waiting.load(std::memory_order_seq_cst)) shm_futex_wake(&ch->rep_seq, 1);
-  return true;
+  return n;
 }
 
 }  // namespace idroid::gpulink

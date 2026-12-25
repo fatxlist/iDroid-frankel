@@ -129,7 +129,7 @@ final class InstallHistory {
         if (all.isEmpty()) label(rows, activity.getString(R.string.ipa_none), 15, ui.textPrimary);
         for (InstallJobs.Job j : all) {
             View line = new View(activity);
-            line.setBackgroundColor(0x33ffffff);
+            line.setBackgroundColor(ui.line);
             rows.addView(line, -1, 1);
             LinearLayout item = column();
             item.setPadding(0,dp(10),0,dp(10));
@@ -140,7 +140,7 @@ final class InstallHistory {
             TextView name = label(item, j.name, 16, ui.textPrimary);
             name.setMaxLines(2);
             name.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
-            label(item, activity.getString(stage(j.stage)), 15, color);
+            label(item, device.words(activity.getString(stage(j.stage))).toString(), 15, color);
             String time = j.id.substring(4,6) + "/" + j.id.substring(6,8) + "  " + j.id.substring(9,11)
                     + ":" + j.id.substring(11,13) + ":" + j.id.substring(13,15);
             if (j.bytes > 0) time += "   ·   " + activity.getString(R.string.ipa_unpacked, Setup.bytes(j.bytes));
@@ -174,7 +174,7 @@ final class InstallHistory {
         if (problem != 0) return activity.getString(problem);
         if (s.startsWith("Its Info.plist")) return activity.getString(R.string.ipa_bad_info);
         if (s.startsWith("The IPA file does not have one app")) return activity.getString(R.string.ipa_bad_payload);
-        if (s.startsWith("LaunchServices did not")) return activity.getString(R.string.ipa_register_reason);
+        if (s.startsWith("LaunchServices did not")) return device.words(activity.getString(R.string.ipa_register_reason)).toString();
         if (s.startsWith("Cannot move") || s.startsWith("Cannot preserve"))
             return activity.getString(R.string.ipa_move_reason);
         if (s.startsWith("Installation was interrupted")) return activity.getString(R.string.ipa_interrupted_reason);

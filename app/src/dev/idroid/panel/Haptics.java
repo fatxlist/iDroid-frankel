@@ -4,13 +4,19 @@ package dev.idroid.panel;
 
 import android.content.Context;
 import android.media.AudioAttributes;
+import android.os.Build;
 import android.os.SystemClock;
 import android.os.VibrationEffect;
 import android.os.Vibrator;
 import android.util.Log;
 
-/** Plays iOS's haptic events on the Pixel 10 vibrator motor. */
-@SuppressWarnings("deprecation")
+/**
+ * Plays iOS's haptic events on this device's motor. A tap is a primitive of its strength where
+ * the motor has those (the light one only for a light and sharp tap). Where the motor can vary
+ * its amplitude, prefer its optimized predefined effect to a short pulse of that strength:
+ * a 12 ms pulse on a Xiaomi 14 Pro rang for 39 ms, while its predefined click lasted 15 ms.
+ */
+@SuppressWarnings("deprecation")  // the calls that every Android from 8 on has
 class Haptics implements HapticDetector.Sink {
     static final String TAG = "iDroidHaptic";
     /** iOS's taps up to here are dull ones, above sharp: the middle of its 80 to 300 Hz. */
@@ -30,16 +36,25 @@ class Haptics implements HapticDetector.Sink {
     private long until;      // when the vibration under way ends by itself; 0: none
     private int amplitudeNow;
 
+    /** Try the vendor effects when Android cannot compose a tap at the requested strength. */
     static Haptics of(Context c) {
-        return new Haptics(c);
+        Haptics h = new Haptics(c);
+        if (h.vibrator.hasVibrator() && !h.primitives) {
+            Haptics makers = LinearMotorHaptics.create(c);
+            if (makers == null) makers = RichTapHaptics.create(c);
+            if (makers != null) h = makers;
+        }
+        Log.i(TAG, "played by " + h.getClass().getSimpleName());
+        return h;
     }
 
     Haptics(Context c) {
         vibrator = (Vibrator) c.getSystemService(Context.VIBRATOR_SERVICE);
         amplitude = vibrator.hasAmplitudeControl();
-        primitives = vibrator.areAllPrimitivesSupported(
+        primitives = Build.VERSION.SDK_INT >= 30 && vibrator.areAllPrimitivesSupported(
                 VibrationEffect.Composition.PRIMITIVE_CLICK, VibrationEffect.Composition.PRIMITIVE_TICK);
-        tapSupport = amplitude && !primitives ? vibrator.areEffectsSupported(TAP_EFFECTS) : null;
+        tapSupport = Build.VERSION.SDK_INT >= 30 && amplitude && !primitives
+                ? vibrator.areEffectsSupported(TAP_EFFECTS) : null;
     }
 
     private void play(VibrationEffect e) {
@@ -74,10 +89,12 @@ class Haptics implements HapticDetector.Sink {
                     felt(strength)).compose());
             return;
         }
-        int tap = strength < 0.45f ? 0 : strength < 0.85f ? 1 : 2;
-        if (!amplitude || (tapSupport != null && tapSupport[tap] == Vibrator.VIBRATION_EFFECT_SUPPORT_YES)) {
-            play(VibrationEffect.createPredefined(TAP_EFFECTS[tap]));
-            return;
+        if (Build.VERSION.SDK_INT >= 29) {
+            int tap = strength < 0.45f ? 0 : strength < 0.85f ? 1 : 2;
+            if (!amplitude || (tapSupport != null && tapSupport[tap] == Vibrator.VIBRATION_EFFECT_SUPPORT_YES)) {
+                play(VibrationEffect.createPredefined(TAP_EFFECTS[tap]));
+                return;
+            }
         }
         if (amplitude) {
             play(VibrationEffect.createOneShot(sharp ? 8 : 12, amplitude(strength)));

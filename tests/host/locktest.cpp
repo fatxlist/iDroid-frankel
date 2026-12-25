@@ -7,6 +7,7 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -47,6 +48,18 @@ void logf(const char* fmt, ...) {
   fputc('\n', stderr);
   abort();
 }
+namespace trap {
+bool copy_in(void* dst, uint64_t src, size_t n) {
+  if (!vm::range_in_guest(src, n)) return false;
+  iovec local{dst, n}, remote{reinterpret_cast<void*>(src), n};
+  return process_vm_readv(getpid(), &local, 1, &remote, 1, 0) == static_cast<ssize_t>(n);
+}
+bool copy_out(uint64_t dst, const void* src, size_t n) {
+  if (!vm::range_in_guest(dst, n)) return false;
+  iovec local{const_cast<void*>(src), n}, remote{reinterpret_cast<void*>(dst), n};
+  return process_vm_writev(getpid(), &local, 1, &remote, 1, 0) == static_cast<ssize_t>(n);
+}
+}  // namespace trap
 }  // namespace idroid
 
 using namespace idroid;
@@ -412,17 +425,11 @@ int main() {
     printf("no guest memory at %p: FAILED\n", buf);
     failures++;
   } else {
-    char name[256] = "/tmp/locktestXXXXXX";
+    char name[64] = "/tmp/locktestXXXXXX";
     int fd = mkstemp(name);
     if (fd < 0) {  // a phone's shell has no /tmp
       snprintf(name, sizeof name, "/data/local/tmp/locktestXXXXXX");
       fd = mkstemp(name);
-    }
-    if (fd < 0) {
-      if (const char* tmpdir = getenv("TMPDIR")) {
-        snprintf(name, sizeof name, "%s/locktestXXXXXX", tmpdir);
-        fd = mkstemp(name);
-      }
     }
     DFlock held{10, 20, 0, kWrite, SEEK_SET};
     if (fd < 0 || guest_lock(fd, kSetlk, held).err) {
@@ -448,6 +455,25 @@ int main() {
       }
       check_query("F_GETLK: no lock when nothing holds one", nullptr, fd, kGetlk,
                   DFlock{0, 0, 0, kRead, SEEK_SET}, {kUnlock, 0, 0, 0}, failures);
+      void* bad_page = mmap(reinterpret_cast<void*>(vm::kGuestLo + vm::kPage), vm::kPage, PROT_NONE,
+                            MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+      void* ro_page = mmap(reinterpret_cast<void*>(vm::kGuestLo + 2 * vm::kPage), vm::kPage,
+                           PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+      bool efault_ok = bad_page != MAP_FAILED && ro_page != MAP_FAILED &&
+                       vm::range_in_guest(reinterpret_cast<uint64_t>(bad_page), sizeof(DFlock)) &&
+                       vm::range_in_guest(reinterpret_cast<uint64_t>(ro_page), sizeof(DFlock));
+      if (efault_ok) {
+        DFlock valid_q{0, 0, 0, kRead, SEEK_SET};
+        memcpy(ro_page, &valid_q, sizeof valid_q);
+        efault_ok = mprotect(ro_page, vm::kPage, PROT_READ) == 0 &&
+                    trap::do_fcntl_lock(fd, kSetlk, reinterpret_cast<uint64_t>(bad_page)).err == darwin::EFAULT_ &&
+                    trap::do_fcntl_lock(fd, kGetlk, reinterpret_cast<uint64_t>(bad_page)).err == darwin::EFAULT_ &&
+                    trap::do_fcntl_lock(fd, kGetlk, reinterpret_cast<uint64_t>(ro_page)).err == darwin::EFAULT_;
+      }
+      if (bad_page != MAP_FAILED) munmap(bad_page, vm::kPage);
+      if (ro_page != MAP_FAILED) munmap(ro_page, vm::kPage);
+      printf("F_GETLK/F_SETLK EFAULT on bad/ro guest pages: %s\n", efault_ok ? "ok" : "FAILED");
+      if (!efault_ok) failures++;
       close(ofd);
     }
     if (fd >= 0) {
@@ -502,6 +528,19 @@ int main() {
   s->lock.lock();
   s->lock.unlock();
 
+  // Missing counters must never request a severe pressure scan. Healthy
+  // samples remain independent of extension counts and swap usage.
+  const proc::MemoryPressure prior{80, false};
+  if (!prior.sample(0, 0).incomplete || !prior.sample(100, -1).incomplete ||
+      !prior.sample(100, 101).incomplete || prior.sample(10000, 0).level != 0 ||
+      prior.sample(10000, 599).level != 5 || prior.sample(10000, 600).level != 6 ||
+      prior.sample(10000, 1199).level != 11 || prior.sample(10000, 1200).level != 12 ||
+      prior.sample(10000, 2500).level != 25 || prior.sample(10000, 3499).level != 34 ||
+      prior.sample(10000, 10000).level != 100) {
+    printf("host memory samples: FAILED\n");
+    failures++;
+  }
+
   // 6. Core macOS and iOS daemons are protected from memory-pressure shedding.
   const char* must_protect[] = {
       "/System/Library/PrivateFrameworks/SkyLight.framework/Versions/A/Resources/WindowServer",
@@ -549,6 +588,8 @@ int main() {
   }
   if (proc::is_early_shed_appex(nullptr) ||
       proc::is_early_shed_appex("") ||
+      proc::is_early_shed_appex("/System/Library/ExtensionKit/Extensions/Wallpaper.appex/Contents/MacOS/Wallpaper") ||
+      proc::is_early_shed_appex("/System/Library/ExtensionKit/Extensions/PhotosPosterProvider.appex/PhotosPosterProvider") ||
       proc::is_early_shed_appex("/Applications/iDroidAssistant.app/PlugIns/Share.appex/Share") ||
       proc::is_early_shed_appex("/Applications/iDroidAssistant.app/PlugIns/Folder.appex/Folder") ||
       proc::is_early_shed_appex("/System/Library/Frameworks/WebKit.framework/XPCServices/com.apple.WebKit.WebContent.appex/com.apple.WebKit.WebContent") ||
@@ -556,7 +597,8 @@ int main() {
     printf("is_early_shed_appex(interactive/webkit/app): FAILED (expected false)\n");
     failures++;
   }
-  // ZRAM-aware tier-0 .appex shedding policy:
+  // Early shedding stops at the live extension threshold. Under low memory
+  // the full batch is available even when no extensions were counted.
   auto check_budget = [&](long total, long available, long swap, long free_swap, int live, int want) {
     const int got = proc::shed_budget(total, available, swap, free_swap, live);
     if (got != want) {
@@ -569,6 +611,7 @@ int main() {
   check_budget(16000000, 1600000, 0, 0, 0, 8);
   check_budget(16000000, 960000, 0, 0, 0, 8);  // exactly 6%
   check_budget(16000000, 959999, 0, 0, 0, 16);
+  check_budget(7594836, 1139225, 0, 0, 0, 8);  // 15% on an 8 GB host is below the 1.2 GB floor
   check_budget(15447572, 2317135, 0, 0, 0, 0);
   check_budget(16000000, 3520000, 16000000, 12000001, 17, 0);  // one KiB below 25% swap used
   check_budget(16000000, 3520000, 16000000, 12000000, 17, 1);
@@ -579,42 +622,509 @@ int main() {
   check_budget(16000000, 3520000, 0, 0, 33, 1);
   check_budget(16000000, 3520000, 0, 0, 48, 8);
   check_budget(16000000, 5600000, 16000000, 8000000, 48, 0);  // 35% available
-  // ZRAM-swap-aware non-core daemon shedding on a 12 GB phone:
-  const long mid_total = 11409992;
-  const long mid_14 = (mid_total * 14 + 99) / 100;
-  const long mid_16 = (mid_total * 16 + 99) / 100;
-  const long mid_11 = (mid_total * 11 + 99) / 100;
-  const long swap_tot = 12582908;
-  const long swap_free_60 = swap_tot - (mid_total * 60 + 99) / 100;
-  const long swap_free_40 = swap_tot - (mid_total * 40 + 99) / 100;
-  const long swap_free_20 = swap_tot - (mid_total * 20 + 99) / 100;
-  if (!proc::shed_daemons_for_swap(mid_total, mid_14, swap_tot, swap_free_60) ||
-      proc::shed_budget(mid_total, mid_14, swap_tot, swap_free_60, 5) != 8) {
-    printf("shed_daemons_for_swap(12 GB, 14%% avail, 60%% swap): FAILED\n");
-    failures++;
+  // Levels by host memory: unchanged where it is ample, floored in bytes on an 8 GB phone.
+  {
+    const proc::ShedLevels big = proc::shed_levels(15447572);  // a 16 GB phone
+    const proc::ShedLevels mid = proc::shed_levels(11300000);  // a 12 GB phone
+    if (big.ondemand_pct != 12 || big.interactive_pct != 12 || big.severe_pct != 6 ||
+        mid.ondemand_pct != 12 || mid.interactive_pct != 12 || mid.severe_pct != 6) {
+      printf("shed_levels(16 GB, 12 GB): FAILED (expected the original 12/12/6)\n");
+      failures++;
+    }
+    const proc::ShedLevels small = proc::shed_levels(7594836);  // a Galaxy A56 (8 GB)
+    if (small.ondemand_pct != 17 || small.interactive_pct != 12 || small.severe_pct != 9) {
+      printf("shed_levels(8 GB): FAILED (got %ld/%ld/%ld, expected 17/12/9)\n", small.ondemand_pct,
+             small.interactive_pct, small.severe_pct);
+      failures++;
+    }
+    const proc::ShedLevels tiny = proc::shed_levels(3700000);  // a 4 GB phone
+    if (tiny.ondemand_pct != 34 || tiny.severe_pct != 11) {
+      printf("shed_levels(4 GB): FAILED (got %ld/%ld, expected 34/11: severe stays under 12)\n",
+             tiny.ondemand_pct, tiny.severe_pct);
+      failures++;
+    }
+    // 8 GB at 15% (1.1 GB available): idle widgets go whatever their number, but an
+    // interactive extension in use (a Share sheet confirming an IPA, Files reading an
+    // Android folder) and the WebKit helper of the page in use stay, as on a larger host.
+    const char* widget = "/private/var/containers/Bundle/Application/X/Weather.app/PlugIns/WeatherWidget.appex/WeatherWidget";
+    const char* share = "/private/var/containers/Bundle/Application/X/iDroid.app/PlugIns/Share.appex/Share";
+    const char* folder = "/Applications/Files.app/PlugIns/Folder.appex/Folder";
+    const char* webkit = "/System/Library/ExtensionKit/Extensions/com.apple.WebKit.WebContent.appex/com.apple.WebKit.WebContent";
+    const char* daemon = "/usr/libexec/duetexpertd";
+    const char* settings = "/System/Library/ExtensionKit/Extensions/Wallpaper.appex/Contents/MacOS/Wallpaper";
+    const char* image = "/System/Library/ExtensionKit/Extensions/WallpaperImageExtension.appex/Contents/MacOS/WallpaperImageExtension";
+    const char* aerial = "/System/Library/ExtensionKit/Extensions/WallpaperAerialsExtension.appex/Contents/MacOS/WallpaperAerialsExtension";
+    const char* photosPoster = "/System/Library/ExtensionKit/Extensions/PhotosPosterProvider.appex/PhotosPosterProvider";
+    const char* app = "/Applications/MobileSafari.app/MobileSafari";
+    struct {
+      const char* path;
+      long pct;
+      int want;
+    } cases[] = {
+        {widget, 15, 0}, {share, 15, -1}, {folder, 15, -1}, {webkit, 15, -1}, {daemon, 15, -1},
+        {settings, 33, -1}, {settings, 14, -1}, {settings, 11, 0},
+        {image, 33, -1}, {aerial, 33, -1}, {image, 11, 0}, {aerial, 11, 0},
+        {photosPoster, 33, -1}, {photosPoster, 14, -1}, {photosPoster, 11, 0},
+        {share, 11, 0},  {folder, 11, 0}, {webkit, 11, -1}, {daemon, 11, -1},
+        {webkit, 8, 1},  {daemon, 8, 1},  {app, 8, -1},     {widget, 8, 0},
+    };
+    for (const auto& c : cases) {
+      int got = proc::shed_tier(c.path, c.pct, small);
+      if (got != c.want) {
+        printf("shed_tier(8 GB, %ld%%, %s): FAILED (got %d, expected %d)\n", c.pct, c.path, got, c.want);
+        failures++;
+      }
+    }
+    // Suspended apps: only they, and as much as is missing. On 8 GB with 3.75 GB of swap.
+    if (!proc::may_shed_suspended(app) || proc::may_shed_suspended(share) || proc::may_shed_suspended(daemon) ||
+        proc::may_shed_suspended("/System/Library/CoreServices/SpringBoard.app/SpringBoard") ||
+        proc::may_shed_suspended(nullptr)) {
+      printf("may_shed_suspended: FAILED\n");
+      failures++;
+    }
+    const auto plenty = proc::suspended_need(7504588, 1500000, 3752288, 2000000);
+    const auto low = proc::suspended_need(7504588, 620000, 3752288, 2000000);
+    const auto swap = proc::suspended_need(7504588, 1200000, 3752288, 300000);
+    const auto idle = proc::suspended_need(7504588, 3000000, 3752288, 300000);
+    const auto none = proc::suspended_need(7504588, 1200000, 0, 0);
+    // One app's 200 MB brings the RAM over a quarter: the swap, still as low, asks for no other.
+    const auto near = proc::suspended_need(7504588, 1801101, 3752288, 300000);
+    const auto over = proc::suspended_need(7504588, 1801101 + 204800, 3752288, 300000);
+    if (plenty.ram_kb || plenty.swap_kb || low.ram_kb < 270000 || low.ram_kb > 300000 || low.swap_kb ||
+        swap.ram_kb || swap.swap_kb < 250000 || swap.swap_kb > 270000 || idle.ram_kb || idle.swap_kb ||
+        none.ram_kb || none.swap_kb || near.swap_kb <= 0 || over.ram_kb || over.swap_kb) {
+      printf("suspended_need: FAILED\n");
+      failures++;
+    }
+    // The host's own choice, where it runs out first: never what iOS cannot run without, and a
+    // suspended app before the one in use.
+    const int order[] = {
+        proc::oom_score_adj("/sbin/launchd", false),
+        proc::oom_score_adj(app, false),
+        proc::oom_score_adj(daemon, false),
+        proc::oom_score_adj(widget, false),
+        proc::oom_score_adj(app, true),
+    };
+    bool ordered = order[0] == 0 && order[4] <= 1000 && proc::oom_score_adj("", false) == 0 &&
+                   proc::oom_score_adj("/usr/libexec/backboardd", false) == 0 &&
+                   proc::oom_score_adj(webkit, false) == order[1] &&
+                   proc::oom_score_adj("/System/Library/Frameworks/WebKit.framework/Versions/A/XPCServices/"
+                                       "com.apple.WebKit.GPU.xpc/Contents/MacOS/com.apple.WebKit.GPU",
+                                       false) == order[1];
+    for (size_t i = 1; i < sizeof order / sizeof *order; ++i) ordered &= order[i - 1] < order[i];
+    if (!ordered) {
+      printf("oom_score_adj: FAILED\n");
+      failures++;
+    }
+    // A 16 GB host still keeps WebKit until 6%.
+    if (proc::shed_tier(webkit, 8, big) != -1 || proc::shed_tier(webkit, 5, big) != 1) {
+      printf("shed_tier(16 GB, WebKit at 8%% and 5%%): FAILED\n");
+      failures++;
+    }
+    // ZRAM-swap-aware non-core daemon shedding on a 12 GB phone.
+    const long mid_total = 11409992;
+    const long mid_14 = (mid_total * 14 + 99) / 100;
+    const long mid_16 = (mid_total * 16 + 99) / 100;
+    const long mid_11 = (mid_total * 11 + 99) / 100;
+    const long swap_tot = 12582908;
+    const long swap_free_60 = swap_tot - (mid_total * 60 + 99) / 100;
+    const long swap_free_40 = swap_tot - (mid_total * 40 + 99) / 100;
+    const long swap_free_20 = swap_tot - (mid_total * 20 + 99) / 100;
+    const proc::ShedLevels mid12 = proc::shed_levels(mid_total);
+    if (!proc::shed_daemons_for_swap(mid_total, mid_14, swap_tot, swap_free_60) ||
+        proc::shed_budget(mid_total, mid_14, swap_tot, swap_free_60, 5) != 8) {
+      printf("shed_daemons_for_swap(12 GB, 14%% avail, 60%% swap): FAILED\n");
+      failures++;
+    }
+    const char* loc = "/usr/libexec/idroid-location";
+    if (proc::shed_tier(daemon, 14, mid12, false, true, false) != 1 ||
+        proc::shed_tier(webkit, 14, mid12, false, true, false) != -1 ||
+        proc::shed_tier(share, 14, mid12, false, true, false) != -1 ||
+        proc::shed_tier(photosPoster, 14, mid12, false, true, false) != -1 ||
+        proc::shed_tier(widget, 14, mid12, false, true, false) != -1 ||
+        proc::shed_tier(app, 14, mid12, false, true, false) != -1 ||
+        proc::shed_tier(loc, 14, mid12, false, true, false) != -1) {
+      printf("shed_tier(12 GB, 14%% avail, swap_daemons=true, allow_early_appex=false): FAILED\n");
+      failures++;
+    }
+    if (proc::shed_daemons_for_swap(mid_total, mid_14, swap_tot, swap_free_20) ||
+        proc::shed_budget(mid_total, mid_14, swap_tot, swap_free_20, 5) != 0) {
+      printf("shed_daemons_for_swap(12 GB, 14%% avail, 20%% swap): FAILED\n");
+      failures++;
+    }
+    if (proc::shed_daemons_for_swap(mid_total, mid_16, swap_tot, swap_free_60) ||
+        proc::shed_budget(mid_total, mid_16, swap_tot, swap_free_60, 5) != 0) {
+      printf("shed_daemons_for_swap(12 GB, 16%% avail, 60%% swap): FAILED\n");
+      failures++;
+    }
+    if (!proc::shed_daemons_for_swap(mid_total, mid_11, swap_tot, swap_free_40)) {
+      printf("shed_daemons_for_swap(12 GB, 11%% avail, 40%% swap): FAILED\n");
+      failures++;
+    }
+    const long tiny_total = 3700000;
+    const long tiny_35 = tiny_total * 35 / 100;
+    const long tiny_swap_tot = 4000000;
+    const long tiny_swap_free_60 = tiny_swap_tot - tiny_total * 60 / 100;
+    if (proc::shed_daemons_for_swap(tiny_total, tiny_35, tiny_swap_tot, tiny_swap_free_60) ||
+        proc::shed_budget(tiny_total, tiny_35, tiny_swap_tot, tiny_swap_free_60, 5) != 0) {
+      printf("shed_daemons_for_swap(4 GB, 35%% avail, 60%% swap): FAILED\n");
+      failures++;
+    }
+    // A daemon at work stays below the severe level, and goes last once memory is critical;
+    // nothing else is spared for being busy.
+    const char* akd = "/System/Library/PrivateFrameworks/AuthKit.framework/akd";
+    struct {
+      const char* path;
+      long pct;
+      const proc::ShedLevels& levels;
+      int want;
+    } busy_cases[] = {
+        {akd, 8, small, -1}, {akd, 4, small, -1}, {akd, 3, small, 2},
+        {akd, 5, big, -1},   {akd, 3, big, -1},   {akd, 2, big, 2},
+        {akd, 5, tiny, -1},  {akd, 4, tiny, 2},   {daemon, 4, small, -1},
+        {webkit, 8, small, 1}, {widget, 8, small, 0}, {share, 11, small, 0}, {app, 1, small, -1},
+        {"/usr/libexec/securityd", 1, small, -1},
+    };
+    for (const auto& c : busy_cases) {
+      int got = proc::shed_tier(c.path, c.pct, c.levels, true);
+      if (got != c.want) {
+        printf("shed_tier(busy, %ld%%, %s): FAILED (got %d, expected %d)\n", c.pct, c.path, got, c.want);
+        failures++;
+      }
+    }
   }
-  if (proc::shed_daemons_for_swap(mid_total, mid_14, swap_tot, swap_free_20) ||
-      proc::shed_budget(mid_total, mid_14, swap_tot, swap_free_20, 5) != 0) {
-    printf("shed_daemons_for_swap(12 GB, 14%% avail, 20%% swap): FAILED\n");
-    failures++;
+
+  // DirtyState: what libxpc says of a daemon's transactions, with XNU's answers.
+  {
+    using S = proc::DirtyState;
+    constexpr int64_t kSec = 1000000000LL;
+    constexpr int kInval = darwin::EINVAL_, kAlready = darwin::EALREADY_;
+    auto check = [&](const char* what, int64_t got, int64_t want) {
+      if (got == want) return;
+      printf("DirtyState(%s): FAILED (got %lld, expected %lld)\n", what, static_cast<long long>(got),
+             static_cast<long long>(want));
+      failures++;
+    };
+    S s{};
+    check("untracked is never busy", s.busy(0), 0);
+    check("untracked set", s.set(true, true, 0), kInval);
+    check("untracked clear", s.clear(S::kDefer), kInval);
+    check("untracked get", s.get(), 0);
+    check("idle exit without track", s.track(S::kIdleExit, 0), kInval);
+    check("launching without track", s.track(S::kLaunching, 0), kInval);
+    check("defer without idle exit", s.track(S::kTracked | S::kDefer, 0), kInval);
+    check("both defers", s.track(S::kTracked | S::kIdleExit | S::kDefer | S::kDeferAlways, 0), kInval);
+    check("a refused track keeps nothing", s.flags, 0);
+    // What libxpc asks for in a daemon (EnablePressuredExit), then a request.
+    check("track", s.track(S::kTracked | S::kIdleExit | S::kDefer, 100 * kSec), 0);
+    check("get, tracked", s.get(), S::kTracked | S::kIdleExit);
+    check("just launched", s.busy(109 * kSec), 1);
+    check("idle since its launch", s.busy(110 * kSec), 0);
+    check("clean already", s.set(true, false, 110 * kSec), kAlready);
+    check("dirty", s.set(true, true, 200 * kSec), 0);
+    check("dirty already", s.set(true, true, 201 * kSec), kAlready);
+    check("get, dirty", s.get(), S::kTracked | S::kIdleExit | S::kIsDirty);
+    check("busy however long", s.busy(100000 * kSec), 1);
+    check("clean", s.set(true, false, 300 * kSec), 0);
+    check("busy between requests", s.busy(309 * kSec), 1);
+    check("idle", s.busy(310 * kSec), 0);
+    // A later track adds to the first and does not start the wait again.
+    check("track again", s.track(S::kTracked | S::kIdleExit | S::kLaunching, 400 * kSec), 0);
+    check("still idle", s.busy(400 * kSec), 0);
+    check("get, launching", s.get(), S::kTracked | S::kIdleExit | S::kIsLaunching);
+    check("clear nothing", s.clear(0), kInval);
+    check("clear track", s.clear(S::kTracked), kInval);
+    check("clear launching", s.clear(S::kLaunching), 0);
+    check("get, launched", s.get(), S::kTracked | S::kIdleExit);
+    // Another process's mark is apart from its own: busy with either, told of only its own.
+    check("dirty for another", s.set(false, true, 500 * kSec), 0);
+    check("get, dirty for another", s.get(), S::kTracked | S::kIdleExit);
+    check("own mark too", s.set(true, true, 501 * kSec), 0);
+    check("own mark gone", s.set(true, false, 502 * kSec), 0);
+    check("busy for another", s.busy(600 * kSec), 1);
+    check("clean for another", s.set(false, false, 600 * kSec), 0);
+    check("idle again", s.busy(610 * kSec), 0);
   }
-  if (proc::shed_daemons_for_swap(mid_total, mid_16, swap_tot, swap_free_60) ||
-      proc::shed_budget(mid_total, mid_16, swap_tot, swap_free_60, 5) != 0) {
-    printf("shed_daemons_for_swap(12 GB, 16%% avail, 60%% swap): FAILED\n");
-    failures++;
-  }
-  if (!proc::shed_daemons_for_swap(mid_total, mid_11, swap_tot, swap_free_40)) {
-    printf("shed_daemons_for_swap(12 GB, 11%% avail, 40%% swap): FAILED\n");
-    failures++;
-  }
-  const long tiny_total = 3700000;
-  const long tiny_35 = tiny_total * 35 / 100;
-  const long tiny_swap_tot = 4000000;
-  const long tiny_swap_free_60 = tiny_swap_tot - tiny_total * 60 / 100;
-  if (proc::shed_daemons_for_swap(tiny_total, tiny_35, tiny_swap_tot, tiny_swap_free_60) ||
-      proc::shed_budget(tiny_total, tiny_35, tiny_swap_tot, tiny_swap_free_60, 5) != 0) {
-    printf("shed_daemons_for_swap(4 GB, 35%% avail, 60%% swap): FAILED\n");
-    failures++;
+
+  // ShedHistory: per-path exponential backoff (20 s -> 640 s), reset after another full
+  // wait spared, 20 s override under severe pressure, path independence, and 512-slot
+  // oldest-entry eviction.
+  {
+    constexpr int64_t kSec = 1000000000LL;
+    proc::ShedHistory hist;
+    int shed_failures = 0;
+
+    auto check_boundary = [&](const char* label, const char* path, int64_t since, int64_t wait,
+                              bool severe) {
+      if (hist.may_shed(path, since, severe) && wait > 0) {
+        printf("ShedHistory(%s): FAILED (may_shed at t0)\n", label);
+        shed_failures++;
+      }
+      if (hist.may_shed(path, since + wait - 1, severe)) {
+        printf("ShedHistory(%s): FAILED (allowed 1 ns before %lld s)\n", label,
+               static_cast<long long>(wait / kSec));
+        shed_failures++;
+      }
+      if (!hist.may_shed(path, since + wait, severe)) {
+        printf("ShedHistory(%s): FAILED (blocked at exact %lld s)\n", label,
+               static_cast<long long>(wait / kSec));
+        shed_failures++;
+      }
+    };
+
+    // 6a. Doubling sequence (20, 40, 80, 160, 320, 640 s) and cap at 640 s, starting at t = 0.
+    const char* wallpaper =
+        "/System/Library/ExtensionKit/Extensions/Wallpaper.appex/Wallpaper";
+    if (!hist.may_shed(wallpaper, 0, false) || !hist.may_shed(wallpaper, 0, true)) {
+      printf("ShedHistory(initial): FAILED (fresh path blocked)\n");
+      shed_failures++;
+    }
+    const int64_t ladder_s[] = {20, 40, 80, 160, 320, 640, 640, 640};
+    int64_t t = 0;
+    for (int step = 0; step < 8; ++step) {
+      const int64_t wait = ladder_s[step] * kSec;
+      hist.shed(wallpaper, t);
+      char lbl[32];
+      snprintf(lbl, sizeof lbl, "ladder_%d_%llds", step, static_cast<long long>(ladder_s[step]));
+      check_boundary(lbl, wallpaper, t, wait, false);
+      // Verify severe sees 20 s at every step of the ladder.
+      check_boundary("ladder_severe", wallpaper, t, 20 * kSec, true);
+      t += wait;
+    }
+
+    // 6b. Boundary between doubling and reset at 2 * wait_ns on the exact nanosecond.
+    hist = proc::ShedHistory{};
+    const char* poster =
+        "/System/Library/ExtensionKit/Extensions/Poster.appex/Poster";
+    t = 100 * kSec;
+    hist.shed(poster, t);  // wait = 20 s
+    // Spared 2*20 s - 1 ns -> still doubles to 40 s.
+    t += 2 * 20 * kSec - 1;
+    hist.shed(poster, t);
+    check_boundary("doubling_before_2w_40s", poster, t, 40 * kSec, false);
+    // Spared 2*40 s - 1 ns -> still doubles to 80 s.
+    t += 2 * 40 * kSec - 1;
+    hist.shed(poster, t);
+    check_boundary("doubling_before_2w_80s", poster, t, 80 * kSec, false);
+    // Spared exact 2*80 s -> resets to 20 s.
+    t += 2 * 80 * kSec;
+    hist.shed(poster, t);
+    check_boundary("reset_at_exact_2w", poster, t, 20 * kSec, false);
+    // Re-shedding right after reset doubles again (20 -> 40 s).
+    t += 20 * kSec;
+    hist.shed(poster, t);
+    check_boundary("redouble_after_reset", poster, t, 40 * kSec, false);
+    // At 20 s base wait, shed at +25 s (5 s after expiry) still doubles to 40 s.
+    hist = proc::ShedHistory{};
+    t = 400 * kSec;
+    hist.shed(poster, t);
+    t += 25 * kSec;
+    hist.shed(poster, t);
+    check_boundary("doubling_mid_window_40s", poster, t, 40 * kSec, false);
+    // At 20 s base wait, spared exact 2*20 s stays at 20 s (does not double).
+    hist = proc::ShedHistory{};
+    t = 500 * kSec;
+    hist.shed(poster, t);
+    t += 2 * 20 * kSec;
+    hist.shed(poster, t);
+    check_boundary("base_reset_at_2w", poster, t, 20 * kSec, false);
+    // At 640 s cap: 2*640 s - 1 ns stays 640 s; exact 2*640 s resets to 20 s.
+    hist = proc::ShedHistory{};
+    t = 1000 * kSec;
+    for (int i = 0; i < 6; ++i) {
+      hist.shed(poster, t);
+      t += ladder_s[i] * kSec;
+    }
+    hist.shed(poster, t);  // wait = 640 s
+    t += 2 * 640 * kSec - 1;
+    hist.shed(poster, t);
+    check_boundary("cap_before_2w_640s", poster, t, 640 * kSec, false);
+    t += 2 * 640 * kSec;
+    hist.shed(poster, t);
+    check_boundary("cap_reset_at_exact_2w", poster, t, 20 * kSec, false);
+
+    // 6c. Switching between normal and severe pressure.
+    hist = proc::ShedHistory{};
+    t = 2000 * kSec;
+    for (int i = 0; i < 5; ++i) {
+      hist.shed(wallpaper, t);
+      t += ladder_s[i] * kSec;
+    }
+    hist.shed(wallpaper, t);  // escalated to 640 s
+    // Querying severe overrides to 20 s without erasing the 640 s normal history.
+    check_boundary("normal_to_severe_query", wallpaper, t, 20 * kSec, true);
+    if (hist.may_shed(wallpaper, t + 20 * kSec, false)) {
+      printf("ShedHistory(severe_to_normal_query): FAILED (normal wait lost)\n");
+      shed_failures++;
+    }
+    check_boundary("severe_to_normal_preserved", wallpaper, t, 640 * kSec, false);
+    // Shedding during severe restarts the 20 s severe wait and preserves the 640 s cap.
+    const int64_t t_sev = t + 20 * kSec;
+    hist.shed(wallpaper, t_sev);
+    check_boundary("shed_during_severe_20s", wallpaper, t_sev, 20 * kSec, true);
+    check_boundary("after_severe_shed_normal_640s", wallpaper, t_sev, 640 * kSec, false);
+    // Repeated sheds under sustained severe still allow re-shedding every 20 s and must
+    // not escalate the normal wait up to 640 s (at most one step to 40 s, then steady).
+    hist = proc::ShedHistory{};
+    t = 3000 * kSec;
+    int64_t t_last_sev = t;
+    for (int i = 0; i < 12; ++i) {
+      if (!hist.may_shed(poster, t, true)) {
+        printf("ShedHistory(sustained_severe_%d): FAILED (blocked at 20 s)\n", i);
+        shed_failures++;
+      }
+      hist.shed(poster, t);
+      check_boundary("sustained_severe", poster, t, 20 * kSec, true);
+      t_last_sev = t;
+      t += 20 * kSec;
+    }
+    check_boundary("sustained_severe_back_to_normal_40s", poster, t_last_sev, 40 * kSec, false);
+
+    // Shedding before 1x normal wait expires (possible under severe) keeps the wait level
+    // unchanged and restarts the timer; doubling only happens in [1x wait, 2x wait).
+    hist = proc::ShedHistory{};
+    t = 3500 * kSec;
+    hist.shed(poster, t);          // 20 s
+    t += 20 * kSec;
+    hist.shed(poster, t);          // 40 s
+    t += 40 * kSec - 1;            // 1 ns before 1x wait (40 s): keeps 40 s
+    hist.shed(poster, t);
+    check_boundary("early_shed_at_40s_minus_1ns", poster, t, 40 * kSec, false);
+    t += 40 * kSec;                // exact 1x wait (40 s): doubles to 80 s
+    hist.shed(poster, t);
+    check_boundary("ontime_shed_at_40s_doubles_80s", poster, t, 80 * kSec, false);
+    t += 20 * kSec;                // severe kill 60 s before 80 s expires: keeps 80 s
+    hist.shed(poster, t);
+    check_boundary("early_severe_keeps_80s", poster, t, 80 * kSec, false);
+    t += 80 * kSec - 1;            // 1 ns before 1x wait (80 s): still keeps 80 s
+    hist.shed(poster, t);
+    check_boundary("early_shed_at_80s_minus_1ns", poster, t, 80 * kSec, false);
+    t += 80 * kSec;                // exact 1x wait (80 s): doubles to 160 s
+    hist.shed(poster, t);
+    check_boundary("ontime_shed_at_80s_doubles_160s", poster, t, 160 * kSec, false);
+
+    // 6d. Path independence (shared prefix, empty string vs "/").
+    hist = proc::ShedHistory{};
+    const char* p_a = "/Applications/Weather.app/PlugIns/WidgetA.appex/WidgetA";
+    const char* p_b = "/Applications/Weather.app/PlugIns/WidgetB.appex/WidgetB";
+    t = 4000 * kSec;
+    for (int i = 0; i < 6; ++i) {
+      hist.shed(p_a, t);
+      t += ladder_s[i] * kSec;
+    }
+    if (!hist.may_shed(p_b, t, false)) {
+      printf("ShedHistory(independent_fresh): FAILED\n");
+      shed_failures++;
+    }
+    hist.shed(p_b, t);
+    check_boundary("independent_b_20s", p_b, t, 20 * kSec, false);
+    // Re-shedding p_b at +20 s must not disturb p_a's 640 s wait.
+    hist.shed(p_a, t);
+    hist.shed(p_b, t + 20 * kSec);
+    if (hist.may_shed(p_a, t + 640 * kSec - 1, false) ||
+        !hist.may_shed(p_a, t + 640 * kSec, false)) {
+      printf("ShedHistory(independent_a_640s): FAILED\n");
+      shed_failures++;
+    }
+    hist.shed("", t);
+    if (hist.may_shed("", t + 20 * kSec - 1, false) || !hist.may_shed("", t + 20 * kSec, false) ||
+        !hist.may_shed("/", t, false)) {
+      printf("ShedHistory(empty_vs_slash): FAILED\n");
+      shed_failures++;
+    }
+
+    // 6e. Capacity 512 and overflow eviction of the oldest entry.
+    char paths[513][48];
+    for (int i = 0; i < 513; ++i) snprintf(paths[i], sizeof paths[i], "/tmp/shed/appex_%d", i);
+    hist = proc::ShedHistory{};
+    t = 5000 * kSec;
+    for (int i = 0; i < 512; ++i) hist.shed(paths[i], t + i * 1000LL);
+    for (int i = 0; i < 512; ++i) {
+      if (hist.may_shed(paths[i], t + 512000LL, false)) {
+        printf("ShedHistory(capacity_512_%d): FAILED (evicted early)\n", i);
+        shed_failures++;
+        break;
+      }
+    }
+    // 513th entry evicts paths[0] (oldest) while keeping paths[1..512].
+    hist.shed(paths[512], t + 512000LL);
+    if (!hist.may_shed(paths[0], t + 512000LL, false)) {
+      printf("ShedHistory(overflow_evict_oldest): FAILED (paths[0] still blocked)\n");
+      shed_failures++;
+    }
+    for (int i = 1; i <= 512; ++i) {
+      if (hist.may_shed(paths[i], t + 512000LL, false)) {
+        printf("ShedHistory(overflow_keep_%d): FAILED (wrong entry evicted)\n", i);
+        shed_failures++;
+        break;
+      }
+    }
+
+    // Re-shedding an existing entry refreshes its age so the next-oldest is evicted, and
+    // keeps its doubled wait; evicting an escalated entry resets its history to 20 s.
+    hist = proc::ShedHistory{};
+    const int64_t t_base = 6000 * kSec;
+    hist.shed(paths[0], t_base);  // wait = 20 s
+    const int64_t t_fill = t_base + 20 * kSec;
+    for (int i = 1; i < 512; ++i) hist.shed(paths[i], t_fill + i);
+    // Refresh paths[0] before paths[512] arrives: paths[0] gets at_ns = t_fill + 1000, wait 40 s.
+    // Updating an existing entry on a full table must not evict paths[1..511].
+    // Now paths[1] (at_ns = t_fill + 1) is the oldest entry and still within its 20 s wait.
+    hist.shed(paths[0], t_fill + 1000);
+    if (hist.may_shed(paths[1], t_fill + 1000, false)) {
+      printf("ShedHistory(refresh_no_evict): FAILED (paths[1] evicted on update)\n");
+      shed_failures++;
+    }
+    hist.shed(paths[512], t_fill + 2000);
+    if (!hist.may_shed(paths[1], t_fill + 2000, false)) {
+      printf("ShedHistory(refresh_evict_next): FAILED (paths[1] not evicted)\n");
+      shed_failures++;
+    }
+    if (hist.may_shed(paths[0], t_fill + 1000 + 40 * kSec - 1, false) ||
+        !hist.may_shed(paths[0], t_fill + 1000 + 40 * kSec, false)) {
+      printf("ShedHistory(refresh_keep_40s): FAILED\n");
+      shed_failures++;
+    }
+    for (int i = 2; i <= 512; ++i) {
+      if (hist.may_shed(paths[i], t_fill + 2000, false)) {
+        printf("ShedHistory(refresh_keep_%d): FAILED\n", i);
+        shed_failures++;
+        break;
+      }
+    }
+    // Re-inserting evicted paths[1] starts fresh at 20 s; evicting escalated paths[0] resets it.
+    hist.shed(paths[1], t_fill + 3000);
+    if (!hist.may_shed(paths[2], t_fill + 3000, false)) {
+      printf("ShedHistory(evict_chain): FAILED (paths[2] not evicted)\n");
+      shed_failures++;
+    }
+    // Oldest entry in the middle of the table (non-monotonic timestamps) is evicted on overflow.
+    hist = proc::ShedHistory{};
+    t = 7000 * kSec;
+    for (int i = 0; i < 512; ++i) {
+      const int64_t ts = (i == 256) ? (t - 1) : (t + i);
+      hist.shed(paths[i], ts);
+    }
+    hist.shed(paths[512], t + 1000);
+    if (!hist.may_shed(paths[256], t + 1000, false) || hist.may_shed(paths[0], t + 1000, false)) {
+      printf("ShedHistory(oldest_in_middle): FAILED\n");
+      shed_failures++;
+    }
+    // Escalated path evicted by 512 newer entries restarts at 20 s.
+    hist = proc::ShedHistory{};
+    t = 8000 * kSec;
+    hist.shed(paths[0], t);
+    hist.shed(paths[0], t + 20 * kSec);  // escalated to 40 s
+    for (int i = 1; i <= 512; ++i) hist.shed(paths[i], t + 20 * kSec + i);
+    if (!hist.may_shed(paths[0], t + 20 * kSec + 1000, false)) {
+      printf("ShedHistory(evicted_escalated_query): FAILED\n");
+      shed_failures++;
+    }
+    hist.shed(paths[0], t + 20 * kSec + 1000);
+    check_boundary("evicted_restarts_at_20s", paths[0], t + 20 * kSec + 1000, 20 * kSec, false);
+
+    printf("ShedHistory: %s\n", shed_failures ? "FAILED" : "ok");
+    failures += shed_failures;
   }
 
   // 7. shm::quiesce_others() drains active sibling shm::Lock holders (including nested

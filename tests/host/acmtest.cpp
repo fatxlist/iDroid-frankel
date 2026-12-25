@@ -62,6 +62,12 @@ bool owner(const std::vector<uint8_t>& v, size_t size) {
 }
 bool owner(const std::vector<uint8_t>& v) { return owner(v, v.size()); }
 
+std::vector<uint8_t> env_var(uint32_t id) {
+  std::vector<uint8_t> v = {'D', 'R', 'C', 'S', 0x19, 0, 0, 2};
+  add(v, id);
+  return v;
+}
+
 std::vector<uint8_t> acl_request(uint8_t cmd, const std::vector<uint8_t>& constraint,
                                  const std::vector<uint8_t>* operation = nullptr,
                                  const std::vector<uint32_t>& param_lens = {}) {
@@ -87,6 +93,13 @@ std::vector<uint8_t> acl_request(uint8_t cmd, const std::vector<uint8_t>& constr
 }  // namespace
 
 int main() {
+  const auto v16 = env_var(16), v20 = env_var(20), v69 = env_var(69);
+  check(v16.size() == 12, "GetEnvironmentVariable request is 12 bytes");
+  check(idroid::acm::absent_env_variable(v16.data(), v16.size()), "preboot variable 16 is absent");
+  check(idroid::acm::absent_env_variable(v20.data(), v20.size()), "preboot variable 20 is absent");
+  check(!idroid::acm::absent_env_variable(v69.data(), v69.size()), "pool info variable 69 keeps zero reply");
+  check(!idroid::acm::absent_env_variable(v16.data(), 8), "truncated env variable request is not absent");
+
   const auto policy = verify("DeviceOwnerAuthentication");
   check(policy.size() == 59, "the device owner's request is the 59 bytes seen");
   check(owner(policy), "DeviceOwnerAuthentication is answered");

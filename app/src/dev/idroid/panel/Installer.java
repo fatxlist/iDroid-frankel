@@ -60,11 +60,18 @@ final class Installer {
      * root again.
      */
     private static void run(File home, Runnable task) {
+        enqueue(() -> {
+            if (new File(home, "root/sbin/launchd").exists()) task.run();
+            else Log.w(TAG, "IPA work for " + home + " dropped: its system is deleted");
+        });
+    }
+
+    /** Count queued and running work so both system deletion guards can respond immediately. */
+    static void enqueue(Runnable task) {
         pending.incrementAndGet();
         worker.execute(() -> {
             try {
-                if (new File(home, "root/sbin/launchd").exists()) task.run();
-                else Log.w(TAG, "IPA work for " + home + " dropped: its system is deleted");
+                task.run();
             } finally {
                 pending.decrementAndGet();
             }
@@ -74,6 +81,10 @@ final class Installer {
     /** Whether an IPA is queued or being unpacked, or other work of the worker's is. */
     static boolean busy() {
         return pending.get() > 0;
+    }
+
+    static int busyMessage() {
+        return MacApps.extracting() ? R.string.mac_dmg_busy : R.string.settings_delete_system_installing;
     }
 
     /** `task` on the worker, between its tasks; returns what it returns, once it has run. */
@@ -201,7 +212,9 @@ final class Installer {
                     return;
                 }
                 boolean newer = installed && bundled && GuestFiles.differs(activity, InstallJobs.HELPER, info.getParentFile());
-                int message = installed ? R.string.helper_remove_confirm : R.string.helper_install_confirm;
+                int message = device == Device.PAD
+                        ? (installed ? R.string.helper_remove_pad : R.string.helper_install_pad)
+                        : (installed ? R.string.helper_remove_confirm : R.string.helper_install_confirm);
                 activity.runOnUiThread(() -> {
                     if (activity.isDestroyed() || activity.isFinishing() || Device.current(activity) != device) return;
                     Dialogs.Builder dialog = Dialogs.builder(activity)

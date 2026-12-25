@@ -3,13 +3,19 @@
 // Host test verifying that kevent's timer_main thread sleeps with zero periodic
 // wakeups when no EVFILT_TIMER, active workloop, or NECP route watch is armed,
 // while still firing timers, workloop watchdog recovery, and NECP route ticks.
+// Also: a helper thread or epoll instance that cannot be made fails the call that needs it,
+// and the next call makes it.
 #include <dirent.h>
 #include <pthread.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
+#include <sys/uio.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <atomic>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -32,24 +38,35 @@ bool thread_ending() { return false; }
 
 ThreadHost* current_thread() { return nullptr; }
 
+static int g_creations, g_fail_creation = -1;  // which creation fails, counted from 0
 int create_host_thread(pthread_t* t, const pthread_attr_t* attr, void* (*main)(void*), void* arg) {
+  if (g_creations++ == g_fail_creation) return EAGAIN;
   return pthread_create(t, attr, main, arg);
 }
 
 namespace ipc {
-bool peek(uint32_t, uint32_t*, uint32_t*) { return false; }
-uint64_t receive_into(uint32_t, uint64_t, uint64_t, uint32_t, uint32_t*, uint32_t*, bool*) { return 0; }
-void set_ready_hook(uint32_t, ReadyHook, uint64_t) {}
+bool peek(uint32_t, uint32_t*, uint32_t*, uint64_t) { return false; }
+uint64_t receive_into(uint32_t, uint64_t, uint64_t, uint32_t, uint32_t*, uint32_t*, bool*, uint64_t) { return 0; }
+uint64_t ready_hook_key(uint32_t) { return 1; }
+uint64_t set_ready_hook(uint32_t, ReadyHook, uint64_t) { return 1; }
 void set_ready_batch_hook(ReadyBatchHook) {}
 void clear_ready_hook(uint32_t, uint64_t) {}
 }  // namespace ipc
 
 namespace proc {
 static std::atomic<uint32_t> g_proc_events{0};
-static std::atomic<uint32_t> g_child_scans{0}, g_execs{0};
+static std::atomic<uint32_t> g_event_lookups{0}, g_execs{0};
 int32_t self_pid() { return 100; }
-std::atomic<uint32_t>* events_word() { return &g_proc_events; }
-bool event_state(int32_t pid, uint32_t* execs, uint32_t* forks, bool* exited, int32_t* status) {
+std::atomic<uint32_t>* events_word() {
+  ++g_event_lookups;
+  return &g_proc_events;
+}
+void post_signal(int32_t, int) {}
+uint32_t signal_posts(int32_t, int) { return 0; }
+void set_signal_watched(bool) {}
+uint32_t watch_signal(int32_t) { return 0; }
+void unwatch_exit(ExitWatch*) {}
+bool event_state(int32_t pid, uint32_t* execs, uint32_t* forks, bool* exited, int32_t* status, ExitWatch**) {
   if (pid != 101) return false;
   *execs = g_execs.load();
   *forks = 0;
@@ -57,9 +74,19 @@ bool event_state(int32_t pid, uint32_t* execs, uint32_t* forks, bool* exited, in
   *status = 0;
   return true;
 }
-bool poll_children() {
-  ++g_child_scans;
-  return false;
+// Registration and the watcher's batched reads, from the per-pid stubs above (the word above
+// stands in for this process's own; nothing follows a process here).
+bool watch_proc(int32_t pid, uint32_t* execs, uint32_t* forks, bool* exited, int32_t* status, ExitWatch** watch) {
+  return event_state(pid, execs, forks, exited, status, watch);
+}
+void unwatch_proc(int32_t) {}
+void event_states(EventState* st, int n) {
+  for (int i = 0; i < n; ++i)
+    st[i].found = event_state(st[i].pid, &st[i].execs, &st[i].forks, &st[i].exited, &st[i].status, &st[i].watch);
+}
+void signal_posts_all(int32_t pid, uint32_t (&out)[32]) {
+  out[0] = 0;
+  for (int s = 1; s < 32; ++s) out[s] = signal_posts(pid, s);
 }
 }  // namespace proc
 
@@ -77,9 +104,22 @@ namespace trap {
 static std::atomic<bool> g_necp_watch{false};
 static std::atomic<int> g_necp_ticks{0};
 bool necp_has_route_watch() { return g_necp_watch.load(std::memory_order_acquire); }
-void necp_route_event() {}
+static std::atomic<int> g_necp_events{0};
+void necp_route_event() { g_necp_events.fetch_add(1, std::memory_order_acq_rel); }
 void necp_route_tick() { g_necp_ticks.fetch_add(1, std::memory_order_acq_rel); }
 bool icmp_poll_err_is_readable(int) { return false; }
+bool copy_in(void* dst, uint64_t src, size_t n) {
+  if (!n) return true;
+  if (!src) return false;
+  iovec local{dst, n}, remote{reinterpret_cast<void*>(src), n};
+  return process_vm_readv(getpid(), &local, 1, &remote, 1, 0) == static_cast<ssize_t>(n);
+}
+bool copy_out(uint64_t dst, const void* src, size_t n) {
+  if (!n) return true;
+  if (!dst) return false;
+  iovec local{const_cast<void*>(src), n}, remote{reinterpret_cast<void*>(dst), n};
+  return process_vm_writev(getpid(), &local, 1, &remote, 1, 0) == static_cast<ssize_t>(n);
+}
 }  // namespace trap
 
 }  // namespace idroid
@@ -153,10 +193,168 @@ struct DarwinTimespec {
   int64_t nsec;
 };
 
+// Each filter that depends on a helper thread fires: a timer, a descriptor and a process event.
+bool filters_fire(uint64_t kq) {
+  using namespace idroid;
+  int pipe_fds[2];
+  if (pipe(pipe_fds) || write(pipe_fds[1], "x", 1) != 1) return false;
+  Kevent64 ch[3]{}, out{};
+  ch[0] = {42, -7 /* EVFILT_TIMER */, 0x11 /* EV_ADD | EV_ONESHOT */, 0, 20 /* ms */, 0, {}};
+  ch[1] = {static_cast<uint64_t>(pipe_fds[0]), -1 /* EVFILT_READ */, 0x11, 0, 0, 0, {}};
+  ch[2] = {101, -5 /* EVFILT_PROC */, 0x11, 0x20000000 /* NOTE_EXEC */, 0, 0, {}};
+  DarwinTimespec to{2, 0};
+  trap::Ctx ctx{};
+  uint64_t args[8] = {kq, reinterpret_cast<uint64_t>(ch), 3, 0, 0, 0, 0, 0};
+  if (kevent::kevent(ctx, 369, args).err) return false;
+  ++proc::g_execs;
+  shm::wake_all(&proc::g_proc_events);
+  unsigned seen = 0;
+  uint64_t wait_args[8] = {kq, 0, 0, reinterpret_cast<uint64_t>(&out), 1, 0,
+                           reinterpret_cast<uint64_t>(&to), 0};
+  for (int i = 0; i < 3; ++i) {
+    auto got = kevent::kevent(ctx, 369, wait_args);
+    if (got.err || got.v0 != 1) break;
+    seen |= out.filter == -7 ? 1 : out.filter == -1 ? 2 : out.filter == -5 ? 4 : 0;
+  }
+  if (seen != 7) printf("  fired: %#x of 0x7\n", seen);
+  return seen == 7;
+}
+
+// Runs `fn` in a forked child, which has no kevent threads yet.
+void check_in_child(bool (*fn)(int), int arg, const char* what) {
+  fflush(stdout);
+  pid_t pid = fork();
+  if (!pid) {
+    alarm(20);
+    bool ok = fn(arg);
+    fflush(stdout);
+    _exit(ok ? 0 : 1);
+  }
+  int status = -1;
+  waitpid(pid, &status, 0);
+  char line[160];
+  snprintf(line, sizeof line, "%s (%d)", what, arg);
+  check(WIFEXITED(status) && WEXITSTATUS(status) == 0, line);
+}
+
+// Helper thread `n` cannot be made the first time.
+bool helper_retried(int n) {
+  using namespace idroid;
+  g_fail_creation = n;
+  auto first = kevent::kqueue_create();
+  auto second = kevent::kqueue_create();
+  if (first.err != darwin::ENOMEM_ || second.err || g_creations != 4) {
+    printf("  kqueue: errno %d then %d, %d creations\n", first.err, second.err, g_creations);
+    return false;
+  }
+  return filters_fire(second.v0);
+}
+
+// The same for the calls on the workqueue's kqueue and on a workloop, which make no kqueue
+// first: the change is not made, and made when the call is repeated.
+bool helper_retried_by_kevent(int which) {
+  using namespace idroid;
+  KeventQos ch{}, out{};
+  ch.ident = 7;
+  ch.filter = -10;                   // EVFILT_USER
+  ch.flags = 0x11;                   // EV_ADD | EV_ONESHOT
+  ch.fflags = 0x01000000;            // NOTE_TRIGGER
+  trap::Ctx ctx{};
+  uint64_t args[8] = {0x2000, reinterpret_cast<uint64_t>(&ch), 1, 0, 0, 0, 0,
+                      which == 374 ? 0x20ull /* KEVENT_FLAG_WORKQ */ : 0};
+  uint8_t list[16 * 72 + 16], data[256];
+  uint64_t left = 0;
+  auto collect = [&] {
+    const auto to = reinterpret_cast<uint64_t>(list + 8), buf = reinterpret_cast<uint64_t>(data);
+    return which == 374 ? kevent::workq_collect(0, 0, to, buf, sizeof data, &left, false)
+                        : kevent::workloop_collect(0x2000, 0, 0, to, buf, sizeof data, &left, false, 0x203);
+  };
+  g_fail_creation = 1;
+  const int first = kevent::kevent(ctx, which, args).err, none = collect();
+  const int second = kevent::kevent(ctx, which, args).err, one = collect();
+  if (first == darwin::ENOMEM_ && !none && !second && one == 1 && g_creations == 4) return true;
+  printf("  errno %d with %d events, then %d with %d; %d creations\n", first, none, second, one, g_creations);
+  return false;
+}
+
+// No descriptor is left for the epoll instance.
+bool epoll_retried(int) {
+  using namespace idroid;
+  rlimit was{};
+  getrlimit(RLIMIT_NOFILE, &was);
+  rlimit none{0, was.rlim_max};
+  setrlimit(RLIMIT_NOFILE, &none);
+  auto first = kevent::kqueue_create();
+  setrlimit(RLIMIT_NOFILE, &was);
+  auto second = kevent::kqueue_create();
+  if (first.err != darwin::EMFILE_ || second.err) {
+    printf("  kqueue: errno %d then %d\n", first.err, second.err);
+    return false;
+  }
+  return filters_fire(second.v0);
+}
+
+// Route changes are told while another helper thread is missing.
+bool network_without(int n) {
+  using namespace idroid;
+  g_fail_creation = n;
+  int fds[2];
+  if (pipe2(fds, O_CLOEXEC | O_NONBLOCK) || !kevent::watch_network(fds[0])) return false;
+  (void)!write(fds[1], "x", 1);
+  for (int i = 0; i < 200 && !trap::g_necp_events.load(); ++i) sleep_ms(10);
+  close(fds[1]);
+  return trap::g_necp_events.load() > 0;
+}
+
+// Without an epoll instance routes are still looked at every 3 s.
+bool network_without_epoll(int) {
+  using namespace idroid;
+  int fds[2];
+  if (pipe2(fds, O_CLOEXEC | O_NONBLOCK)) return false;
+  rlimit was{};
+  getrlimit(RLIMIT_NOFILE, &was);
+  rlimit none{0, was.rlim_max};
+  setrlimit(RLIMIT_NOFILE, &none);
+  trap::g_necp_watch = true;
+  const bool watched = kevent::watch_network(fds[0]);
+  setrlimit(RLIMIT_NOFILE, &was);
+  for (int i = 0; i < 500 && !trap::g_necp_ticks.load(); ++i) sleep_ms(10);
+  return !watched && trap::g_necp_ticks.load() > 0;
+}
+
+// A process that has only some of its helpers forks: the child has none and makes them all.
+bool partial_then_fork(int n) {
+  using namespace idroid;
+  g_fail_creation = n;
+  if (!kevent::kqueue_create().err) return false;
+  pid_t pid = fork();
+  if (!pid) {
+    alarm(20);
+    kevent::reset_after_fork();
+    g_creations = 0;
+    g_fail_creation = -1;
+    auto kq = kevent::kqueue_create();
+    _exit(!kq.err && g_creations == 3 && filters_fire(kq.v0) ? 0 : 1);
+  }
+  int status = -1;
+  waitpid(pid, &status, 0);
+  return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
 }  // namespace
 
 int main() {
   using namespace idroid;
+  // 0. In children, before this process has kevent threads of its own.
+  for (int n = 0; n < 3; ++n) check_in_child(helper_retried, n, "a helper thread that failed is made by the next call");
+  check_in_child(helper_retried_by_kevent, 374, "kevent_qos fails without its helpers, then works");
+  check_in_child(helper_retried_by_kevent, 375, "kevent_id fails without its helpers, then works");
+  check_in_child(epoll_retried, 0, "an epoll instance that failed is made by the next call");
+  for (int n = 1; n < 3; ++n) check_in_child(network_without, n, "a route change is told without helper");
+  check_in_child(network_without_epoll, 0, "routes are looked at without an epoll instance");
+  for (int n = 1; n < 3; ++n) check_in_child(partial_then_fork, n, "a fork child makes all its helpers");
+  if (getenv("ONLY_HELPERS")) return failures ? 1 : 0;
+
   // 1. Start kevent threads with no timers, workloops, or NECP watch.
   auto kq_res = kevent::kqueue_create();
   check(kq_res.err == 0 && kq_res.v0 > 0, "kqueue_create succeeds");
@@ -258,7 +456,7 @@ int main() {
   // 5. A leaf process ignores foreign process events until the first EVFILT_PROC.
   shm::wake_all(&proc::g_proc_events);
   sleep_ms(50);
-  check(proc::g_child_scans.load() == 0, "foreign process event does not wake an unused process watcher");
+  check(proc::g_event_lookups.load() == 0, "unused process watcher stays off the shared event word");
   Kevent64 watch{}, event{};
   watch.ident = 101;
   watch.filter = -5;          // EVFILT_PROC
@@ -276,6 +474,7 @@ int main() {
   check(!note.err && note.v0 == 1 && event.ident == watch.ident && event.fflags == watch.fflags &&
             !(event.flags & 0x4000),
         "first EVFILT_PROC delivers NOTE_EXEC");
+  check(proc::g_event_lookups.load() > 0, "active process watcher uses the shared event word");
 
   // 6. One-shot epoll registration shared by two filters. Delivering WRITE
   // must rearm the other watch without another kevent change from the guest.

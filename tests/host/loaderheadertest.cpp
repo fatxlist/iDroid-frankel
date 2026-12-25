@@ -16,6 +16,8 @@ static ssize_t pread(int fd, void* dst, size_t size, off_t offset) {
 }
 #include "../../kernel/loader.cpp"
 
+static bool test_mac;
+bool idroid::identity::mac() { return test_mac; }
 uint32_t idroid::g_log_mask;
 void idroid::logf(const char*, ...) {}
 void idroid::fatal(const char*, ...) { std::abort(); }
@@ -60,14 +62,18 @@ static void check_macho_header() {
       if (pwrite(fd, thin, sizeof thin, 128 + i * 64) != sizeof thin) std::abort();
     }
     if (pwrite(fd, fat, sizeof fat, 0) != sizeof fat) std::abort();
+    test_mac = false;
     assert(read_header(224) && base == 128 && limit == 32 && parse_header(hdr).cpusubtype == 0);
-    assert(read_header(224, 8) && base == 128 && limit == 32 && parse_header(hdr).cpusubtype == 0);
+    test_mac = true;
+    assert(read_header(224) && base == 192 && limit == 32 && parse_header(hdr).cpusubtype == 2);
+    assert(read_header(224, 8) && base == 192 && limit == 32 && parse_header(hdr).cpusubtype == 2);
     assert(read_header(223) && base == 128 && parse_header(hdr).cpusubtype == 0);
     assert(!read_header(159));
     fat[2 + (wide ? 5 : 3)] = __builtin_bswap32(31);
     if (pwrite(fd, fat, sizeof fat, 0) != sizeof fat) std::abort();
     assert(!read_header(159));  // first slice fits, but not its header
   }
+  test_mac = false;
   close(fd);
   printf("Mach-O headers: 1 pread each for executable and dyld, short reads and fat32/64 selection ok\n");
 }

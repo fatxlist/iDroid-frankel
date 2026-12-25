@@ -25,7 +25,6 @@ final class DisplayLink {
     private static boolean load() {
         try {
             System.loadLibrary("idroidpanel");
-            CameraYuv.nativePack = true;
             return true;
         } catch (Throwable t) {
             return false;
@@ -49,7 +48,7 @@ final class DisplayLink {
         // Parent the GPU layer to the target view alongside the canvas, not inside that crop.
         SurfaceControl parent = surface != null && target != null && Build.VERSION.SDK_INT >= 34
                 ? target.getSurfaceControl() : null;
-        setSurface(surface, parent != null && parent.isValid() ? parent : null);
+        setSurface(surface, parent != null && parent.isValid() ? parent : null, WatchActivity.companion);
     }
 
     /** The panel's rectangle on that surface, its quarter-turn rotation from portrait, and whether it is on. */
@@ -102,8 +101,8 @@ final class DisplayLink {
     }
 
     /** The physical display's live presented refresh rate (bounded by its active mode), for ADPF targets. */
-    static void displayRefreshRate(float modeHz, float liveHz, boolean capped) {
-        if (LOADED && (modeHz > 0f || liveHz > 0f)) setDisplayRefreshRate(modeHz, liveHz, capped);
+    static void displayRefreshRate(int displayId, float modeHz, float liveHz, boolean capped) {
+        if (LOADED && (modeHz > 0f || liveHz > 0f)) setDisplayRefreshRate(displayId, modeHz, liveHz, capped);
     }
 
     /**
@@ -123,12 +122,16 @@ final class DisplayLink {
 
     /** How many pictures a second the layer gets at most: what it asks the screen to refresh at. */
     static synchronized void frameRate(PanelView view, float hz) {
-        if (view == owner) setFrameRate(hz);
+        frameRate(view, hz, hz);
     }
 
-    private static int cachedModeKey = -1;
-    private static int cachedGuestHz = -1;
-    private static float cachedSupportedHz = 0;
+    /**
+     * Requests layer frame rate `hz` (which battery saver may cap) while preserving the guest's
+     * nominal boot cadence `guestHz` for native throttle detection.
+     */
+    static synchronized void frameRate(PanelView view, float hz, float guestHz) {
+        if (view == owner) setFrameRate(hz, guestHz);
+    }
 
     static synchronized void press(PanelView view, int guestHz) {
         if (view != owner || Build.VERSION.SDK_INT < 31) return;
@@ -140,36 +143,10 @@ final class DisplayLink {
 
     /** Renewed as the finger moves. Only wait for a commit when the two clocks match. */
     static synchronized void drag(PanelView view, int guestHz) {
-        drag(view, guestHz, false);
-    }
-
-    static synchronized void drag(PanelView view, int guestHz, boolean adaptiveRamp) {
         if (view != owner || Build.VERSION.SDK_INT < 31) return;
         Display d = view.getDisplay();
         float hz = d == null ? 0 : d.getRefreshRate();
-        float supported = hz;
-        if (d != null && guestHz >= 90 && adaptiveRamp) {
-            Display.Mode now = d.getMode();
-            if (now != null) {
-                int modeKey = now.getModeId();
-                if (modeKey != cachedModeKey || guestHz != cachedGuestHz) {
-                    cachedModeKey = modeKey;
-                    cachedGuestHz = guestHz;
-                    cachedSupportedHz = 0;
-                    for (Display.Mode m : d.getSupportedModes()) {
-                        if (m.getPhysicalWidth() == now.getPhysicalWidth()
-                                && m.getPhysicalHeight() == now.getPhysicalHeight()
-                                && Math.abs(m.getRefreshRate() - guestHz) < 1) {
-                            cachedSupportedHz = m.getRefreshRate();
-                            break;
-                        }
-                    }
-                }
-                if (cachedSupportedHz > 0) supported = cachedSupportedHz;
-            }
-        }
-        setPacing(ScrollPacing.dragWaitNanos(guestHz, hz, supported, false, adaptiveRamp),
-                ScrollPacing.STOPPED_MS * 1_000_000L, true);
+        setPacing(ScrollPacing.dragWaitNanos(guestHz, hz), ScrollPacing.STOPPED_MS * 1_000_000L, true);
     }
 
     /** No end-of-scroll event on the link. Cover the fast part after a flick. */
@@ -183,9 +160,9 @@ final class DisplayLink {
 
     private static native void setPacing(long periodNanos, long durationNanos, boolean drag);
 
-    private static native void setSurface(Surface surface, SurfaceControl parent);
+    private static native void setSurface(Surface surface, SurfaceControl parent, boolean companion);
 
-    private static native void setFrameRate(float hz);
+    private static native void setFrameRate(float hz, float guestHz);
 
     private static native void setAlpha(float alpha);
 
@@ -204,7 +181,7 @@ final class DisplayLink {
     private static native void setCursorPos(
             int x, int y, int w, int h, int panelW, int panelH, boolean visible);
 
-    private static native void setDisplayRefreshRate(float modeHz, float liveHz, boolean capped);
+    private static native void setDisplayRefreshRate(int displayId, float modeHz, float liveHz, boolean capped);
 
     private DisplayLink() {}
 }

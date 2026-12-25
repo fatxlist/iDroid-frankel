@@ -8,17 +8,24 @@
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/random.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
+#include "codesign_parse.h"
 #include "commpage.h"
 #include "darwin.h"
 #include "gpu.h"
@@ -31,7 +38,6 @@
 #include "signals.h"
 #include "trap.h"
 #include "vm.h"
-#include "wallpaper_jpeg.h"
 
 namespace idroid::loader {
 
@@ -63,10 +69,16 @@ char g_cache_dir[256];
 constexpr int kMaxExecMaps = 192;
 constexpr int kMaxPacgaRegions = 64;
 vm::Range g_exec_maps[kMaxExecMaps];
+struct ExecSource {
+  uint8_t uuid[16];
+  uint64_t file_off;
+  std::string host_path;
+};
+ExecSource g_exec_sources[kMaxExecMaps];
 int g_nexec_maps;
 pacga::Region g_pacga_regions[kMaxPacgaRegions];
 int g_npacga_regions;
-vm::Range g_pacga_keep;  // code that checks its own bytes: never rewritten
+vm::Range g_corecrypto;  // code that checks its own bytes: never rewritten
 uint64_t g_pacga_sites;
 std::atomic_flag g_pacga_lock = ATOMIC_FLAG_INIT;
 
@@ -129,19 +141,47 @@ int to_host_prot(uint32_t p) {
   return r;
 }
 
+static bool pread_all(int fd, void* buf, size_t len, uint64_t off) {
+  auto* dst = static_cast<uint8_t*>(buf);
+  size_t done = 0;
+  while (done < len) {
+    ssize_t n = pread(fd, dst + done, len - done, static_cast<off_t>(off + done));
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      return false;
+    }
+    if (n == 0) return false;
+    done += static_cast<size_t>(n);
+  }
+  return true;
+}
+
 void map_cache_file(const char* host_path, bool first) {
   int fd = open(host_path, O_RDONLY | O_CLOEXEC);
   if (fd < 0) fatal("open %s: %s", host_path, strerror(errno));
+  struct stat cache_st;
+  if (fstat(fd, &cache_st) != 0 || cache_st.st_size < 0) {
+    int e = errno;
+    close(fd);
+    fatal("fstat %s: %s", host_path, strerror(e));
+  }
+  const uint64_t cache_size = static_cast<uint64_t>(cache_st.st_size);
   uint8_t hdr[0x200];
-  if (pread(fd, hdr, sizeof hdr, 0) != sizeof hdr || memcmp(hdr, "dyld_v1", 7) != 0) {
+  if (cache_size < sizeof hdr || !pread_all(fd, hdr, sizeof hdr, 0) ||
+      memcmp(hdr, "dyld_v1", 7) != 0) {
     close(fd);
     return;
   }
   int wr_file_idx = -1;
   uint32_t moff = rd<uint32_t>(hdr + 0x10), mcount = rd<uint32_t>(hdr + 0x14);
+  if (uint64_t{moff} > cache_size || uint64_t{mcount} > (cache_size - moff) / 32) {
+    close(fd);
+    fatal("corrupt mapping table in %s", host_path);
+  }
   for (uint32_t i = 0; i < mcount; ++i) {
     uint8_t m[32];
-    if (pread(fd, m, sizeof m, moff + i * 32) != sizeof m) fatal("short read %s", host_path);
+    const uint64_t entry_off = uint64_t{moff} + uint64_t{i} * 32;
+    if (!pread_all(fd, m, sizeof m, entry_off)) fatal("short read %s", host_path);
     CacheMapping cm{rd<uint64_t>(m), rd<uint64_t>(m + 8), rd<uint64_t>(m + 16),
                     rd<uint32_t>(m + 24), rd<uint32_t>(m + 28)};
     if (!vm::range_in_guest(cm.addr, cm.size)) fatal("cache mapping %#llx outside the guest", (unsigned long long)cm.addr);
@@ -153,8 +193,13 @@ void map_cache_file(const char* host_path, bool first) {
     if (r == MAP_FAILED) fatal("map %s @%#llx: %s", host_path, (unsigned long long)cm.addr, strerror(errno));
     vm::mark(cm.addr, cm.size, true);
     memobj::bump_maps_gen();
-    if ((cm.init_prot & 4) && g_nexec_maps < kMaxExecMaps)
+    if ((cm.init_prot & 4) && g_nexec_maps < kMaxExecMaps) {
+      auto& src = g_exec_sources[g_nexec_maps];
+      memcpy(src.uuid, hdr + 0x58, 16);
+      src.file_off = cm.file_off;
+      src.host_path = host_path;
       g_exec_maps[g_nexec_maps++] = {cm.addr, cm.addr + cm.size};
+    }
     if (first && (!g_cache.base || cm.addr < g_cache.base)) g_cache.base = cm.addr;
     if ((cm.addr & (vm::kPage - 1)) || (cm.size & (vm::kPage - 1))) {
       g_cache_overflow = true;
@@ -264,7 +309,8 @@ void restore_metal_compositor() {
 // from the GPU (--gpu-not backboardd: a GPU that draws for the apps alone), the words are
 // those of fwprep's second file, which has all but the window server's (appsRestoreFile).
 // With software compositing, idroid-cpu supplies this cache's fallbacks;
-// for a phone process without Metal, idroid-cpu-apps supplies app fallbacks.
+// for a phone process without Metal, idroid-cpu-apps supplies app fallbacks. idroid-always is
+// for what a system needs with a GPU too (HEVC has no encoder: a wallpaper is saved as PNG).
 // Their terminators keep a short read from installing a partial overlay.
 void apply_cache_words(const char* host_dir, const char* file) {
   char p[path::kMax];
@@ -278,7 +324,8 @@ void apply_cache_words(const char* host_dir, const char* file) {
   ssize_t n = read(fd, text, sizeof text - 1);
   close(fd);
   if (n < 38 || n == sizeof(text) - 1 || memchr(text, 0, n)) return;
-  if (strcmp(file, "idroid-cpu") == 0 || strcmp(file, "idroid-cpu-apps") == 0) {
+  if (strcmp(file, "idroid-cpu") == 0 || strcmp(file, "idroid-cpu-apps") == 0 ||
+      strcmp(file, "idroid-always") == 0) {
     if (memcmp(text + n - 4, "end\n", 4) != 0) return;
     n -= 4;
   }
@@ -384,7 +431,9 @@ void set_counter_rate() {
 constexpr uint32_t kSvcInsn = 0xD4001001u;           // svc #0x80
 constexpr uint32_t kMrsTpidrMask = 0xFFFFFFE0u;
 constexpr uint32_t kMrsTpidrEl0 = 0xD53BD040u;       // mrs xN, tpidr_el0
+constexpr uint32_t kMovFromX18 = 0xAA1203E0u;        // mov xN, x18
 constexpr uint32_t kMovFromXzr = 0xAA1F03E0u;        // mov xN, xzr
+constexpr char kCoreCrypto[] = "/usr/lib/system/libcorecrypto.dylib";
 
 bool encode_b(uint64_t from, uint64_t to, uint32_t* out) {
   int64_t delta = static_cast<int64_t>(to - from);
@@ -403,133 +452,26 @@ bool is_safe_svc_next(uint32_t next) {
          (next & 0xFF00001Fu) == 0x54000002u;        // b.hs
 }
 
-// Finds a free guest range of `len` bytes in [min_base, max_end) within ARM64 `b` range
-// (±120 MiB) of every address in [lo, hi), avoiding the main stack reservation.
-uint64_t alloc_trampoline_near_range(uint64_t lo, uint64_t hi, uint64_t len,
-                                     uint64_t min_base, uint64_t max_end, uint64_t kMaxSpan = 120ull << 20) {
-  constexpr uint64_t kMainStackGuard = 0x170000000ull - (8 << 20) - vm::kPage;
-  constexpr uint64_t kMainStackTop = 0x170000000ull;
-  auto free_safe = [&](uint64_t a) {
-    if (a < kMainStackTop && a + len > kMainStackGuard) return false;
-    return vm::is_free(a, len);
-  };
+// Finds a free guest range of `len` bytes in the shared region within ARM64 `b` range
+// of every address in [lo, hi). Fast SVC leaves 8 MiB of headroom by default.
+uint64_t alloc_trampoline_near(uint64_t lo, uint64_t hi, uint64_t len, uint64_t span = 120ull << 20) {
   uint64_t up_start = vm::round_up(hi);
-  uint64_t up_end = lo + kMaxSpan;
-  if (up_end > max_end) up_end = max_end;
-  if (up_start < min_base) up_start = min_base;
-  for (uint64_t a = up_start; a + len <= up_end; a += vm::kPage) {
-    if (free_safe(a)) return a;
+  uint64_t up_end = lo + span;
+  if (up_start < vm::kSharedRegionBase) up_start = vm::kSharedRegionBase;
+  for (uint64_t a = up_start; a + len <= up_end && a + len <= vm::kNestingStart; a += vm::kPage) {
+    if (vm::is_free(a, len)) return a;
   }
-  uint64_t dn_end = hi > kMaxSpan ? hi - kMaxSpan : min_base;
-  if (dn_end < min_base) dn_end = min_base;
+  uint64_t dn_end = hi > span ? hi - span : vm::kSharedRegionBase;
+  if (dn_end < vm::kSharedRegionBase) dn_end = vm::kSharedRegionBase;
   uint64_t dn_start = vm::round_down(lo);
-  if (dn_start > max_end) dn_start = max_end;
   if (dn_start >= len + dn_end) {
     for (uint64_t a = dn_start - len; a >= dn_end; a -= vm::kPage) {
-      if (free_safe(a)) return a;
+      if (vm::is_free(a, len)) return a;
       if (a < dn_end + vm::kPage) break;
     }
   }
   return 0;
 }
-
-uint64_t alloc_trampoline_near(uint64_t lo, uint64_t hi, uint64_t len, uint64_t span = 120ull << 20) {
-  return alloc_trampoline_near_range(lo, hi, len, vm::kSharedRegionBase, vm::kNestingStart, span);
-}
-
-constexpr unsigned kMfdCloexec = 0x0001u;
-constexpr unsigned kMfdExec = 0x0010u;
-
-// Allocates a trampoline via dual-mapped memfd_create (RW + RX) to avoid SELinux execmod,
-// falling back to anonymous mmap + mprotect if memfd/MFD_EXEC/MAP_SHARED RX is unavailable.
-struct ExecTrampoline {
-  int fd = -1;
-  void* rw = nullptr;
-  void* rx = nullptr;
-  uint64_t rx_addr = 0;
-  uint64_t len = 0;
-  bool dual = false;
-
-  bool begin(uint64_t addr, uint64_t size, const char* name) {
-    rx_addr = addr;
-    len = size;
-    fd = static_cast<int>(syscall(SYS_memfd_create, name, kMfdCloexec | kMfdExec));
-    if (fd < 0 && errno == EINVAL)
-      fd = static_cast<int>(syscall(SYS_memfd_create, name, kMfdCloexec));
-    if (fd >= 0 && ftruncate(fd, static_cast<off_t>(len)) == 0) {
-      rw = mmap(nullptr, len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-      if (rw != MAP_FAILED) {
-        dual = true;
-        return true;
-      }
-      rw = nullptr;
-    }
-    if (fd >= 0) {
-      close(fd);
-      fd = -1;
-    }
-    void* mem = mmap(reinterpret_cast<void*>(addr), len, PROT_READ | PROT_WRITE,
-                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
-    if (mem == MAP_FAILED) return false;
-    rw = mem;
-    return true;
-  }
-
-  bool commit() {
-    if (dual) {
-      rx = mmap(reinterpret_cast<void*>(rx_addr), len, PROT_READ | PROT_EXEC,
-                MAP_SHARED | MAP_FIXED, fd, 0);
-      if (rx != MAP_FAILED) {
-        __builtin___clear_cache(reinterpret_cast<char*>(rx_addr),
-                                reinterpret_cast<char*>(rx_addr + len));
-        munmap(rw, len);
-        rw = nullptr;
-        close(fd);
-        fd = -1;
-        return true;
-      }
-      // Fall back to anonymous RW->RX copy if shared RX mapping is rejected.
-      void* anon = mmap(reinterpret_cast<void*>(rx_addr), len, PROT_READ | PROT_WRITE,
-                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
-      if (anon == MAP_FAILED) {
-        abort();
-        return false;
-      }
-      memcpy(anon, rw, len);
-      munmap(rw, len);
-      rw = anon;
-      close(fd);
-      fd = -1;
-      dual = false;
-      rx = nullptr;
-    }
-    __builtin___clear_cache(reinterpret_cast<char*>(rx_addr),
-                            reinterpret_cast<char*>(rx_addr + len));
-    if (mprotect(rw, len, PROT_READ | PROT_EXEC) != 0) {
-      abort();
-      return false;
-    }
-    rx = rw;
-    rw = nullptr;
-    return true;
-  }
-
-  void abort() {
-    if (rw) {
-      munmap(rw, len);
-      rw = nullptr;
-    }
-    if (rx) {
-      munmap(rx, len);
-      rx = nullptr;
-    }
-    if (fd >= 0) {
-      close(fd);
-      fd = -1;
-    }
-    dual = false;
-  }
-};
 
 // Builds a userspace fast-svc trampoline page at `tramp` (size `tramp_len`) for `sites`.
 // Layout:
@@ -543,11 +485,11 @@ bool emit_svc_trampoline(uint64_t tramp, uint64_t tramp_len, const std::vector<u
   uint64_t need = pc_table_off + sites.size() * 8;
   if (need > tramp_len || pc_table_off - 4 >= (1ull << 20)) return false;
 
-  ExecTrampoline tr;
-  if (!tr.begin(tramp, tramp_len, "idroid-fast-svc")) return false;
+  void* mem = mmap(reinterpret_cast<void*>(tramp), tramp_len, PROT_READ | PROT_WRITE,
+                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+  if (mem == MAP_FAILED) return false;
 
-  auto* w = static_cast<uint32_t*>(tr.rw);
-  auto* rw_base = static_cast<uint8_t*>(tr.rw);
+  auto* w = reinterpret_cast<uint32_t*>(tramp);
   constexpr uint32_t kOffTmp15 = static_cast<uint32_t>(__builtin_offsetof(ThreadHost, tmp_x15));
   constexpr uint32_t kOffTmp16 = static_cast<uint32_t>(__builtin_offsetof(ThreadHost, tmp_x16));
   constexpr uint32_t kOffFastPc = static_cast<uint32_t>(__builtin_offsetof(ThreadHost, fast_uc) +
@@ -561,23 +503,27 @@ bool emit_svc_trampoline(uint64_t tramp, uint64_t tramp_len, const std::vector<u
   w[4] = 0x58000000u | (2u << 5) | 16u;  // ldr x16, [pc, #8] (+0x18)
   w[5] = 0xD61F0200u;  // br x16
   uint64_t host_entry = reinterpret_cast<uint64_t>(&idroid_fast_svc_entry);
-  memcpy(rw_base + 0x18, &host_entry, 8);
+  memcpy(reinterpret_cast<void*>(tramp + 0x18), &host_entry, 8);
 
   for (size_t i = 0; i < sites.size(); ++i) {
     uint64_t t_addr = tramp + 0x20 + i * 16;
-    auto* tw = reinterpret_cast<uint32_t*>(rw_base + 0x20 + i * 16);
+    uint32_t* tw = reinterpret_cast<uint32_t*>(t_addr);
     tw[0] = kMrsTpidrEl0 | 17u;  // mrs x17, tpidr_el0
     tw[1] = 0xF9000000u | ((kOffTmp16 / 8) << 10) | (17u << 5) | 16u;  // str x16, [x17, #TH_TMP16]
     tw[2] = 0xD2800000u | (static_cast<uint32_t>(i) << 5) | 16u;  // movz x16, #i
     if (!encode_b(t_addr + 12, tramp, &tw[3])) {
-      tr.abort();
+      munmap(mem, tramp_len);
       return false;
     }
     uint64_t ret_pc = sites[i] + 4;
-    memcpy(rw_base + pc_table_off + i * 8, &ret_pc, 8);
+    memcpy(reinterpret_cast<void*>(tramp + pc_table_off + i * 8), &ret_pc, 8);
   }
 
-  if (!tr.commit()) return false;
+  __builtin___clear_cache(reinterpret_cast<char*>(tramp), reinterpret_cast<char*>(tramp + tramp_len));
+  if (mprotect(mem, tramp_len, PROT_READ | PROT_EXEC) != 0) {
+    munmap(mem, tramp_len);
+    return false;
+  }
   vm::mark(tramp, tramp_len, true);
   return true;
 }
@@ -604,66 +550,225 @@ void patch_pages_words(std::vector<std::pair<uint64_t, uint32_t>>& patches) {
 // fwprep rewrites TPIDRRO_EL0 reads to mov xN, x18. Some callers use x18 as a
 // scratch register across calls into libsystem. Read the current thread's TSD
 // without disturbing the caller's x18, even when it holds a valid address.
-bool is_tsd_read(uint32_t insn) {
-  const uint32_t rd = insn & 31;
-  return (insn & 0xFFFFFFE0u) == 0xAA1203E0u && rd != 18 && rd != 31;
+//
+// Older caches have no record of which moves came from TPIDRRO_EL0. Rely
+// on the platform register convention only in libSystem and the Objective-C
+// runtime's pure __TEXT,__text. Keep corecrypto's self-checked code intact (as in
+// fwprep's codeKeep). Never infer a TSD read from a mov in application code.
+bool is_tsd_library(std::string_view name) {
+  // objc_autoreleasePoolPush reads the pool for the current thread here.
+  if (name == "/usr/lib/libobjc.A.dylib") return true;
+  constexpr std::string_view dir = "/usr/lib/system/";
+  if (!name.starts_with(dir) || name == kCoreCrypto) return false;
+  name.remove_prefix(dir.size());
+  return name.starts_with("lib") && name.ends_with(".dylib") && name.find('/') == name.npos;
 }
 
+bool is_tsd_read(uint32_t insn) {
+  const uint32_t rd = insn & 31;
+  return (insn & 0xFFFFFFE0u) == kMovFromX18 && rd != 18 && rd != 31;
+}
+
+// The fields of ThreadHost that stubs load.
+constexpr uint32_t kOffTsd = __builtin_offsetof(ThreadHost, tsd);
+constexpr uint32_t kOffCpuRegister = __builtin_offsetof(ThreadHost, cpu_register);
+static_assert(kOffTsd % 8 == 0 && kOffTsd / 8 < 4096);
+static_assert(kOffCpuRegister % 8 == 0 && kOffCpuRegister / 8 < 4096);
+
 // B to the stub and back, changing only the original destination register.
-bool emit_tsd_read(uint32_t* stub, uint64_t stub_addr, uint64_t site, uint32_t rd, uint32_t* branch) {
-  constexpr uint32_t off = __builtin_offsetof(ThreadHost, tsd);
-  static_assert(off % 8 == 0 && off / 8 < 4096);
-  if (!encode_b(site, stub_addr, branch) || !encode_b(stub_addr + 8, site + 4, &stub[2])) return false;
+bool emit_host_read(uint32_t* stub, uint64_t site, uint32_t rd, uint32_t off, uint32_t* branch) {
+  const uint64_t at = reinterpret_cast<uint64_t>(stub);
+  if (rd == 31) return false;  // as the base of a load it would be sp
+  if (!encode_b(site, at, branch) || !encode_b(at + 8, site + 4, &stub[2])) return false;
   stub[0] = kMrsTpidrEl0 | rd;                                 // mrs xN, tpidr_el0
-  stub[1] = 0xF9400000u | ((off / 8) << 10) | (rd << 5) | rd;  // ldr xN, [xN, #tsd]
+  stub[1] = 0xF9400000u | ((off / 8) << 10) | (rd << 5) | rd;  // ldr xN, [xN, #off]
   return true;
 }
 
-void patch_tsd_reads(vm::Range text) {
-  std::vector<std::pair<uint64_t, uint32_t>> patches;
-  for (uint64_t pc = text.lo; pc + 4 <= text.hi; pc += 4) {
-    const uint32_t insn = *reinterpret_cast<const uint32_t*>(pc);
-    if (is_tsd_read(insn)) patches.emplace_back(pc, insn & 31);
-  }
-  if (patches.empty()) return;
+using TSDSites = std::vector<std::pair<uint64_t, uint32_t>>;
 
+// Builds the stubs for `sites` (PC and Rd, sorted), which load the ThreadHost field at `off`,
+// and turns each Rd into the word that branches to its stub. False: none, `sites` as it was.
+bool emit_host_reads(TSDSites& sites, uint32_t off) {
   // The first gap after a subcache can be over 120 MiB away. Check both
-  // branches before publishing any of this image's sites.
-  const uint64_t len = vm::round_up(patches.size() * 12);
-  const uint64_t addr = alloc_trampoline_near(patches.front().first, patches.back().first + 4,
-                                              len, 1ull << 27);
-  if (!addr || g_nro_ranges >= kMaxRoRanges) {
-    ILOG(kLoad, "no room for TSD stubs near %#llx", (unsigned long long)text.lo);
-    return;
-  }
-  ExecTrampoline tr;
-  if (!tr.begin(addr, len, "idroid-tsd-stubs")) return;
-  auto* stub = static_cast<uint32_t*>(tr.rw);
-  uint64_t stub_addr = addr;
-  for (auto& [pc, word] : patches) {
-    const uint32_t rd = word;
-    if (!emit_tsd_read(stub, stub_addr, pc, rd, &word)) {
-      tr.abort();
+  // branches before publishing any of this batch's sites.
+  const uint64_t len = vm::round_up(sites.size() * 12);
+  const uint64_t addr = alloc_trampoline_near(sites.front().first, sites.back().first + 4, len, 1ull << 27);
+  if (!addr || g_nro_ranges >= kMaxRoRanges) return false;
+  void* mem = mmap(reinterpret_cast<void*>(addr), len, PROT_READ | PROT_WRITE,
+                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+  if (mem == MAP_FAILED) return false;
+  auto* stub = static_cast<uint32_t*>(mem);
+  TSDSites branches = sites;
+  for (auto& [pc, word] : branches) {
+    if (!emit_host_read(stub, pc, word, off, &word)) {
       vm::release(addr, len);
-      return;
+      return false;
     }
     stub += 3;
-    stub_addr += 12;
   }
-  if (!tr.commit()) {
+  __builtin___clear_cache(static_cast<char*>(mem), reinterpret_cast<char*>(stub));
+  if (mprotect(mem, len, PROT_READ | PROT_EXEC) != 0) {
     vm::release(addr, len);
-    return;
+    return false;
   }
   vm::mark(addr, len, true);
   g_ro_ranges[g_nro_ranges++] = {addr, addr + len};
-  patch_pages_words(patches);
-  ILOG(kLoad, "patched %zu TSD reads in shared cache at %#llx", patches.size(), (unsigned long long)text.lo);
+  sites.swap(branches);
+  return true;
 }
 
-// Rewrites `mrs xN, tpidr_el0` -> `mov xN, xzr` (so TPIDR_EL0 can hold ThreadHost* in
-// guest mode) and redirects `svc #0x80` in libsystem_kernel.dylib and in-cache dyld to
-// userspace trampolines, bypassing seccomp/SIGSYS on >99% of guest traps.
-void patch_shared_cache_fast_svc(std::vector<vm::Range>& tsd_text) {
+// fwprep's writeTSDIndex records (PC << 5 | Rd) before rewriting the MRS.
+// Validate the entire index before using any entry. An empty index is
+// authoritative too: an ordinary mov from x18 must stay a mov.
+bool read_tsd_index(int dir, int map, TSDSites& sites) {
+  const vm::Range r = g_exec_maps[map];
+  char name[40];
+  snprintf(name, sizeof name, "idroid-tsd-%llx", (unsigned long long)r.lo);
+  int fd = openat(dir, name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+  if (fd < 0) return false;
+  struct stat st;
+  uint8_t hdr[32];
+  if (fstat(fd, &st) || !S_ISREG(st.st_mode) || read(fd, hdr, sizeof hdr) != sizeof hdr ||
+      memcmp(hdr, "TSD1", 4) || memcmp(hdr + 8, g_exec_sources[map].uuid, 16) || rd<uint64_t>(hdr + 24) != r.lo) {
+    close(fd);
+    return false;
+  }
+  const uint32_t count = rd<uint32_t>(hdr + 4);
+  if (count > (1u << 20) || count > (r.hi - r.lo) / 4 || st.st_size != 32 + count * 8) {
+    close(fd);
+    return false;
+  }
+  std::vector<uint64_t> entries(count);
+  const ssize_t bytes = count * 8;
+  const bool ok = !count || read(fd, entries.data(), bytes) == bytes;
+  close(fd);
+  if (!ok) return false;
+  uint64_t prev = 0;
+  for (uint64_t entry : entries) {
+    const uint64_t pc = entry >> 5;
+    if ((entry & 31) == 31 || (pc & 3) || pc < r.lo || pc + 4 > r.hi || pc <= prev) return false;
+    prev = pc;
+  }
+  for (uint64_t entry : entries) {
+    const uint64_t pc = entry >> 5;
+    const uint32_t reg = entry & 31;
+    if (pc >= g_corecrypto.lo && pc < g_corecrypto.hi) continue;
+    // Cache overlays may have replaced a site since preparation.
+    if (*reinterpret_cast<const uint32_t*>(pc) == (kMovFromX18 | reg)) sites.emplace_back(pc, reg);
+  }
+  return true;
+}
+
+// A full index can touch thousands of pages. Making them all private dirty
+// pages makes every fork copy their page tables. Build a file-backed copy of
+// each run instead, including overlays already applied. The guest still gets
+// a private RX mapping, so later writes in a child stay local to that child.
+bool map_tsd_run(const TSDSites& patches, size_t begin, size_t end, vm::Range mapping) {
+  const uint64_t lo = vm::round_down(patches[begin].first);
+  const uint64_t hi = vm::round_up(patches[end - 1].first + 4);
+  const size_t size = hi - lo;
+  if (lo < mapping.lo || hi > mapping.hi || lo % getpagesize() || size % getpagesize() ||
+      (lo < g_corecrypto.hi && hi > g_corecrypto.lo)) return false;
+  // A write past the guest's soft limit would deliver SIGXFSZ before
+  // we could fall back to the ordinary page writer.
+  struct rlimit limit;
+  if (getrlimit(RLIMIT_FSIZE, &limit) || size > limit.rlim_cur) return false;
+  int fd = static_cast<int>(syscall(SYS_memfd_create, "ikernel-tsd", 1 /* MFD_CLOEXEC */));
+  if (fd < 0) return false;
+  auto* at = reinterpret_cast<char*>(lo);
+  // A short write (e.g. out of space) or denied executable memfd must
+  // leave the original mapping intact for the ordinary patch path.
+  uint8_t buf[vm::kPage];
+  for (uint64_t page = lo; page < hi; page += vm::kPage) {
+    memcpy(buf, reinterpret_cast<const void*>(page), sizeof buf);
+    while (begin < end && patches[begin].first < page + vm::kPage) {
+      memcpy(buf + (patches[begin].first - page), &patches[begin].second, 4);
+      ++begin;
+    }
+    if (write(fd, buf, sizeof buf) != sizeof buf) {
+      close(fd);
+      return false;
+    }
+  }
+  void* rx = mmap(nullptr, size, PROT_READ | PROT_EXEC, MAP_PRIVATE, fd, 0);
+  if (rx == MAP_FAILED) {
+    close(fd);
+    return false;
+  }
+  if (mremap(rx, size, size, MREMAP_MAYMOVE | MREMAP_FIXED, at) == MAP_FAILED) {
+    // A late MREMAP_FIXED failure may already have unmapped the destination.
+    // Restore the whole patched run from the still-open file before continuing.
+    munmap(rx, size);
+    if (mmap(at, size, PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_FIXED, fd, 0) == MAP_FAILED)
+      fatal("map TSD run at %#llx: %s", (unsigned long long)lo, strerror(errno));
+  }
+  close(fd);
+  __builtin___clear_cache(at, at + size);
+  memobj::bump_maps_gen(lo, hi);
+  return true;
+}
+
+void patch_tsd_branches(TSDSites& patches, vm::Range mapping) {
+  if (!mapping.hi) return patch_pages_words(patches);
+  // Indexed sites are sorted and confined to one executable mapping. Bridge
+  // short gaps to limit the number of VMAs inherited at fork. Never copy
+  // through corecrypto or across a mapping boundary.
+  constexpr uint64_t kMaxGap = 384 << 10;
+  size_t pending = 0;
+  for (size_t i = 0; i < patches.size();) {
+    size_t j = i + 1;
+    for (; j < patches.size(); ++j) {
+      const uint64_t prev = vm::round_up(patches[j - 1].first + 4);
+      const uint64_t next = vm::round_down(patches[j].first);
+      if (next > prev + kMaxGap || (prev <= g_corecrypto.lo && next >= g_corecrypto.hi)) break;
+    }
+    if (!map_tsd_run(patches, i, j, mapping)) {
+      for (size_t k = i; k < j; ++k) patches[pending++] = patches[k];
+    }
+    i = j;
+  }
+  patches.resize(pending);
+  patch_pages_words(patches);
+}
+
+void patch_tsd_sites(TSDSites& patches, vm::Range mapping = {}) {
+  if (patches.empty()) return;
+  const uint64_t first = patches.front().first;
+  if (!emit_host_reads(patches, kOffTsd)) {
+    ILOG(kLoad, "no TSD stubs near %#llx", (unsigned long long)first);
+    return;
+  }
+  const size_t count = patches.size();
+  patch_tsd_branches(patches, mapping);
+  ILOG(kLoad, "patched %zu TSD reads in shared cache at %#llx", count, (unsigned long long)first);
+}
+
+void patch_tsd_reads(int dir, const std::vector<vm::Range>& legacy) {
+  for (int i = 0; i < g_nexec_maps; ++i) {
+    TSDSites sites;
+    if (read_tsd_index(dir, i, sites)) {
+      // Share a stub allocation across the images of each executable mapping.
+      patch_tsd_sites(sites, g_exec_maps[i]);
+      continue;
+    }
+    const vm::Range r = g_exec_maps[i];
+    for (auto text : legacy) {
+      if (text.lo < r.lo || text.hi > r.hi) continue;
+      sites.clear();
+      for (uint64_t pc = text.lo; pc + 4 <= text.hi; pc += 4) {
+        const uint32_t insn = *reinterpret_cast<const uint32_t*>(pc);
+        if (is_tsd_read(insn)) sites.emplace_back(pc, insn & 31);
+      }
+      patch_tsd_sites(sites);
+    }
+  }
+}
+
+// Redirects `svc #0x80` in libsystem_kernel.dylib and in-cache dyld to userspace trampolines,
+// bypassing seccomp/SIGSYS on >99% of guest traps. On the same pass it finds what is patched
+// after it: the code to search for TSD reads, and the reads of TPIDR_EL0, by image.
+void patch_shared_cache_fast_svc(std::vector<vm::Range>& tsd_text, std::vector<TSDSites>& cpu_reads) {
   const uint64_t base = g_cache.base;
   if (!base) return;
   uint32_t images[2];  // imagesOffset, imagesCount
@@ -671,7 +776,7 @@ void patch_shared_cache_fast_svc(std::vector<vm::Range>& tsd_text) {
   if (images[1] > 20000) return;
 
   std::vector<std::pair<uint64_t, uint32_t>> word_patches;
-  size_t total_svc = 0, total_tpidr = 0;
+  size_t total_svc = 0;
 
   for (uint32_t idx = 0; idx < images[1]; ++idx) {
     struct { uint64_t address, mod_time, inode; uint32_t path_offset, pad; } info;
@@ -682,7 +787,7 @@ void patch_shared_cache_fast_svc(std::vector<vm::Range>& tsd_text) {
                    strcmp(name, "/System/Library/Frameworks/IOKit.framework/Versions/A/IOKit") == 0 ||
                    strcmp(name, "/System/Library/Frameworks/IOKit.framework/IOKit") == 0);
     const bool is_pthread = strcmp(name, "/usr/lib/system/libsystem_pthread.dylib") == 0;
-    const bool do_tsd = is_pthread || strcmp(name, "/usr/lib/system/libsystem_platform.dylib") == 0;
+    const bool do_tsd = is_tsd_library(name);
     bool do_tpidr = do_svc || is_pthread ||
                     strcmp(name, "/usr/lib/system/libsystem_malloc.dylib") == 0 ||
                     strcmp(name, "/usr/lib/system/libdispatch.dylib") == 0;
@@ -694,6 +799,7 @@ void patch_shared_cache_fast_svc(std::vector<vm::Range>& tsd_text) {
     const uint8_t* cmds = reinterpret_cast<const uint8_t*>(info.address + 32);
 
     std::vector<uint64_t> svc_sites;
+    TSDSites tpidr_sites;
     for (uint32_t at = 0, k = 0; k < mh[4] && at + 8 <= mh[5]; ++k) {
       uint32_t cmd = rd<uint32_t>(cmds + at), len = rd<uint32_t>(cmds + at + 4);
       if (len < 8 || len > mh[5] - at) break;
@@ -712,9 +818,11 @@ void patch_shared_cache_fast_svc(std::vector<vm::Range>& tsd_text) {
                 return saddr >= r.lo && saddr < r.hi && ssize <= r.hi - saddr;
               };
               if ((saddr & 3) || !std::any_of(g_exec_maps, g_exec_maps + g_nexec_maps, contains)) continue;
-              // A prepared read is indistinguishable from a plain mov. Restrict
-              // this to pure code in these two libraries, where x18 is reserved.
-              if ((sflags & 0x80000000u) &&
+              const uint64_t seg = rd<uint64_t>(cmds + at + 24);
+              const uint64_t size = rd<uint64_t>(cmds + at + 32);
+              if (saddr >= seg && saddr - seg < size && ssize <= size - (saddr - seg) &&
+                  (sflags & 0x80000000u) &&
+                  !strncmp(reinterpret_cast<const char*>(cmds + at + 8), "__TEXT", 16) &&
                   !strncmp(reinterpret_cast<const char*>(sect), "__text", 16) &&
                   !strncmp(reinterpret_cast<const char*>(sect + 16), "__TEXT", 16))
                 tsd_text.push_back({saddr, saddr + ssize});
@@ -725,8 +833,7 @@ void patch_shared_cache_fast_svc(std::vector<vm::Range>& tsd_text) {
             for (uint64_t i = 0; i < nw; ++i) {
               uint32_t insn = w[i];
               if (do_tpidr && (insn & kMrsTpidrMask) == kMrsTpidrEl0) {
-                word_patches.emplace_back(saddr + i * 4, kMovFromXzr | (insn & 31u));
-                ++total_tpidr;
+                tpidr_sites.emplace_back(saddr + i * 4, insn & 31u);
               } else if (do_svc && insn == kSvcInsn && i + 1 < nw && is_safe_svc_next(w[i + 1])) {
                 // Keep sigreturn (184) and indirect syscall (0) on the SIGSYS path so Linux's
                 // rt_sigreturn restores all 31 GPRs (including live x17), FPCR/FPSR, and uc_sigmask.
@@ -740,6 +847,11 @@ void patch_shared_cache_fast_svc(std::vector<vm::Range>& tsd_text) {
         }
       }
       at += len;
+    }
+
+    if (!tpidr_sites.empty()) {
+      std::sort(tpidr_sites.begin(), tpidr_sites.end());
+      cpu_reads.push_back(std::move(tpidr_sites));
     }
 
     if (!svc_sites.empty()) {
@@ -763,7 +875,24 @@ void patch_shared_cache_fast_svc(std::vector<vm::Range>& tsd_text) {
   }
 
   patch_pages_words(word_patches);
-  ILOG(kLoad, "fast-svc: patched %zu svc + %zu tpidr_el0 sites in shared cache", total_svc, total_tpidr);
+  ILOG(kLoad, "fast-svc: patched %zu svc sites in shared cache", total_svc);
+}
+
+// Has each `mrs xN, tpidr_el0` load the thread's cpu_register instead (TPIDR_EL0 holds
+// ThreadHost* in guest mode), or 0 where a stub for that cannot be made. The images are too
+// far apart for one region of stubs: each has its own. Only after reserve_pacga_regions: these
+// stubs go where they find room within reach, those regions have to begin where the code ends.
+void patch_cpu_reads(std::vector<TSDSites>& images) {
+  std::vector<std::pair<uint64_t, uint32_t>> word_patches;
+  size_t total = 0, zero = 0;
+  for (TSDSites& sites : images) {
+    const bool stubs = emit_host_reads(sites, kOffCpuRegister);
+    total += sites.size();
+    if (!stubs) zero += sites.size();
+    for (auto& [pc, word] : sites) word_patches.emplace_back(pc, stubs ? word : kMovFromXzr | word);
+  }
+  patch_pages_words(word_patches);
+  ILOG(kLoad, "patched %zu tpidr_el0 reads in shared cache, %zu of them to 0", total, zero);
 }
 
 
@@ -808,10 +937,7 @@ constexpr uint64_t kPacgaRegionBytes = 0x80000;  // 512 KiB: some 7,700 stubs
 void reserve_pacga_regions() {
   g_npacga_regions = 0;
   g_pacga_sites = 0;
-  g_pacga_keep = {};
   if (!isa_compat::pacga_stubs()) return;
-  // corecrypto's FIPS self-test hashes its own __TEXT (tools/fwprep/cache.go: codeKeep).
-  g_pacga_keep = image_text("/usr/lib/system/libcorecrypto.dylib");
   for (int i = 0; i < g_nexec_maps && g_npacga_regions < kMaxPacgaRegions; ++i) {
     const uint64_t lo = vm::round_up(g_exec_maps[i].hi);
     if (lo < vm::kSharedRegionBase || lo + kPacgaRegionBytes > vm::kNestingStart) continue;
@@ -870,6 +996,19 @@ const char* known_path(uint64_t dev, uint64_t ino) {
   return nullptr;
 }
 
+const char* cache_region_path(const char* name, uint64_t lo, uint64_t hi, uint64_t& off) {
+  if (strcmp(name, "/memfd:ikernel-tsd (deleted)") && strcmp(name, "/memfd:ikernel-tsd")) return name;
+  // Subcaches have the same layout in every guest process. A later
+  // mprotect may have split a run, so use the queried VMA's start.
+  for (int i = 0; i < g_nexec_maps; ++i) {
+    const auto r = g_exec_maps[i];
+    if (lo < r.lo || hi > r.hi || off > lo - r.lo) continue;
+    off = g_exec_sources[i].file_off + (lo - r.lo);
+    return g_exec_sources[i].host_path.c_str();
+  }
+  return name;
+}
+
 const char* shared_cache_dir() {
   // iOS keeps the cache in the OS cryptex; watchOS keeps it on System; macOS uses System/Library/dyld.
   static const char* const kDirs[] = {
@@ -882,17 +1021,11 @@ const char* shared_cache_dir() {
   if (found) return found;
   for (const char* d : kDirs) {
     char guest[path::kMax], host[path::kMax];
-    snprintf(guest, sizeof guest, "%s/dyld_shared_cache_arm64e", d);
+    int glen = snprintf(guest, sizeof guest, "%s/dyld_shared_cache_arm64e", d);
+    if (glen < 0 || static_cast<size_t>(glen) >= sizeof guest) continue;
     if (path::resolve(guest, true, host) == 0 && access(host, R_OK) == 0) return found = d;
   }
   return found = kDirs[0];
-}
-
-bool cache_readonly_range(uint64_t address, uint64_t size) {
-  if (address < g_cache.base || !vm::range_in_guest(address, size)) return false;
-  for (int i = 0; i < g_nro_ranges; ++i)
-    if (address >= g_ro_ranges[i].lo && address + size <= g_ro_ranges[i].hi) return true;
-  return false;
 }
 
 void map_shared_cache(const char* guest_dir) {
@@ -910,31 +1043,46 @@ void map_shared_cache(const char* guest_dir) {
   DIR* d = opendir(host);
   if (!d) fatal("cache dir %s: %s", host, strerror(errno));
   char main_path[path::kMax];
-  snprintf(main_path, sizeof main_path, "%s/dyld_shared_cache_arm64e", host);
+  int mlen = snprintf(main_path, sizeof main_path, "%s/dyld_shared_cache_arm64e", host);
+  if (mlen < 0 || static_cast<size_t>(mlen) >= sizeof main_path) fatal("cache dir %s too long", host);
   map_cache_file(main_path, true);
   if (!g_cache.base) fatal("no shared cache at %s", main_path);
   while (dirent* e = readdir(d)) {
     if (!is_cache_file(e->d_name) || strcmp(e->d_name, "dyld_shared_cache_arm64e") == 0) continue;
     char p[path::kMax];
-    snprintf(p, sizeof p, "%s/%s", host, e->d_name);
+    int plen = snprintf(p, sizeof p, "%s/%s", host, e->d_name);
+    if (plen < 0 || static_cast<size_t>(plen) >= sizeof p) fatal("cache path %s/%s too long", host, e->d_name);
     map_cache_file(p, false);
   }
-  closedir(d);
-  wallpaper_jpeg::load_metadata(host);
   g_cache_metal = needs_metal();
   if (g_cache_metal) {
-    restore_metal_compositor();
+    // An iPad's QuartzCore is the phone's, at the phone's addresses (restore_metal_compositor
+    // looks before it writes). macOS has no CPU-only QuartzCore patches to undo.
+    if (identity::ios()) restore_metal_compositor();
+    else if (!identity::mac())
+      apply_cache_words(host, gpu::kept_from("backboardd") ? "idroid-restore-apps" : "idroid-restore");
   }
   // Even GPU-backed extensions send their snapshots to the CPU window server.
   if (identity::ios() && (!gpu::present() || gpu::kept_from("backboardd"))) {
     apply_cache_words(host, "idroid-cpu");
   }
+  if (identity::ios()) apply_cache_words(host, "idroid-always");
   g_cache_cpu_apps = needs_cpu_apps();
   if (g_cache_cpu_apps) apply_cache_words(host, "idroid-cpu-apps");
   if (identity::phone()) set_counter_rate();
   std::vector<vm::Range> tsd_text;
-  patch_shared_cache_fast_svc(tsd_text);
+  std::vector<TSDSites> cpu_reads;
+  patch_shared_cache_fast_svc(tsd_text, cpu_reads);
   make_dynamic_region(guest_dir);
+  {
+    char soft_stamp[path::kMax];
+    if (path::resolve("/System/Library/Caches/idroid/soft-pacga.version", true, soft_stamp) == 0 &&
+        access(soft_stamp, R_OK) == 0) {
+      isa_compat::set_soft_pacga(true);
+    }
+  }
+  // corecrypto's FIPS self-test hashes its own __TEXT (tools/fwprep/cache.go: codeKeep).
+  g_corecrypto = image_text(kCoreCrypto);
   reserve_pacga_regions();
   if (g_cache.dynamic_offset && g_cache.dynamic_size) {
     uint64_t daddr = g_cache.base + g_cache.dynamic_offset;
@@ -945,7 +1093,9 @@ void map_shared_cache(const char* guest_dir) {
       g_cache_overflow = true;
     }
   }
-  for (auto text : tsd_text) patch_tsd_reads(text);
+  patch_cpu_reads(cpu_reads);
+  patch_tsd_reads(dirfd(d), tsd_text);
+  closedir(d);
   if (!g_cache_overflow && g_nro_ranges > 0) {
     std::sort(g_ro_ranges, g_ro_ranges + g_nro_ranges,
               [](const vm::Range& a, const vm::Range& b) { return a.lo < b.lo; });
@@ -978,7 +1128,7 @@ void map_shared_cache(const char* guest_dir) {
 }
 
 void patch_pacga(uint64_t site, uint32_t insn) {
-  if (!g_npacga_regions || (site >= g_pacga_keep.lo && site < g_pacga_keep.hi)) return;
+  if (!g_npacga_regions || (site >= g_corecrypto.lo && site < g_corecrypto.hi)) return;
   // A thread that finds another patching goes on trapping here until a later run.
   if (g_pacga_lock.test_and_set(std::memory_order_acquire)) return;
   struct Unlock {
@@ -995,7 +1145,8 @@ void patch_pacga(uint64_t site, uint32_t insn) {
     if (!pacga::region_has_room(r, pacga::kStubBytes, &used)) continue;
     uint32_t stub[pacga::kStubBytes / 4], branch;
     const uint64_t at = r.lo + used;
-    const size_t size = pacga::emit_stub(stub, at, r.lo + pacga::kRoutineEntry, site, insn);
+    const uint32_t stub_insn = pacga::decode_soft_pacga(insn);
+    const size_t size = pacga::emit_stub(stub, at, r.lo + pacga::kRoutineEntry, site, stub_insn);
     if (!size || !pacga::region_has_room(r, size) || !pacga::encode_b(site, at, &branch)) continue;
     // The stub first, then publish `used`, then the site word: a thread that sees
     // `branch` at `site` also sees the stub in `[r.lo + kRoutineBytes, r.lo + used)`.
@@ -1010,7 +1161,7 @@ void patch_pacga(uint64_t site, uint32_t insn) {
 }
 
 bool is_pacga_branch(uint64_t site, uint32_t insn) {
-  if (!g_npacga_regions || (site >= g_pacga_keep.lo && site < g_pacga_keep.hi)) return false;
+  if (!g_npacga_regions || (site >= g_corecrypto.lo && site < g_corecrypto.hi)) return false;
   bool code = false;
   for (int i = 0; i < g_nexec_maps && !code; ++i)
     code = site >= g_exec_maps[i].lo && site + 4 <= g_exec_maps[i].hi;
@@ -1048,20 +1199,38 @@ void reset_and_map_shared_cache(const char* guest_dir) {
   map_shared_cache(guest_dir);
 }
 
+static bool rewrite_thread_read(uint32_t& insn) {
+  if ((insn & kMrsTpidrMask) == 0xD53BD060u) {
+    insn = kMovFromX18 | (insn & 31);
+  } else if ((insn & kMrsTpidrMask) == kMrsTpidrEl0) {
+    insn = kMovFromXzr | (insn & 31);
+  } else {
+    return false;
+  }
+  return true;
+}
+
 void rewrite_tpidrro(uint64_t addr, uint64_t len) {
   // mrs xN, tpidrro_el0 -> mov xN, x18 (guest thread pointer lives in x18);
   // mrs xN, tpidr_el0   -> mov xN, xzr (guest CPU 0; TPIDR_EL0 holds ThreadHost*).
+  // Both opcodes share the top 26 bits: (w & 0xFFFFFFC0) == 0xD53BD040.
   auto* w = reinterpret_cast<uint32_t*>(addr);
-  uint64_t n = len / 4, hits = 0;
-  for (uint64_t i = 0; i < n; ++i) {
-    if ((w[i] & 0xFFFFFFE0u) == 0xD53BD060u) {
-      w[i] = 0xAA1203E0u | (w[i] & 31);
-      ++hits;
-    } else if ((w[i] & kMrsTpidrMask) == kMrsTpidrEl0) {
-      w[i] = kMovFromXzr | (w[i] & 31);
-      ++hits;
+  uint64_t n = len / 4, hits = 0, i = 0;
+#if defined(__aarch64__)
+  const uint32x4_t mask = vdupq_n_u32(0xFFFFFFC0u);
+  const uint32x4_t target = vdupq_n_u32(0xD53BD040u);
+  for (; i + 16 <= n; i += 16) {
+    const uint32x4_t m0 = vceqq_u32(vandq_u32(vld1q_u32(w + i + 0), mask), target);
+    const uint32x4_t m1 = vceqq_u32(vandq_u32(vld1q_u32(w + i + 4), mask), target);
+    const uint32x4_t m2 = vceqq_u32(vandq_u32(vld1q_u32(w + i + 8), mask), target);
+    const uint32x4_t m3 = vceqq_u32(vandq_u32(vld1q_u32(w + i + 12), mask), target);
+    const uint32x4_t any = vorrq_u32(vorrq_u32(m0, m1), vorrq_u32(m2, m3));
+    if (vmaxvq_u32(any) != 0) {
+      for (uint64_t j = i; j < i + 16; ++j) hits += rewrite_thread_read(w[j]);
     }
   }
+#endif
+  for (; i < n; ++i) hits += rewrite_thread_read(w[i]);
   if (hits) {
     __builtin___clear_cache(reinterpret_cast<char*>(addr), reinterpret_cast<char*>(addr + len));
     ILOG(kLoad, "rewrote %llu tpidr reads at %#llx", (unsigned long long)hits, (unsigned long long)addr);
@@ -1092,51 +1261,77 @@ static void find_dyld_info(const uint8_t* seg, uint32_t cmdsize, uint64_t mapped
 static bool read_macho_header(int fd, const char* guest_path, uint64_t& base, uint64_t& limit,
                               uint8_t (&hdr)[macho::kHeaderSize]) {
   if (limit < sizeof hdr) return false;
-  const ssize_t got = pread(fd, hdr, sizeof hdr, 0);
-  if (got >= 8) {
-    uint32_t magic = be32(hdr);
-    if (magic == 0xCAFEBABE || magic == 0xCAFEBABF) {
-      bool wide = magic == 0xCAFEBABF;
-      uint32_t n = be32(hdr + 4), entsize = wide ? 32 : 20;
-      std::vector<uint8_t> arch(entsize);
-      bool found = false;
-      // Universal Mac binaries can carry both arm64 and arm64e. Keep the first
-      // usable arm64 slice as a fallback while looking for the native arm64e one.
-      const uint64_t file_size = limit;
-      for (uint32_t i = 0; i < n; ++i) {
-        if (pread(fd, arch.data(), entsize, 8 + static_cast<off_t>(i) * entsize) !=
-            static_cast<ssize_t>(entsize))
-          break;
-        if (be32(arch.data()) != 0x0100000C) continue;
-        uint64_t off = wide ? be64(arch.data() + 8) : be32(arch.data() + 8);
-        uint64_t size = wide ? be64(arch.data() + 16) : be32(arch.data() + 12);
-        bool arm64e = (be32(arch.data() + 4) & 0x00ffffff) == 2;
-        if ((!found || arm64e) && off <= file_size && size <= file_size - off) {
-          base = off;
-          limit = size;
-          found = true;
-          break;
-        }
+  if (!pread_all(fd, hdr, sizeof hdr, 0)) return false;
+  uint32_t magic = be32(hdr);
+  if (magic == 0xCAFEBABE || magic == 0xCAFEBABF) {
+    bool wide = magic == 0xCAFEBABF;
+    uint32_t n = be32(hdr + 4), entsize = wide ? 32 : 20;
+    const uint64_t file_size = limit;
+    const uint64_t max_n = file_size > 8 ? (file_size - 8) / entsize : 0;
+    if (uint64_t{n} > max_n) n = static_cast<uint32_t>(max_n);
+    std::vector<uint8_t> arch(entsize);
+    bool found = false;
+    // Universal Mac binaries can carry both arm64 and arm64e. Keep the first
+    // usable arm64 slice as a fallback while looking for the native arm64e one.
+    for (uint32_t i = 0; i < n; ++i) {
+      const uint64_t off_ent = 8 + uint64_t{i} * entsize;
+      if (!pread_all(fd, arch.data(), entsize, off_ent)) break;
+      if (be32(arch.data()) != 0x0100000C) continue;
+      uint64_t off = wide ? be64(arch.data() + 8) : be32(arch.data() + 8);
+      uint64_t size = wide ? be64(arch.data() + 16) : be32(arch.data() + 12);
+      bool arm64e = (be32(arch.data() + 4) & 0x00ffffff) == 2;
+      if ((!found || arm64e) && off <= file_size && size <= file_size - off) {
+        base = off;
+        limit = size;
+        found = true;
+        if (arm64e || !identity::mac()) break;
       }
-      if (!found) return false;
-      ILOG(kLoad, "fat %s: slice at %#llx+%#llx", guest_path, (unsigned long long)base,
-           (unsigned long long)limit);
-    } else if (got == sizeof hdr) {
-      return true;
     }
+    if (!found) return false;
+    ILOG(kLoad, "fat %s: slice at %#llx+%#llx", guest_path, (unsigned long long)base,
+         (unsigned long long)limit);
+    return limit >= sizeof hdr && pread_all(fd, hdr, sizeof hdr, base);
   }
-  // Read the selected slice, or retry a short probe as before.
-  return limit >= sizeof hdr && pread(fd, hdr, sizeof hdr, static_cast<off_t>(base)) == sizeof hdr;
+  return true;
+}
+
+// exec runs single-threaded. A child of launchd inherits the index for the
+// sealed dynamic linker. Keep only indices into this segment: a new slide
+// still gets its own branches, and the writable mappings are always fresh.
+static const std::vector<uint32_t>& dyld_candidates(const struct stat& file, uint64_t offset,
+                                                    const uint32_t* words, uint64_t size) {
+  static struct stat previous{};
+  static uint64_t start, length;
+  static std::vector<uint32_t> indices;
+  auto same_time = [](timespec a, timespec b) { return a.tv_sec == b.tv_sec && a.tv_nsec == b.tv_nsec; };
+  if (previous.st_dev != file.st_dev || previous.st_ino != file.st_ino || previous.st_size != file.st_size ||
+      !same_time(previous.st_mtim, file.st_mtim) || !same_time(previous.st_ctim, file.st_ctim) ||
+      offset != start || size != length) {
+    indices.clear();
+    for (uint32_t i = 0; i < size / 4; ++i) {
+      if ((words[i] & 0xFFFFFFC0u) == kMrsTpidrEl0 || words[i] == kSvcInsn) indices.push_back(i);
+    }
+    previous = file;
+    start = offset;
+    length = size;
+  }
+  return indices;
+}
+
+static void flush_word(uint32_t* word) {
+  __builtin___clear_cache(reinterpret_cast<char*>(word), reinterpret_cast<char*>(word + 1));
 }
 
 static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
   *out = Image{};
   char host[path::kMax], canonical[path::kMax];
   if (int e = path::resolve(guest_path, true, host, canonical)) return e;
+  trap::VolumeAccess opening(host);
+  if (!opening) return darwin::EBUSY_;
   int fd = open(host, O_RDONLY | O_CLOEXEC);
   if (fd < 0) return darwin::err(errno);
   struct stat st;
-  fstat(fd, &st);
+  if (fstat(fd, &st)) { int e = darwin::err(errno); close(fd); return e; }
   uint64_t base = 0, limit = st.st_size > 0 ? static_cast<uint64_t>(st.st_size) : 0;
   uint8_t hdr[macho::kHeaderSize];
   if (!read_macho_header(fd, guest_path, base, limit, hdr)) {
@@ -1158,10 +1353,28 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
   }
   std::vector<uint8_t> command_bytes(sizeofcmds);
   uint8_t* cmds = command_bytes.data();
-  if (pread(fd, cmds, sizeofcmds, static_cast<off_t>(base) + macho::kHeaderSize) !=
-      static_cast<ssize_t>(sizeofcmds)) { close(fd); return 8; }
+  if (!pread_all(fd, cmds, sizeofcmds, base + macho::kHeaderSize)) { close(fd); return 8; }
+  // Code the App Store encrypted is refused before anything of the file is mapped.
+  for (uint32_t i = 0, off = 0; i < ncmds; ++i) {
+    uint32_t cmd, size = macho::command_at(cmds, sizeofcmds, off, &cmd);
+    if (!size) { close(fd); return 8; }
+    if (cmd == macho::kEncryptionInfo || cmd == macho::kEncryptionInfo64) {
+      uint32_t at = 0, len = 0;
+      if (int e = macho::encrypted_errno(cmds + off, size, &at, &len)) {
+        // Say why: the errno alone reads like a broken file.
+        if (e == 80 /* EAUTH */)
+          logf("ikernel: %s is still encrypted by the App Store (%#x bytes at %#x): it cannot run",
+               guest_path, len, at);
+        close(fd);
+        return e;
+      }
+    }
+    off += size;
+  }
   uint64_t mh = 0, entry = 0;
   uint32_t platform = 2;
+  uint8_t cdhash[20] = {};
+  bool has_cdhash = false;
   const long host_page = sysconf(_SC_PAGESIZE);
   // dyld is linked at 0: slide it to a free range above the executable, as XNU does.
   // PIE executables also receive a non-zero page-aligned ASLR slide, matching XNU
@@ -1218,6 +1431,13 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
     if (cmd == 0x32 /* LC_BUILD_VERSION */ && size >= 12) {
       platform = rd<uint32_t>(cmds + off + 8);
     }
+    if (filetype == 2 && cmd == 0x1d /* LC_CODE_SIGNATURE */ && size >= 16) {
+      const uint32_t dataoff = rd<uint32_t>(cmds + off + 8);
+      const uint32_t datasize = rd<uint32_t>(cmds + off + 12);
+      if (datasize >= 12 && (!limit || (dataoff <= limit && datasize <= limit - dataoff))) {
+        has_cdhash = trap::codesign_parse::parse_cdhash_at(fd, base + dataoff, datasize, cdhash);
+      }
+    }
     if (cmd == 0x5 /* LC_UNIXTHREAD */ && size >= 16 + 34 * 8 /* flavor, count, ARM_THREAD_STATE64 */ &&
         rd<uint32_t>(cmds + off + 8) == 6 /* ARM_THREAD_STATE64 */) {
       entry = rd<uint64_t>(cmds + off + 16 + 32 * 8) + slide;  // pc after x0..x28, fp, lr, sp
@@ -1242,18 +1462,31 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
           if (r == MAP_FAILED) { close(fd); return darwin::err(errno); }
           if (mapped > filesize) memset(reinterpret_cast<void*>(vmaddr + filesize), 0, mapped - filesize);
           if (initprot & 4) {
-            rewrite_tpidrro(vmaddr, filesize);
+            auto* w = reinterpret_cast<uint32_t*>(vmaddr);
+            const std::vector<uint32_t>* candidates = nullptr;
+            if (filetype == 7 && filesize <= UINT32_MAX && darwin::is_macos_sealed_guest_path(canonical)) {
+              candidates = &dyld_candidates(st, base + fileoff, w, filesize);
+              for (uint32_t i : *candidates) {
+                if (rewrite_thread_read(w[i])) flush_word(w + i);
+              }
+            } else {
+              rewrite_tpidrro(vmaddr, filesize);
+            }
             // write_code restores permissions a whole guest page at a time.
             // A short segment can end on a 4 KiB host boundary inside one.
             if (!fileoff && prot == (PROT_READ | PROT_EXEC) && vmaddr == vm::round_down(vmaddr))
               isa_compat::note_image(vmaddr, mapped == vm::round_down(mapped) ? filesize : vm::round_down(mapped));
             if (filetype == 7 && dyld_tramp) {
               // Rewrite standalone /usr/lib/dyld's svc #0x80 sites to the adjacent trampoline page.
-              auto* w = reinterpret_cast<uint32_t*>(vmaddr);
-              uint64_t nw = filesize / 4;
+              const uint64_t nw = filesize / 4;
               std::vector<uint64_t> sites;
-              for (uint64_t k = 0; k + 1 < nw; ++k) {
-                if (w[k] == kSvcInsn && is_safe_svc_next(w[k + 1])) sites.push_back(vmaddr + k * 4);
+              auto collect = [&](uint64_t k) {
+                if (w[k] == kSvcInsn && k + 1 < nw && is_safe_svc_next(w[k + 1])) sites.push_back(vmaddr + k * 4);
+              };
+              if (candidates) {
+                for (uint32_t k : *candidates) collect(k);
+              } else {
+                for (uint64_t k = 0; k + 1 < nw; ++k) collect(k);
               }
               constexpr size_t kMaxOnePage = (vm::kPage - 0x20) / 24;
               if (!sites.empty() && sites.size() <= kMaxOnePage &&
@@ -1261,43 +1494,16 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
                 for (size_t k = 0; k < sites.size(); ++k) {
                   uint32_t b_insn = 0;
                   if (encode_b(sites[k], dyld_tramp + 0x20 + k * 16, &b_insn)) {
-                    *reinterpret_cast<uint32_t*>(sites[k]) = b_insn;
+                    auto* word = reinterpret_cast<uint32_t*>(sites[k]);
+                    *word = b_insn;
+                    if (candidates) flush_word(word);
                   }
                 }
-                __builtin___clear_cache(reinterpret_cast<char*>(vmaddr),
-                                        reinterpret_cast<char*>(vmaddr + filesize));
+                if (!candidates)
+                  __builtin___clear_cache(reinterpret_cast<char*>(vmaddr), reinterpret_cast<char*>(vmaddr + filesize));
                 ILOG(kLoad, "fast-svc: patched %zu svc sites in dyld @%#llx", sites.size(),
                      (unsigned long long)dyld_tramp);
                 dyld_tramp = 0;  // consumed
-              }
-            } else if (filetype == 2 && !probes_configured()) {
-              auto* w = reinterpret_cast<uint32_t*>(vmaddr);
-              uint64_t nw = filesize / 4;
-              std::vector<uint64_t> sites;
-              for (uint64_t k = 0; k + 1 < nw; ++k) {
-                if (w[k] != kSvcInsn || !is_safe_svc_next(w[k + 1])) continue;
-                uint32_t prev = k > 0 ? w[k - 1] : 0;
-                bool skip_fast = (prev == 0xD2801710u || prev == 0x52801710u ||
-                                  prev == 0xD2800010u || prev == 0x52800010u);
-                if (!skip_fast) sites.push_back(vmaddr + k * 4);
-              }
-              if (!sites.empty() && sites.size() <= 65535) {
-                uint64_t tramp_len = vm::round_up(0x20 + sites.size() * 24);
-                uint64_t ceiling = g_cache.base ? g_cache.base : vm::guest_hi();
-                uint64_t tramp = alloc_trampoline_near_range(sites.front(), sites.back() + 4,
-                                                             tramp_len, vm::kGuestLo, ceiling);
-                if (tramp && emit_svc_trampoline(tramp, tramp_len, sites)) {
-                  for (size_t k = 0; k < sites.size(); ++k) {
-                    uint32_t b_insn = 0;
-                    if (encode_b(sites[k], tramp + 0x20 + k * 16, &b_insn)) {
-                      *reinterpret_cast<uint32_t*>(sites[k]) = b_insn;
-                    }
-                  }
-                  __builtin___clear_cache(reinterpret_cast<char*>(vmaddr),
-                                          reinterpret_cast<char*>(vmaddr + filesize));
-                  ILOG(kLoad, "fast-svc: patched %zu svc sites in exe @%#llx", sites.size(),
-                       (unsigned long long)tramp);
-                }
               }
             }
           }
@@ -1323,6 +1529,9 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
   out->mh = mh;
   out->entry = entry;
   out->platform = platform;
+  out->has_cdhash = has_cdhash;
+  if (has_cdhash) memcpy(out->cdhash, cdhash, sizeof cdhash);
+  else memset(out->cdhash, 0, sizeof out->cdhash);
   if (filetype == 2 && platform) g_platform = platform;
   const uint32_t dev = static_cast<uint32_t>(trap::volume_dev(host));
   register_file(dev, st.st_ino, canonical);
@@ -1470,7 +1679,19 @@ uint64_t build_stack(const Image& exe, const char* guest_path, int argc, const c
            (unsigned long long)exe.ino);
   snprintf(apple[napple++], 160, "dyld_file=0x%llx,0x%llx", (unsigned long long)g_cache.dev,
            (unsigned long long)g_cache.ino);
-  snprintf(apple[napple++], 160, "executable_cdhash=%040llx", 0ull);
+  char cdhash_hex[41];
+  if (exe.has_cdhash) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    for (int k = 0; k < 20; ++k) {
+      cdhash_hex[k * 2 + 0] = kHex[(exe.cdhash[k] >> 4) & 0xfu];
+      cdhash_hex[k * 2 + 1] = kHex[exe.cdhash[k] & 0xfu];
+    }
+    cdhash_hex[40] = '\0';
+  } else {
+    memset(cdhash_hex, '0', 40);
+    cdhash_hex[40] = '\0';
+  }
+  snprintf(apple[napple++], 160, "executable_cdhash=%s", cdhash_hex);
   snprintf(apple[napple++], 160, "executable_boothash=%040llx", 0ull);
   snprintf(apple[napple++], 160, "arm64e_abi=os");
   snprintf(apple[napple++], 160, "th_port=0x%x", main_thread_port);

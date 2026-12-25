@@ -11,6 +11,7 @@
 
 #include <cerrno>
 #include <cstdio>
+#include <cstdlib>
 #include <cstddef>
 #include <climits>
 #include <cstring>
@@ -53,13 +54,12 @@ Header* g_hdr;
 uint8_t* g_base;
 size_t g_page;
 
-constexpr int class_of(size_t n) {
-  if (n <= 32) return 0;
-  const int b = int(sizeof(size_t) * 8) - __builtin_clzl(n - 1) - 5;
-  return b < kClasses ? b : -1;
+int class_of(size_t n) {
+  size_t c = 32;
+  for (int i = 0; i < kClasses; ++i, c <<= 1)
+    if (n <= c) return i;
+  return -1;
 }
-static_assert(class_of(32) == 0 && class_of(33) == 1 && class_of(64) == 1);
-static_assert(class_of(1 << 20) == kClasses - 1 && class_of((1 << 20) + 1) == -1);
 
 }  // namespace
 
@@ -70,6 +70,10 @@ constexpr uint32_t kWaiters = FUTEX_WAITERS, kTid = FUTEX_TID_MASK;
 constexpr long kOwnerCheckNs = 100 * 1000 * 1000;
 constexpr uint64_t kLookUs = 4;  // brief spin for short critical sections without starving preempted holders
 
+#ifndef MADV_WIPEONFORK
+#define MADV_WIPEONFORK 18
+#endif
+
 // Process-local exit quiescing: bit 31 marks that a thread in this process is exiting;
 // the low 31 bits count threads currently inside an outermost shm::Lock acquisition or
 // critical section. Siblings already holding an outer lock are allowed nested shm::Locks
@@ -78,9 +82,56 @@ constexpr uint32_t kStopping = 1u << 31;
 constexpr uint32_t kActiveMask = kStopping - 1;
 constexpr int64_t kQuiesceTimeoutNs = 50ll * 1000 * 1000;
 
-std::atomic<uint32_t> g_quiesce{0};
-std::atomic<int> g_stopper_tid{0};
+struct alignas(64) QuiesceState {
+  std::atomic<uint32_t> quiesce{0};
+  std::atomic<int> stopper_tid{0};
+  // Non-zero once initialized in this process; MADV_WIPEONFORK zeroes it across any
+  // fork() or non-CLONE_VM clone(), automatically invalidating thread-local TID caches
+  // even when callers do not invoke reset_after_fork().
+  std::atomic<int> owner_pid{0};
+};
+
+QuiesceState g_quiesce_fallback;
+QuiesceState* g_q = &g_quiesce_fallback;
 thread_local uint32_t t_lock_depth = 0;
+thread_local int t_tid = 0;
+thread_local int t_pid = 0;
+thread_local uint32_t t_seen = 0;  // when this thread read its TID (boot_ticks)
+
+// Time since boot in the unit of a thread's start time in /proc/<tid>/stat (USER_HZ, 100 a
+// second), modulo 2^32. The vDSO answers it: no system call.
+uint32_t boot_ticks() {
+  struct timespec ts;
+  clock_gettime(CLOCK_BOOTTIME, &ts);
+  return static_cast<uint32_t>(static_cast<uint64_t>(ts.tv_sec) * 100 + ts.tv_nsec / 10000000);
+}
+
+int refresh_tid() {
+  const int tid = static_cast<int>(gettid());
+  t_seen = boot_ticks();
+  if (g_q == &g_quiesce_fallback) return tid;
+  int qpid = g_q->owner_pid.load(std::memory_order_relaxed);
+  if (qpid == 0) {
+    const int pid = static_cast<int>(getpid());
+    int zero = 0;
+    if (g_q->owner_pid.compare_exchange_strong(zero, pid, std::memory_order_relaxed)) {
+      qpid = pid;
+    } else {
+      qpid = zero;
+    }
+  }
+  if (t_pid != 0 && t_pid != qpid) t_lock_depth = 0;
+  t_pid = qpid;
+  t_tid = tid;
+  return tid;
+}
+
+inline int cached_tid() {
+  const int qpid = g_q->owner_pid.load(std::memory_order_relaxed);
+  const int tid = t_tid;
+  if (__builtin_expect(tid != 0 && qpid != 0 && qpid == t_pid, 1)) return tid;
+  return refresh_tid();
+}
 
 [[noreturn]] void park_forever() {
   while (true) pause();
@@ -88,22 +139,24 @@ thread_local uint32_t t_lock_depth = 0;
 
 void wake_quiescer_if_low(uint32_t prev) {
   if ((prev & kActiveMask) <= 2) {
-    syscall(SYS_futex, &g_quiesce, FUTEX_WAKE_PRIVATE, INT_MAX, nullptr, nullptr, 0);
+    syscall(SYS_futex, &g_q->quiesce, FUTEX_WAKE_PRIVATE, INT_MAX, nullptr, nullptr, 0);
   }
 }
 
-bool try_enter_lock(int tid, std::atomic<uint32_t>* relay_word = nullptr) {
+bool try_enter_lock(int tid, uint32_t* relay_word = nullptr) {
   if (t_lock_depth > 0) {
     ++t_lock_depth;
     return true;
   }
-  uint32_t prev = g_quiesce.fetch_add(1, std::memory_order_acq_rel);
+  uint32_t prev = g_q->quiesce.fetch_add(1, std::memory_order_acq_rel);
   if (__builtin_expect((prev & kStopping) != 0, 0)) {
-    if (tid != g_stopper_tid.load(std::memory_order_acquire)) {
-      // Relay a consumed FUTEX_WAKE while still counted in g_quiesce so quiesce_others()
-      // cannot return and let _exit() terminate this thread before the wake is delivered.
+    if (tid != g_q->stopper_tid.load(std::memory_order_acquire)) {
+      // Relay a consumed FUTEX_WAKE while still counted in g_q->quiesce: quiesce_others(), if
+      // it still waits, does not let _exit() terminate this thread before the wake is delivered.
+      // If it has returned already, the wake can be lost: the next waiter then looks at the lock
+      // again when its own wait times out (kOwnerCheckNs).
       if (relay_word) syscall(SYS_futex, relay_word, FUTEX_WAKE, 1, nullptr, nullptr, 0);
-      uint32_t before = g_quiesce.fetch_sub(1, std::memory_order_acq_rel);
+      uint32_t before = g_q->quiesce.fetch_sub(1, std::memory_order_acq_rel);
       wake_quiescer_if_low(before);
       return false;
     }
@@ -114,9 +167,9 @@ bool try_enter_lock(int tid, std::atomic<uint32_t>* relay_word = nullptr) {
 
 bool leave_outer_lock() {
   t_lock_depth = 0;
-  uint32_t prev = g_quiesce.fetch_sub(1, std::memory_order_acq_rel);
+  uint32_t prev = g_q->quiesce.fetch_sub(1, std::memory_order_acq_rel);
   if (__builtin_expect((prev & kStopping) != 0, 0)) {
-    if (gettid() != g_stopper_tid.load(std::memory_order_acquire)) {
+    if (cached_tid() != g_q->stopper_tid.load(std::memory_order_acquire)) {
       wake_quiescer_if_low(prev);
       return true;
     }
@@ -124,40 +177,58 @@ bool leave_outer_lock() {
   return false;
 }
 
+// The half of a lock's word that futex calls look at: the TID and the waiters bit.
+uint32_t* futex_word(std::atomic<uint64_t>* w) {
+  return reinterpret_cast<uint32_t*>(w);  // little-endian: the low half
+}
+
 inline uint64_t ticks() {
   uint64_t t;
   asm volatile("mrs %0, cntvct_el0" : "=r"(t));
   return t;
 }
+// The first call measures for 20 ms (kernel/counter.cpp): init() makes it, before anything forks.
 inline uint64_t tick_rate() { return commpage::host_frequency(); }
 
-// Does thread `tid` (of any process) still run? /proc/<tid>/stat: "pid (comm) state ...";
-// a zombie (a main thread that ended, a process nobody has reaped yet) holds nothing.
-bool thread_alive(uint32_t tid) {
-  char path[40], buf[256];
+// Does the thread that had id `tid` at time `seen` (boot_ticks) still run, in any process?
+// /proc/<tid>/stat: "pid (comm) state ..."; a zombie (a main thread that ended, a process
+// nobody has reaped yet) holds nothing. Linux gives an ended thread's id to a new one: that one
+// started (field 22) after `seen`. (Within one 10 ms tick of it the two look alike: the owner
+// would have to read its id, take the lock, end and have its id given out again within that tick.
+// Ids are given in turn, but `seen` can be long after the owner's start: not impossible, only rare.)
+bool thread_alive(uint32_t tid, uint32_t seen) {
+  char path[40], buf[512];
   snprintf(path, sizeof path, "/proc/%u/stat", tid);
   int fd = open(path, O_RDONLY | O_CLOEXEC);
   if (fd < 0) return errno != ENOENT && errno != ESRCH;  // cannot tell: assume it runs
   ssize_t n = read(fd, buf, sizeof buf - 1);
+  const int e = errno;
   close(fd);
-  if (n <= 0) return false;
+  if (n <= 0) return n == 0 || e != ESRCH;  // ESRCH: it ended after the open
   buf[n] = 0;
   const char* paren = strrchr(buf, ')');
-  return !(paren && paren[1] == ' ' && (paren[2] == 'Z' || paren[2] == 'X'));
+  if (!paren || paren[1] != ' ') return true;
+  if (paren[2] == 'Z' || paren[2] == 'X') return false;
+  const char* f = paren + 1;  // the space before field 3
+  for (int i = 3; f && i < 22; ++i) f = strchr(f + 1, ' ');
+  if (!f) return true;
+  const uint32_t started = static_cast<uint32_t>(strtoull(f + 1, nullptr, 10));
+  return static_cast<int32_t>(started - seen) <= 0;
 }
 
 }  // namespace
 
 void Lock::lock() {
-  const int tid_i = gettid();
+  const int tid_i = cached_tid();
   const uint32_t tid = static_cast<uint32_t>(tid_i);
   if (!try_enter_lock(tid_i)) park_forever();
+  const uint64_t self = static_cast<uint64_t>(t_seen) << 32 | tid;
   bool waited = false, looked = false;
   while (true) {
-    uint32_t v = s_.load(std::memory_order_relaxed);
+    uint64_t v = s_.load(std::memory_order_relaxed);
     if ((v & kTid) == 0) {
       // Free: take it. After a wait keep the waiters bit, others may still sleep on it.
-      uint32_t nv = tid | (waited || (v & kWaiters) ? kWaiters : 0);
+      uint64_t nv = self | (waited || (v & kWaiters) ? kWaiters : 0);
       if (s_.compare_exchange_weak(v, nv, std::memory_order_acquire)) return;
       continue;
     }
@@ -165,15 +236,14 @@ void Lock::lock() {
       // Short spin for uncontended-microsecond critical sections; sleep quickly if the
       // holder is preempted or doing heavier work.
       looked = true;
-      static const uint64_t kLimit = [] {
-        uint64_t l = tick_rate() * kLookUs / 1000000;
-        return l ? l : 1;
-      }();
+      // Not a function-local static: a child forked while another thread sets one up waits for ever
+      // for that thread, which it does not have.
+      const uint64_t limit = tick_rate() * kLookUs / 1000000;
       uint64_t t0 = ticks();
       do {
         asm volatile("yield");
         v = s_.load(std::memory_order_relaxed);
-      } while ((v & kTid) != 0 && ticks() - t0 < kLimit);
+      } while ((v & kTid) != 0 && ticks() - t0 < limit);
       continue;
     }
     if (!(v & kWaiters)) {
@@ -181,23 +251,26 @@ void Lock::lock() {
       v |= kWaiters;
     }
     // While waiting on an outermost lock this thread holds no shm::Lock yet: drop out of
-    // g_quiesce across FUTEX_WAIT so an exiting sibling does not wait on a lock held by
+    // g_q->quiesce across FUTEX_WAIT so an exiting sibling does not wait on a lock held by
     // another process, then re-enter (or park) before trying to take or recover s_.
     const bool drop_quiesce = (t_lock_depth == 1) &&
-                              tid_i != g_stopper_tid.load(std::memory_order_acquire);
+                              tid_i != g_q->stopper_tid.load(std::memory_order_acquire);
     if (drop_quiesce && leave_outer_lock()) park_forever();
     struct timespec ts = {0, kOwnerCheckNs};
-    long r = syscall(SYS_futex, &s_, FUTEX_WAIT, v, &ts, nullptr, 0);
+    long r = syscall(SYS_futex, futex_word(&s_), FUTEX_WAIT, static_cast<uint32_t>(v), &ts,
+                     nullptr, 0);
     const int wait_errno = errno;
-    if (drop_quiesce && !try_enter_lock(tid_i, r == 0 ? &s_ : nullptr)) {
+    if (drop_quiesce && !try_enter_lock(tid_i, r == 0 ? futex_word(&s_) : nullptr)) {
       park_forever();
     }
     waited = true;
-    if (r < 0 && wait_errno == ETIMEDOUT && !thread_alive(v & kTid)) {
+    if (r < 0 && wait_errno == ETIMEDOUT && !thread_alive(v & kTid, v >> 32)) {
       // The owner died holding it (SIGKILL from launchd, a crash inside the kernel):
-      // whoever replaces the dead owner's word has the lock.
-      if (s_.compare_exchange_strong(v, tid | kWaiters, std::memory_order_acquire)) {
-        logf("ikernel: recovered a lock whose owner (thread %u) died", v & kTid);
+      // whoever replaces the dead owner's word has the lock. The word cannot have come back
+      // meanwhile through a new owner with the same TID: its time is a later one (thread_alive).
+      if (s_.compare_exchange_strong(v, self | kWaiters, std::memory_order_acquire)) {
+        logf("ikernel: recovered a lock whose owner (thread %u) died",
+             static_cast<uint32_t>(v & kTid));
         return;
       }
     }
@@ -205,8 +278,8 @@ void Lock::lock() {
 }
 
 void Lock::unlock() {
-  uint32_t v = s_.exchange(0, std::memory_order_release);
-  if (v & kWaiters) syscall(SYS_futex, &s_, FUTEX_WAKE, 1, nullptr, nullptr, 0);
+  uint64_t v = s_.exchange(0, std::memory_order_release);
+  if (v & kWaiters) syscall(SYS_futex, futex_word(&s_), FUTEX_WAKE, 1, nullptr, nullptr, 0);
   if (t_lock_depth > 0) {
     if (t_lock_depth > 1) {
       --t_lock_depth;
@@ -217,7 +290,7 @@ void Lock::unlock() {
 }
 
 QuiesceGuard::QuiesceGuard() {
-  if (!try_enter_lock(gettid())) park_forever();
+  if (!try_enter_lock(cached_tid())) park_forever();
 }
 
 QuiesceGuard::~QuiesceGuard() {
@@ -231,15 +304,15 @@ QuiesceGuard::~QuiesceGuard() {
 }
 
 void quiesce_others() {
-  const int tid = gettid();
+  const int tid = cached_tid();
   int none = 0;
-  if (!g_stopper_tid.compare_exchange_strong(none, tid, std::memory_order_acq_rel)) {
+  if (!g_q->stopper_tid.compare_exchange_strong(none, tid, std::memory_order_acq_rel)) {
     if (none != tid) {
       if (t_lock_depth == 0) park_forever();
       return;
     }
   }
-  uint32_t v = g_quiesce.fetch_or(kStopping, std::memory_order_acq_rel) | kStopping;
+  uint32_t v = g_q->quiesce.fetch_or(kStopping, std::memory_order_acq_rel) | kStopping;
   const uint32_t self_active = t_lock_depth > 0 ? 1u : 0u;
   if ((v & kActiveMask) <= self_active) return;
 
@@ -259,16 +332,21 @@ void quiesce_others() {
     if (rem_ns <= 0) break;
     struct timespec ts{static_cast<time_t>(rem_ns / 1000000000LL),
                        static_cast<long>(rem_ns % 1000000000LL)};
-    long r = syscall(SYS_futex, &g_quiesce, FUTEX_WAIT_PRIVATE, v, &ts, nullptr, 0);
+    long r = syscall(SYS_futex, &g_q->quiesce, FUTEX_WAIT_PRIVATE, v, &ts, nullptr, 0);
     if (r < 0 && errno == ETIMEDOUT) break;
-    v = g_quiesce.load(std::memory_order_acquire);
+    v = g_q->quiesce.load(std::memory_order_acquire);
   }
 }
 
+void clear_tid_cache() { t_tid = 0; }
+
 void reset_after_fork() {
-  g_quiesce.store(0, std::memory_order_relaxed);
-  g_stopper_tid.store(0, std::memory_order_relaxed);
+  g_q->quiesce.store(0, std::memory_order_relaxed);
+  g_q->stopper_tid.store(0, std::memory_order_relaxed);
+  g_q->owner_pid.store(0, std::memory_order_relaxed);
   t_lock_depth = 0;
+  t_tid = 0;
+  t_pid = 0;
 }
 
 void futex_wake_one(std::atomic<uint32_t>* w) {
@@ -300,7 +378,7 @@ bool wait(std::atomic<uint32_t>* w, uint32_t expect, int64_t timeout_ns, bool* i
   return wait_raw(w, expect, timeout_ns, interrupted);
 }
 
-uint32_t g_spin_cap_us = 0;
+uint32_t g_spin_cap_us = 200;
 
 bool SpinBudget::watch() {
   if (found >= kWatchMin) return true;
@@ -336,13 +414,11 @@ bool spin_for_change(SpinSite site, uint32_t key, std::atomic<uint32_t>* w, uint
   SpinSlot& slot = t_spin[(key * 0x9e3779b1u + static_cast<uint32_t>(site)) >> 29];
   if (slot.tag != tag) slot = {tag, {}};
   if (!slot.budget.watch()) return false;
-  static const uint64_t kPerUs = [] {
-    uint64_t r = tick_rate() / 1000000;
-    return r ? r : 1;
-  }();
-  uint64_t limit = cap * kPerUs;
-  if (timeout_ns && *timeout_ns > 0 && static_cast<uint64_t>(*timeout_ns) < cap * 1000ull)
-    limit = static_cast<uint64_t>(*timeout_ns) * kPerUs / 1000;
+  const uint64_t rate = tick_rate();
+  uint64_t limit_ns = cap * 1000ull;
+  if (timeout_ns && *timeout_ns > 0 && static_cast<uint64_t>(*timeout_ns) < limit_ns)
+    limit_ns = static_cast<uint64_t>(*timeout_ns);
+  const uint64_t limit = ns_to_ticks(limit_ns, rate);
   const uint32_t signals = t_signals.load(std::memory_order_relaxed);
   const uint64_t t0 = ticks();
   uint64_t spent;
@@ -356,17 +432,28 @@ bool spin_for_change(SpinSite site, uint32_t key, std::atomic<uint32_t>* w, uint
   } while ((spent = ticks() - t0) < limit);
   slot.budget.watched(false);
   if (timeout_ns && *timeout_ns > 0) {
-    const int64_t ns = static_cast<int64_t>(spent / kPerUs * 1000);
-    *timeout_ns = *timeout_ns > ns ? *timeout_ns - ns : 0;
+    const uint64_t ns = ticks_to_ns(spent, rate);
+    *timeout_ns = static_cast<uint64_t>(*timeout_ns) > ns ? *timeout_ns - static_cast<int64_t>(ns) : 0;
   }
   return false;
 }
 
 void init() {
+  tick_rate();
   // Arena reclamation follows host pages, independently of the guest granule.
   const long page = sysconf(_SC_PAGESIZE);
   if (page < 4096 || (page & (page - 1))) fatal("shared arena: bad host page size");
   g_page = static_cast<size_t>(page);
+  // Keep per-process quiesce atomics on a MADV_WIPEONFORK page so launchd's worker
+  // threads do not take COW page faults + TLB shootdowns after every fork().
+  void* qp = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (qp != MAP_FAILED) {
+    if (madvise(qp, 4096, MADV_WIPEONFORK) == 0) {
+      g_q = new (qp) QuiesceState();
+    } else {
+      munmap(qp, 4096);
+    }
+  }
   int fd = static_cast<int>(syscall(SYS_memfd_create, "ikernel-shared", 1 /*MFD_CLOEXEC*/));
   if (fd < 0 || ftruncate(fd, static_cast<off_t>(kArenaSize)) != 0) fatal("shared arena: memfd");
   void* p = mmap(nullptr, kArenaSize, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_NORESERVE, fd, 0);

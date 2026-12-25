@@ -16,7 +16,6 @@ struct NetworkRoute {
   // A working default VPN may deliberately exclude multicast/reserved ranges.
   // Saved metadata alone can never bring the path up.
   bool routed() const { return addr != 0; }
-  bool vpn() const { return published && (flags & 128); }
   bool expensive() const { return (flags & 0x60) == 0x60; }  // cost known and metered
   // Keep the Wi-Fi control plane while cellular carries the data path.
   int32_t media(bool wifi_bridge) const {

@@ -83,7 +83,7 @@ final class OrientationLockSync {
                 return toRequestedOrientation(sharedState.activityMode());
             }
         }
-        OrientationLockSyncState preview = new OrientationLockSyncState(false, androidLocked);
+        OrientationLockSyncState preview = new OrientationLockSyncState(device == Device.PAD, androidLocked);
         return toRequestedOrientation(preview.activityMode());
     }
 
@@ -162,7 +162,7 @@ final class OrientationLockSync {
             } else {
                 cancelPendingPushLocked();
                 cancelReconcileLocked();
-                state = new OrientationLockSyncState(false, androidLocked);
+                state = new OrientationLockSyncState(device == Device.PAD, androidLocked);
                 if (fresh) {
                     savedSynced = -1;  // Kernel.boot removed the record (forget)
                     decision = state.onFreshBoot(androidLocked);
@@ -191,7 +191,7 @@ final class OrientationLockSync {
             if (sharedState == null || syncedDevice != device) {
                 cancelPendingPushLocked();
                 cancelReconcileLocked();
-                sharedState = new OrientationLockSyncState(false, readAndroidLocked());
+                sharedState = new OrientationLockSyncState(device == Device.PAD, readAndroidLocked());
                 syncedDevice = device;
                 savedSynced = -1;
             }

@@ -7,15 +7,29 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.Arrays;
+import java.util.HashSet;
+import java.util.Set;
 
 /** Content identity across APK replacements. Ordinary boots use the cheap install stamp. */
 final class GpuCacheKey {
     private GpuCacheKey() {}
 
+    /**
+     * Native libraries that never take part in drawing: the kernel, the panel's JNI, the
+     * display relay and the firmware tool. An update that changes only these keeps the
+     * compiled shaders. Everything else counts, so a GPU library added later is never missed.
+     */
+    private static final Set<String> NOT_GPU = new HashSet<>(Arrays.asList(
+            "libikernel.so", "libidroidpanel.so", "libidroidrelay.so", "libfwprep.so"));
+
     static String content(File host, File bundle, String system) throws IOException {
-        // The Pixel APK uses the system driver. Ignore changes to unrelated native tools.
-        File dir = host.getParentFile();
-        File[] libs = {host, new File(dir, "libreims_vgpu.so"), new File(dir, "libreims_vgpu_compile.so")};
+        // Include optional drivers, their helpers and the compiler, even if their names
+        // change. The APK extracts its native libraries into this private directory.
+        File[] libs = host.getParentFile().listFiles(
+                (dir, name) -> name.endsWith(".so") && !NOT_GPU.contains(name));
+        if (libs == null || !host.isFile()) throw new IOException("Cannot enumerate GPU libraries");
+        Arrays.sort(libs);
         MessageDigest hash;
         try {
             hash = MessageDigest.getInstance("SHA-256");

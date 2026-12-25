@@ -16,13 +16,13 @@ STUBS.update({
     "android.net.NetworkCapabilities": """
         public static final int TRANSPORT_WIFI=1, TRANSPORT_CELLULAR=0, TRANSPORT_ETHERNET=3, TRANSPORT_VPN=4;
         public static final int NET_CAPABILITY_NOT_VPN=15, NET_CAPABILITY_NOT_METERED=11,
-                                NET_CAPABILITY_TEMPORARILY_NOT_METERED=25, NET_CAPABILITY_VALIDATED=16;
+                                NET_CAPABILITY_TEMPORARILY_NOT_METERED=25;
         public int transports;
-        public boolean metered, temporary, vpn, validated;
+        public boolean metered, temporary, vpn;
         public NetworkCapabilities(int bits) { transports=bits; }
         public boolean hasTransport(int t) { return (transports & (1<<t)) != 0; }
         public boolean hasCapability(int c) {
-            return c==NET_CAPABILITY_VALIDATED ? validated : c==NET_CAPABILITY_NOT_VPN ? !vpn :
+            return c==NET_CAPABILITY_NOT_VPN ? !vpn :
                    c==NET_CAPABILITY_NOT_METERED ? !metered : temporary;
         }
     """,
@@ -37,7 +37,6 @@ STUBS.update({
         public boolean deny;
         public int capabilityQueries;
         public NetworkCallback primary, vpn;
-        public boolean rejectVpn;
         public java.util.Map<Network,LinkProperties> links = new java.util.HashMap<>();
         public java.util.Map<Network,NetworkCapabilities> caps = new java.util.HashMap<>();
         public Network getActiveNetwork() { return active; }
@@ -49,7 +48,7 @@ STUBS.update({
             return caps.get(n);
         }
         public void registerDefaultNetworkCallback(NetworkCallback c) { primary=c; }
-        public void registerNetworkCallback(NetworkRequest r, NetworkCallback c) { if (rejectVpn) throw new SecurityException(); vpn=c; }
+        public void registerNetworkCallback(NetworkRequest r, NetworkCallback c) { vpn=c; }
         public void unregisterNetworkCallback(NetworkCallback c) {}
     """,
     "android.net.LinkAddress": """
@@ -126,15 +125,6 @@ public class TransportReplay {
         LinkProperties p=link("7","192.0.2.1","192.0.2.53"); cm.links.put(a,p);
         NetworkCapabilities wifi=new NetworkCapabilities(1<<1); cm.caps.put(a,wifi);
         NetworkLink.start(c,home.toFile()); expect(0x0727);
-        LinkProperties delivered=link("11","192.0.2.2","192.0.2.54");
-        cm.primary.onLinkPropertiesChanged(a,delivered); expect(0x0b27);
-        cm.primary.onCapabilitiesChanged(a,wifi); expect(0x0b27);
-        cm.primary.onLinkPropertiesChanged(a,p); expect(0x0727);
-        java.util.List<RouteInfo> original=p.routes;
-        p.routes=Collections.emptyList(); cm.primary.onLinkPropertiesChanged(a,p); expect(0x0726);
-        wifi.validated=true; cm.primary.onCapabilitiesChanged(a,wifi); expect(0x0727);
-        wifi.validated=false; cm.primary.onCapabilitiesChanged(a,wifi); expect(0x0726);
-        p.routes=original; cm.primary.onLinkPropertiesChanged(a,p);
         NetworkCapabilities cell=new NetworkCapabilities(1); cell.metered=true; cm.caps.put(a,cell);
         cm.caps.put(a,wifi); // Deliberately stale synchronous service reply.
         cm.primary.onCapabilitiesChanged(a,cell); expect(0x076d);
@@ -150,24 +140,19 @@ public class TransportReplay {
         // An unsorted full VPN default need not use /0 or the conventional /1 pair.
         vp.routes=java.util.Arrays.asList(new RouteInfo("192.0.0.0",2),new RouteInfo("0.0.0.0",2),
                 new RouteInfo("128.0.0.0",2),new RouteInfo("64.0.0.0",2));
-        cm.caps.put(v,vpn); cm.vpn.onAvailable(v); expect(0x08a5,0x0727);
+        cm.caps.put(v,vpn); cm.vpn.onAvailable(v); expect(0x0825,0x0727);
         vp.routes=vp.routes.subList(0,3); cm.vpn.onLinkPropertiesChanged(v,vp); expect(0x0727);
         vp.routes=java.util.Arrays.asList(new RouteInfo("128.0.0.0",1),new RouteInfo("0.0.0.0",2),
                 new RouteInfo("64.0.0.0",2),new RouteInfo("0.0.0.0",3));
-        cm.vpn.onLinkPropertiesChanged(v,vp); expect(0x08a5,0x0727);
+        cm.vpn.onLinkPropertiesChanged(v,vp); expect(0x0825,0x0727);
         if (!new String(Files.readAllBytes(home.resolve("network-dns")),"UTF-8").equals("198.51.100.53\n"))
             throw new AssertionError("VPN DNS precedence");
-        vpn.metered=true; cm.vpn.onCapabilitiesChanged(v,vpn); expect(0x08e5,0x0727);
+        vpn.metered=true; cm.vpn.onCapabilitiesChanged(v,vpn); expect(0x0865,0x0727);
         // Android may select a VPN with intentional reserved-space exclusions.
         // It is still published as defaultNetwork even without complete /0 coverage.
         vp.routes=java.util.Arrays.asList(new RouteInfo("0.0.0.0",1),new RouteInfo("128.0.0.0",2),
                 new RouteInfo("192.0.0.0",3));
-        cm.active=v; cm.primary.onAvailable(v); expect(0x08e4);
-        vpn.validated=true; cm.primary.onCapabilitiesChanged(v,vpn); expect(0x08e5);
-        if (!new String(Files.readAllBytes(home.resolve("network-dns")),"UTF-8").equals("198.51.100.53\n"))
-            throw new AssertionError("validated default lost VPN DNS");
-        vp.routes=vp.routes.subList(0,2);
-        cm.primary.onLinkPropertiesChanged(v,vp); expect(0x08e4);
+        cm.active=v; cm.primary.onAvailable(v); expect(0x0864);
         cm.active=a; cm.primary.onAvailable(a); expect(0x0727);
         cm.vpn.onLost(v); expect(0x0727);
         // Leave genuinely different callback capabilities cached for a before
@@ -176,7 +161,6 @@ public class TransportReplay {
         Network next=new Network(); cm.active=next;
         cm.links.put(next,link("9","192.0.2.1","192.0.2.53")); cm.caps.put(next,wifi);
         cm.primary.onAvailable(next); expect(0x0927);
-        cm.primary.onLinkPropertiesChanged(a,p); expect(0x0927);
         cm.caps.put(a,cell); cm.primary.onCapabilitiesChanged(a,cell); expect(0x0927);
         Network denied=new Network(); cm.active=denied;
         cm.links.put(denied,link("10","192.0.2.1","192.0.2.53"));
@@ -187,18 +171,6 @@ public class TransportReplay {
         cm.active=a; cm.caps.put(a,wifi); queries=cm.capabilityQueries;
         cm.primary.onAvailable(a); expect(0x0727);
         if (cm.capabilityQueries!=queries+1) throw new AssertionError("reselection kept stale cache");
-        home=Files.createDirectory(home.resolve("restricted"));
-        cm.rejectVpn=true;
-        NetworkLink.start(c,home.toFile()); expect(0x0727);
-        cm.primary.onCapabilitiesChanged(a,cell); expect(0x076d);
-        if (!new String(Files.readAllBytes(home.resolve("network-dns")),"UTF-8").equals("192.0.2.53\n"))
-            throw new AssertionError("lost default DNS after VPN registration failure");
-        p.routes=java.util.Collections.emptyList();
-        cm.primary.onLinkPropertiesChanged(a,p); expect(0x076c);
-        cell.validated=true; cm.primary.onCapabilitiesChanged(a,cell); expect(0x076d);
-        cell.vpn=true; cm.primary.onCapabilitiesChanged(a,cell); expect(0x0764);
-        cell.vpn=false; cell.validated=false;
-        cm.primary.onCapabilitiesChanged(a,cell); expect(0x076c);
         System.out.println("transport replay: "+count+" file-backed cases ok");
     }
 }

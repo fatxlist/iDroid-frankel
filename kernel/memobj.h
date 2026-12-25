@@ -11,14 +11,28 @@
 #pragma once
 #include <atomic>
 #include <cstdint>
+#include <vector>
 
 namespace idroid::memobj {
 
 // Creates the shared table (first process, before any fork).
 void init();
+// Starts the background orphan-entry collector thread in PID 1 (launchd).
+// Without it (tests or standalone runs), threshold collection stays synchronous.
+void start_collector();
+// Stops and joins the background collector thread if started by this process (for tests).
+void stop_collector();
+
+// A memory entry port's kobject data: the entry's index, and above it the protections the
+// port does not give, as XNU's named entry keeps a protection of its own: an entry made read
+// only of a writable object, by its parent or from a mapping of it, is the same object here.
+// Nothing set there gives all three, as every port made without a protection does.
+inline uint64_t entry_index(uint64_t data) { return data & 0xffffffffu; }
+inline int entry_prot(uint64_t data) { return 7 & ~static_cast<int>(data >> 32); }
 
 // mach_make_memory_entry_64. *size in/out; returns a kern_return_t and the new entry's
-// send right name in *name.
+// send right name in *name. Its protection is permission's; a view of a parent may not
+// have more than the parent's (KERN_PROTECTION_FAILURE).
 int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t parent, uint32_t* name);
 
 // Whose ledger an entry's pages may be given to (mach_memory_entry_ownership): an object of
@@ -31,24 +45,35 @@ Ledger ledger_of(uint64_t index);
 
 // A port naming entry `index` is gone (its last send right was released).
 void port_gone(uint64_t index);
+// Current zero-port orphan counters and backing file length (for host tests).
+void dead_counters(int32_t* entries, int64_t* bytes);
+uint64_t backing_file_size(uint64_t index);
 
-// mach_vm_map of a memory entry (by its index, the kobject data). Returns a kern_return_t.
+// cur_prot of map_entry and map_entry_remote: 0 is the helper's default (read locally, read
+// and write remotely) unless kExactProt is set with it; with it, the low bits are the
+// protection as given, none included.
+inline constexpr int kExactProt = 0x100;
+// mach_vm_map of a memory entry (by its index, entry_index of the kobject data; the caller
+// checks the protections against entry_prot). Returns a kern_return_t.
 int map_entry(uint64_t index, uint64_t* addr, uint64_t size, uint64_t mask, uint32_t flags,
               uint64_t offset, bool copy, int cur_prot);
 // Cross-task mach_vm_map / mach_vm_remap into another guest task (mapped lazily on first access).
 int map_entry_remote(int target_task, uint64_t index, uint64_t* addr, uint64_t size, uint64_t mask,
                      uint32_t flags, uint64_t offset, bool copy, int cur_prot);
 int remap_remote(int target_task, uint64_t* addr, uint64_t size, uint64_t mask, uint32_t flags,
-                 uint64_t src, bool copy, int* cur, int* max);
+                 uint64_t src, bool copy, int* cur, int* max, bool prot_inout = false);
 // Async-signal-safe SIGSEGV hook for lazily realizing cross-task mappings.
 bool on_remote_fault(uint64_t addr);
+// Whether addr lies in a cross-task mapping of this task's that has not been touched yet: it
+// is mapped, though the allocator does not have it before the first access. Takes no lock.
+bool remote_pending(uint64_t addr);
 // Releases any pending cross-task mappings owned by a dying task.
 void task_gone(int task);
 
-// mach_vm_remap within this task: maps the pages at src again at *addr (file-backed
-// ranges map the same file; others are copied). Returns a kern_return_t.
+// mach_vm_remap within this task: share the pages or take an independent copy,
+// including when a fixed destination overlaps src. Returns a kern_return_t.
 int remap(uint64_t* addr, uint64_t size, uint64_t mask, uint32_t flags, uint64_t src, bool copy,
-          int* cur, int* max);
+          int* cur, int* max, bool prot_inout = false);
 
 // mach_vm_copy within this task: large aligned, non-overlapping copies use CoW for one
 // private destination mapping and stage the source before copying across writable mappings.
@@ -82,8 +107,17 @@ struct Region {
   uint64_t lo, hi, offset;
   int prot;
   bool shared;
+  uint64_t dev = 0;
+  uint64_t inode = 0;
 };
 bool region(uint64_t at, Region* out);
+// Reads the first mapped guest region ending above `at` from an open `/proc/<pid>/maps` fd
+// (used for cross-task mach_vm_region / mach_vm_region_recurse), applying the same 16 KiB
+// sub-page tail coalescing as self-task region().
+bool region_from_maps_fd(int fd, uint64_t at, Region* out);
+// Coalesces 4 KiB sub-page anonymous zero-fill tails installed inside a 16 KiB guest page
+// back into their parent private file mapping so VM region queries report guest page boundaries.
+void coalesce_subpage_tails(std::vector<Region>& regs);
 
 // Keeps the per-process VMA cache in sync with unmaps, overwrites, mprotect, fork, and exec.
 void on_unmap(uint64_t addr, uint64_t len);
@@ -92,6 +126,9 @@ void on_unmap(uint64_t addr, uint64_t len);
 void note_region(uint64_t addr, uint64_t len);
 // Its mapping becomes another, with the same bytes at the same place (vm::make_shareable).
 void forget_region(uint64_t addr, uint64_t len);
+// [addr, addr + len) is private anonymous memory vm::map_anon has just made, readable and
+// writable: make_entry shares it without reading /proc/self/maps.
+void note_fresh(uint64_t addr, uint64_t len);
 void on_protect(uint64_t addr, uint64_t len, int new_prot);
 // Advances the per-process VMA snapshot generation. Any path that creates, replaces,
 // unmaps, or changes protection on a host mapping in [vm::kGuestLo, vm::guest_hi()) must

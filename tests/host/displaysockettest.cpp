@@ -2,7 +2,6 @@
 // Local, isolated display link: a parent panel and a child host. No Android window.
 #include "../../gpu/host/display_socket.hpp"
 #include "../../kernel/display_link.h"
-#include "../../gpu/host/surface_writes.hpp"
 
 #include <cassert>
 #include <cstdio>
@@ -60,15 +59,6 @@ static int receive(int fd, DisplayPacket expected) {
 }
 
 int main() {
-  for (size_t n : {0u, 1u, 4u, 5u, 64u}) {
-    std::vector<SurfaceWrites::Writer> writers;
-    for (size_t i = 0; i < n; ++i) writers.emplace_back(i, i + 1);
-    const SurfaceWrites snapshot(writers);
-    writers.assign(1, {99, 99});
-    assert(snapshot.empty() == (n == 0));
-    assert(static_cast<size_t>(snapshot.end() - snapshot.begin()) == n);
-    for (size_t i = 0; i < n; ++i) assert(snapshot.begin()[i] == SurfaceWrites::Writer(i, i + 1));
-  }
   alarm(10);
   const char* relay = "/app/libidroidrelay.so";
   assert(!direct_parent(nullptr, relay) && !direct_parent("0", relay));

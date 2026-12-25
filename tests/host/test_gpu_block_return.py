@@ -25,12 +25,8 @@ HARNESS = r'''
 #include <map>
 #include <mutex>
 #include <optional>
-#include <sys/mman.h>
 #include <thread>
-#include <unistd.h>
 #include <vector>
-
-static void rvg_unregister_dmabuf(void*, uint64_t) {}
 
 struct Client {
   unsigned calls = 0;
@@ -50,11 +46,6 @@ struct Host {
   unsigned reclaiming_ = 0;
   uint64_t posted = 0, answered = 0, cleared = 0;
   bool surfaces_in_place_ = true;
-  struct DmabufBlock { int fd = -1; uint64_t bytes = 0; };
-  std::map<uint64_t, DmabufBlock> dmabuf_blocks_;
-  uint64_t dmabuf_bytes_ = 0;
-  uint8_t* region_ = nullptr;
-  int region_fd_ = -1;
   int bytes_of(RgfxBlockRelease) { return 0; }
   uint64_t submit_control(int, int) {
     waiters_[++posted] = {};

@@ -1,6 +1,6 @@
-# iDroid-frankel documentation
+# iDroid Documentation
 
-Developer and technical documentation for iDroid-frankel (iDroid for Google Pixel 10).
+Developer and technical documentation for iDroid.
 
 ## Documents
 
@@ -19,7 +19,7 @@ Developer and technical documentation for iDroid-frankel (iDroid for Google Pixe
 
 ## Top-level project files
 
-- [README.md](../README.md) — user-facing overview, target device, and build/install.
+- [README.md](../README.md) — user-facing overview, demo, requirements, and quick start.
 - [AGENTS.md](../AGENTS.md) — concise entry point and progressive-disclosure guide for
   coding agents.
 - [KNOWN-ISSUES.md](../KNOWN-ISSUES.md) — known user-facing issues, device requirements, and

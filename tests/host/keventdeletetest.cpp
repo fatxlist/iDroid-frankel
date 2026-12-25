@@ -3,6 +3,7 @@
 // needs the private operations, not a test hook in the production kernel.
 #include <cstdio>
 #include <cstdlib>
+#include <sys/uio.h>
 #include <thread>
 #include <unistd.h>
 
@@ -14,10 +15,36 @@ void logf(const char*, ...) {}
 ThreadHost* current_thread() { return nullptr; }
 namespace commpage { uint64_t absolute_time() { return 0; } }
 namespace darwin { int err(int e) { return e; } }
-namespace trap { bool icmp_poll_err_is_readable(int) { return false; } }
+namespace trap {
+bool icmp_poll_err_is_readable(int) { return false; }
+bool copy_in(void* dst, uint64_t src, size_t n) {
+  if (!n) return true;
+  if (!src) return false;
+  iovec local{dst, n}, remote{reinterpret_cast<void*>(src), n};
+  return process_vm_readv(getpid(), &local, 1, &remote, 1, 0) == static_cast<ssize_t>(n);
+}
+bool copy_out(uint64_t dst, const void* src, size_t n) {
+  if (!n) return true;
+  if (!dst) return false;
+  iovec local{const_cast<void*>(src), n}, remote{reinterpret_cast<void*>(dst), n};
+  return process_vm_writev(getpid(), &local, 1, &remote, 1, 0) == static_cast<ssize_t>(n);
+}
+}
 namespace proc {
 int32_t self_pid() { return 1; }
-bool event_state(int32_t, uint32_t*, uint32_t*, bool*, int32_t*) { return false; }
+void unwatch_exit(ExitWatch*) {}
+bool event_state(int32_t, uint32_t*, uint32_t*, bool*, int32_t*, ExitWatch**) { return false; }
+void post_signal(int32_t, int) {}
+uint32_t signal_posts(int32_t, int) { return 0; }
+void set_signal_watched(bool) {}
+uint32_t watch_signal(int32_t) { return 0; }
+// The process watcher's batched reads and EVFILT_PROC subscriptions (it never runs here).
+bool watch_proc(int32_t, uint32_t*, uint32_t*, bool*, int32_t*, ExitWatch**) { return false; }
+void unwatch_proc(int32_t) {}
+void event_states(EventState*, int) {}
+void signal_posts_all(int32_t, uint32_t (&out)[32]) {
+  for (auto& n : out) n = 0;
+}
 }
 namespace threads {
 void workloop_request(uint64_t, int32_t) {}
@@ -25,15 +52,18 @@ void kevent_request(bool) {}
 }
 namespace ipc {
 void set_ready_batch_hook(ReadyBatchHook) {}
-void set_ready_hook(uint32_t, ReadyHook ready, uint64_t cookie) {
+uint64_t ready_hook_key(uint32_t) { return 1; }
+uint64_t set_ready_hook(uint32_t, ReadyHook ready, uint64_t cookie) {
   ready(cookie);
+  return 1;
 }
 void clear_ready_hook(uint32_t, uint64_t) {}
-uint64_t receive_into(uint32_t, uint64_t, uint64_t, uint32_t, uint32_t*, uint32_t*, bool*) {
+uint64_t receive_into(uint32_t, uint64_t, uint64_t, uint32_t, uint32_t*, uint32_t*, bool*, uint64_t) {
   std::abort();
 }
 
-bool peek(uint32_t name, uint32_t*, uint32_t* member) {
+bool peek(uint32_t name, uint32_t*, uint32_t* member, uint64_t key) {
+  if (key != 1) std::abort();
   // produce has marked the original busy and released the lock. Don't
   // finish delivery until EV_DELETE has bound itself to that registration.
   for (;;) {

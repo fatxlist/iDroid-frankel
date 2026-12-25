@@ -155,7 +155,8 @@ final class PerformanceOverlay extends TextView {
     }
 
     private String readDriver() {
-        return "system";
+        List<String> record = Kernel.lines(new File(Kernel.home(getContext()), Gpu.DRIVER));
+        return !record.isEmpty() ? record.get(0).trim() : null;
     }
 
     private void resetWindow(long displays, PanelView.PerformanceSnapshot state) {

@@ -9,6 +9,8 @@
 // is copied: not into this process, not into a bitmap.
 //
 // Java (DisplayLink) says what the layer lies on and where; a thread here serves the link.
+#include <android/choreographer.h>
+#include <android/looper.h>
 #include <android/data_space.h>
 #include <android/hardware_buffer.h>
 #include <android/log.h>
@@ -142,10 +144,11 @@ static int (*g_hint_update_target)(APerformanceHintSession*, int64_t);
 static int (*g_hint_report_work)(APerformanceHintSession*, int64_t);
 static int (*g_hint_notify_workload)(APerformanceHintSession*, bool, bool, const char*);
 static APerformanceHintSession* g_hint_session;
-static int64_t g_hint_last_frame_ns;          // listener thread: last frame's start time (0: none)
 static int64_t g_hint_target_ns = 8333333LL;  // 120 Hz default until iOS reports its rate (g_lock)
+static int64_t g_guest_period_ns;             // nominal guest boot cadence, unaffected by battery saver (g_lock)
 static int64_t g_hint_applied_ns;             // the target the session was told (listener thread)
 static _Atomic float g_display_rate;          // live presented display refresh rate in Hz (0: unset)
+static const int64_t kHintIdleGapNs = 250000000LL;  // 250 ms: matches FrameHint::kIdleGapNs
 
 static int64_t mono_ns(void) {
   struct timespec ts;
@@ -186,11 +189,11 @@ static void hint_init_for_tid(int32_t tid) {
   }
 }
 
-// Uses the Android 13+ work-duration session API, plus Android 16's workload-increase hint
-// (APerformanceHint_notifyWorkloadIncrease) when frames resume after an idle gap.
 // The layer's frame rate goes with the next transaction where it changed (g_lock held).
-// Prefer Android 12's ASurfaceTransaction_setFrameRateWithChangeStrategy so the panel holds
-// iOS's rate (e.g. 120 Hz) even when the picture stands still; fall back to Android 11's call.
+// Prefer Android 12's ASurfaceTransaction_setFrameRateWithChangeStrategy with FIXED_SOURCE
+// compatibility when requesting a positive rate so non-ARR/LTPO refresh selectors keep the
+// guest's cadence (e.g. 120 Hz) instead of dropping to divisors (60 Hz) or 90 Hz mid-motion;
+// fall back to Android 11's call.
 static void set_rate(ASurfaceTransaction* t) {
   static void (*set_strategy)(ASurfaceTransaction*, ASurfaceControl*, float, int8_t, int8_t);
   static void (*set_compat)(ASurfaceTransaction*, ASurfaceControl*, float, int8_t);
@@ -203,10 +206,11 @@ static void set_rate(ASurfaceTransaction* t) {
         dlsym(RTLD_DEFAULT, "ASurfaceTransaction_setFrameRate");
   }
   if (!g_layer || g_rate == g_rate_set) return;
-  const int8_t compat = g_rate >= 60.0f ? 1 /* ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_FIXED_SOURCE */
-                                        : 0 /* ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT */;
+  const int8_t compat = g_rate > 0.0f ? 1 /* ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_FIXED_SOURCE */
+                                      : 0 /* ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT */;
   if (set_strategy) {
-    set_strategy(t, g_layer->control, g_rate, compat, 1 /* ANATIVEWINDOW_CHANGE_FRAME_RATE_ALWAYS */);
+    set_strategy(t, g_layer->control, g_rate, compat,
+                 1 /* ANATIVEWINDOW_CHANGE_FRAME_RATE_ALWAYS */);
     g_rate_set = g_rate;
   } else if (set_compat) {
     set_compat(t, g_layer->control, g_rate, compat);
@@ -251,8 +255,8 @@ static SetBufferWithRelease buffer_release_api(void) {  // g_lock held
 
 static void send_showing(void) {  // g_lock held
   if (g_client < 0) return;
-  const uint32_t flags = kDisplayTellsGlassTimes | kDisplayPacesFrames |
-                         ((!g_layer && !g_has_surface) ? kDisplayShowingHidden : 0u);
+  const uint32_t flags = ((!g_layer && !g_has_surface) ? kDisplayShowingHidden : 0u) | kDisplayTellsGlassTimes |
+                         kDisplayPacesFrames;
   struct DisplayPacket p = {kDisplayShowing, g_layer != NULL, buffer_release_api() != NULL, kDisplayVersion, flags};
   ssize_t sent;
   do sent = send(g_client, &p, sizeof p, MSG_NOSIGNAL | MSG_DONTWAIT);
@@ -260,16 +264,15 @@ static void send_showing(void) {  // g_lock held
   if (sent != (ssize_t)sizeof p) shutdown(g_client, SHUT_RDWR);
 }
 
-enum { kFlowFrames = 6 };
-static int64_t g_display_sent_ns;           // last kDisplayRefresh period sent on g_client (g_client_lock)
-static int64_t g_frame_times[kFlowFrames];  // recent frame arrival timestamps (g_client_lock)
-static int g_frame_idx;                     // next slot in g_frame_times (g_client_lock)
+static struct DisplayRefreshState g_display_state;  // active display refresh selection state (g_client_lock)
+static int64_t g_display_sent_ns;                   // last kDisplayRefresh period sent on g_client (g_client_lock)
+static int64_t g_frame_times[kDisplayFlowFrames];   // recent frame arrival timestamps (g_client_lock)
+static int g_frame_idx;                             // next slot in g_frame_times (g_client_lock)
 
-// True when frames are arriving continuously (>= kFlowFrames in 250 ms, newest within 100 ms).
 static int frames_flowing_locked(int64_t now_ns) {  // g_client_lock held
-  const int64_t newest = g_frame_times[(g_frame_idx + kFlowFrames - 1) % kFlowFrames];
+  const int64_t newest = g_frame_times[(g_frame_idx + kDisplayFlowFrames - 1) % kDisplayFlowFrames];
   const int64_t oldest = g_frame_times[g_frame_idx];
-  return oldest > 0 && (now_ns - newest) <= 100000000LL && (now_ns - oldest) <= 250000000LL;
+  return display_frames_flowing(oldest, newest, now_ns);
 }
 
 static void send_display_refresh_locked(void) {  // g_client_lock held
@@ -311,168 +314,6 @@ static int acknowledge(const struct FrameRelease* frame, int fence) {
   return error;
 }
 
-static void abort_release(const struct FrameRelease* frame) {
-  pthread_mutex_lock(&g_client_lock);
-  if (frame->generation == g_generation && g_client >= 0) shutdown(g_client, SHUT_RDWR);
-  pthread_mutex_unlock(&g_client_lock);
-}
-
-static void free_release(struct FrameRelease* frame) {
-  if (frame->fence >= 0) close(frame->fence);
-  free(frame);
-}
-
-// Deferred releases wait for their fence and send the ACK from one persistent worker thread
-// instead of spawning a thread per frame.
-enum { kReleasePending = 32 };
-
-// One active release slot in the worker thread, waiting for its fence or for the socket to
-// become writable. Slots are never shifted while a poll result is being processed: each slot
-// holds a heap FrameRelease* until its socket and fence are done.
-struct ReleaseSlot {
-  struct FrameRelease* frame;
-  int sock;         // duplicate of g_client for this slot, -1 when unused
-  int fence_ready;  // fence already ready; only wait for the socket to drain
-};
-
-static pthread_mutex_t g_rel_lock = PTHREAD_MUTEX_INITIALIZER;
-static struct FrameRelease* g_rel_queue[kReleasePending];
-static int g_rel_head, g_rel_count;
-static int g_rel_wake = -1;  // eventfd, worker local after init
-static int g_rel_started;
-
-// Moves the oldest queued frame to a free worker slot. Returns 1 if a queued frame was
-// processed (adopted or dropped), 0 if the queue is empty. g_rel_lock held.
-static int release_take(struct ReleaseSlot* slot) {
-  if (g_rel_count <= 0) return 0;
-  struct FrameRelease* frame = g_rel_queue[g_rel_head];
-  g_rel_head = (g_rel_head + 1) % kReleasePending;
-  --g_rel_count;
-  int fd = -1;
-  pthread_mutex_lock(&g_client_lock);
-  if (frame->generation == g_generation && g_client >= 0) {
-    fd = fcntl(g_client, F_DUPFD_CLOEXEC, 0);
-    if (fd < 0) shutdown(g_client, SHUT_RDWR);
-  }
-  pthread_mutex_unlock(&g_client_lock);
-  if (fd < 0) {
-    free_release(frame);
-    return 1;
-  }
-  slot->frame = frame;
-  slot->sock = fd;
-  slot->fence_ready = 0;
-  return 1;
-}
-
-static void release_worker_loop(void) {
-  pthread_setname_np(pthread_self(), "display-rel");
-  struct ReleaseSlot slots[kReleasePending];
-  memset(slots, 0, sizeof slots);
-  for (int i = 0; i < kReleasePending; ++i) slots[i].sock = -1;
-  const short closed = POLLRDHUP | POLLHUP | POLLERR | POLLNVAL;
-  for (;;) {
-    struct pollfd pfd[kReleasePending * 2 + 1];
-    int slot_of[kReleasePending * 2 + 1];
-    int fence_of[kReleasePending * 2 + 1];
-    int n = 0;
-    const int wake_i = n;
-    pfd[n].fd = g_rel_wake;
-    pfd[n].events = POLLIN;
-    pfd[n].revents = 0;
-    slot_of[n] = -1;
-    fence_of[n] = 0;
-    ++n;
-    for (int i = 0; i < kReleasePending; ++i) {
-      struct ReleaseSlot* s = &slots[i];
-      if (s->sock < 0) continue;
-      struct pollfd* ps = &pfd[n];
-      ps->fd = s->sock;
-      ps->events = POLLRDHUP | ((s->frame->fence < 0 || s->fence_ready) ? POLLOUT : 0);
-      ps->revents = 0;
-      slot_of[n] = i;
-      fence_of[n] = 0;
-      ++n;
-      if (s->frame->fence >= 0 && !s->fence_ready) {
-        struct pollfd* pf = &pfd[n];
-        pf->fd = s->frame->fence;
-        pf->events = POLLIN;
-        pf->revents = 0;
-        slot_of[n] = i;
-        fence_of[n] = 1;
-        ++n;
-      }
-    }
-    int ready;
-    do ready = poll(pfd, (nfds_t)n, -1);
-    while (ready < 0 && errno == EINTR);
-    if (pfd[wake_i].revents & POLLIN) {
-      uint64_t drained;
-      while (read(g_rel_wake, &drained, sizeof drained) > 0) {
-      }
-      pthread_mutex_lock(&g_rel_lock);
-      for (int i = 0; i < kReleasePending && g_rel_count > 0; ++i) {
-        if (slots[i].sock >= 0) continue;
-        if (!release_take(&slots[i])) break;
-      }
-      pthread_mutex_unlock(&g_rel_lock);
-      continue;
-    }
-    if (ready < 0) {
-      for (int i = 0; i < kReleasePending; ++i) {
-        if (slots[i].sock < 0) continue;
-        abort_release(slots[i].frame);
-        close(slots[i].sock);
-        free_release(slots[i].frame);
-        slots[i].sock = -1;
-      }
-      continue;
-    }
-    for (int i = 0; i < n; ++i) {
-      int si = slot_of[i];
-      if (si < 0 || !pfd[i].revents) continue;
-      struct ReleaseSlot* s = &slots[si];
-      if (s->sock < 0) continue;
-      if (!fence_of[i]) {
-        if (pfd[i].revents & closed) {
-          close(s->sock);
-          free_release(s->frame);
-          s->sock = -1;
-          continue;
-        }
-        if (!(pfd[i].revents & POLLOUT)) continue;
-        if (acknowledge(s->frame, -1) != EAGAIN) {
-          close(s->sock);
-          free_release(s->frame);
-          s->sock = -1;
-        }
-      } else {
-        if (pfd[i].revents & (POLLERR | POLLHUP | POLLNVAL)) {
-          abort_release(s->frame);
-          close(s->sock);
-          free_release(s->frame);
-          s->sock = -1;
-          continue;
-        }
-        if (!(pfd[i].revents & POLLIN)) continue;
-        if (acknowledge(s->frame, -1) != EAGAIN) {
-          close(s->sock);
-          free_release(s->frame);
-          s->sock = -1;
-        } else {
-          s->fence_ready = 1;
-        }
-      }
-    }
-  }
-}
-
-static void* release_worker(void* unused) {
-  (void)unused;
-  release_worker_loop();
-  return NULL;
-}
-
 // A successful or terminal ACK has nothing left for a worker to do.
 static int release_now(const struct FrameRelease* frame) {
   const int fence = frame->fence;
@@ -481,44 +322,126 @@ static int release_now(const struct FrameRelease* frame) {
   return error != EAGAIN && !(fence >= 0 && error == ETOOMANYREFS);
 }
 
-// Takes ownership of both the heap context and the frame's release fence.
-static void defer_release(struct FrameRelease* frame) {
-  // At most the image reader's in-flight frames can be waiting on this path.
-  pthread_mutex_lock(&g_rel_lock);
-  if (g_rel_count >= kReleasePending) {
-    pthread_mutex_unlock(&g_rel_lock);
-    abort_release(frame);
-    free_release(frame);
-    return;
+// The host can only have the image reader's in-flight frames waiting for release.
+// Callbacks enqueue without waiting for a fence. A single worker polls the whole
+// set, so an earlier unsignalled fence cannot delay a later ready buffer.
+enum { kDeferredReleases = 32 };
+static struct {
+  int used;
+  struct FrameRelease frame;
+} g_deferred[kDeferredReleases];  // guarded by g_client_lock
+static int g_release_wake = -1;   // published when the worker starts; lives with the link
+
+static void clear_deferred(int slot) {  // g_client_lock held
+  if (g_deferred[slot].frame.fence >= 0) close(g_deferred[slot].frame.fence);
+  g_deferred[slot].used = 0;
+}
+
+static void* release_worker(void* unused) {
+  (void)unused;
+  const short failed = POLLERR | POLLHUP | POLLNVAL;
+  int peer = -1;
+  uint32_t generation = 0;
+  for (;;) {
+    struct pollfd fds[2 + kDeferredReleases] = {{g_release_wake, POLLIN, 0}, {-1, POLLRDHUP, 0}};
+    int slots[kDeferredReleases];
+    int count = 0;
+    pthread_mutex_lock(&g_client_lock);
+    if (peer >= 0 && (g_client < 0 || generation != g_generation)) {
+      close(peer);
+      peer = -1;
+    }
+    for (int i = 0; i < kDeferredReleases; ++i) {
+      if (!g_deferred[i].used) continue;
+      struct FrameRelease* frame = &g_deferred[i].frame;
+      if (g_client < 0 || frame->generation != g_generation) {
+        clear_deferred(i);
+        continue;
+      }
+      slots[count] = i;
+      fds[2 + count++] = (struct pollfd){frame->fence, POLLIN, 0};
+      if (frame->fence < 0) fds[1].events |= POLLOUT;
+    }
+    if (count && peer < 0) {
+      generation = g_generation;
+      peer = fcntl(g_client, F_DUPFD_CLOEXEC, 0);
+      if (peer < 0) {
+        shutdown(g_client, SHUT_RDWR);
+        for (int i = 0; i < count; ++i) clear_deferred(slots[i]);
+        count = 0;
+      }
+    }
+    fds[1].fd = peer;
+    pthread_mutex_unlock(&g_client_lock);
+
+    int ready;
+    do ready = poll(fds, (nfds_t)(2 + count), -1);
+    while (ready < 0 && errno == EINTR);
+    if (fds[0].revents & POLLIN) {
+      eventfd_t value;
+      eventfd_read(g_release_wake, &value);
+    }
+    pthread_mutex_lock(&g_client_lock);
+    if (peer >= 0 && (ready < 0 || (fds[1].revents & (failed | POLLRDHUP)))) {
+      if (generation == g_generation && g_client >= 0) shutdown(g_client, SHUT_RDWR);
+      for (int i = 0; i < count; ++i) clear_deferred(slots[i]);
+      close(peer);
+      peer = -1;
+    } else if (generation == g_generation && g_client >= 0) {
+      for (int i = 0; i < count; ++i) {
+        const int slot = slots[i];
+        struct FrameRelease* frame = &g_deferred[slot].frame;
+        const short events = fds[2 + i].revents;
+        if (events & failed) {
+          shutdown(g_client, SHUT_RDWR);
+          clear_deferred(slot);
+        } else if ((events & POLLIN) || (frame->fence < 0 && (fds[1].revents & POLLOUT))) {
+          if (frame->fence >= 0) {
+            close(frame->fence);
+            frame->fence = -1;
+          }
+          int error = send_released(g_client, frame->seq, -1);
+          if (error == EAGAIN) continue;
+          if (error) shutdown(g_client, SHUT_RDWR);
+          clear_deferred(slot);
+        }
+      }
+    }
+    pthread_mutex_unlock(&g_client_lock);
   }
-  if (!g_rel_started) {
-    int wake = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-    if (wake < 0) {
-      pthread_mutex_unlock(&g_rel_lock);
-      abort_release(frame);
-      free_release(frame);
+}
+
+// Takes ownership of the fence even when the socket has already gone away.
+static void defer_release(const struct FrameRelease* frame) {
+  pthread_mutex_lock(&g_client_lock);
+  if (frame->generation == g_generation && g_client >= 0) {
+    if (g_release_wake < 0) {
+      g_release_wake = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+      if (g_release_wake >= 0) {
+        pthread_t worker;
+        if (pthread_create(&worker, NULL, release_worker, NULL) == 0) {
+          pthread_detach(worker);
+        } else {
+          close(g_release_wake);
+          g_release_wake = -1;
+        }
+      }
+    }
+    for (int i = 0; g_release_wake >= 0 && i < kDeferredReleases; ++i) {
+      if (g_deferred[i].used) continue;
+      g_deferred[i].frame = *frame;
+      g_deferred[i].used = 1;
+      int result;
+      do result = eventfd_write(g_release_wake, 1);
+      while (result < 0 && errno == EINTR);
+      if (result < 0 && errno != EAGAIN) shutdown(g_client, SHUT_RDWR);
+      pthread_mutex_unlock(&g_client_lock);
       return;
     }
-    g_rel_wake = wake;
-    pthread_t worker;
-    if (pthread_create(&worker, NULL, release_worker, NULL) != 0) {
-      close(wake);
-      g_rel_wake = -1;
-      pthread_mutex_unlock(&g_rel_lock);
-      abort_release(frame);
-      free_release(frame);
-      return;
-    }
-    pthread_detach(worker);
-    g_rel_started = 1;
+    shutdown(g_client, SHUT_RDWR);
   }
-  int tail = (g_rel_head + g_rel_count) % kReleasePending;
-  g_rel_queue[tail] = frame;
-  ++g_rel_count;
-  uint64_t one = 1;
-  ssize_t written = write(g_rel_wake, &one, sizeof one);
-  (void)written;
-  pthread_mutex_unlock(&g_rel_lock);
+  pthread_mutex_unlock(&g_client_lock);
+  if (frame->fence >= 0) close(frame->fence);
 }
 
 static void on_buffer_release(void* context, int fence) {
@@ -528,12 +451,15 @@ static void on_buffer_release(void* context, int fence) {
     return;
   }
   frame->fence = fence;
-  if (release_now(frame)) free_release(frame);
-  else defer_release(frame);
+  if (release_now(frame)) {
+    if (fence >= 0) close(fence);
+  } else {
+    defer_release(frame);
+  }
+  free(frame);
 }
 
-// A skipped frame or a legacy transaction already has its fence. Allocate
-// only if it must outlive this call, not for a synchronous acknowledgement.
+// A skipped frame or a legacy transaction already has its fence.
 static void release_frame(uint32_t generation, uint32_t seq, int fence, int forward) {
   const struct FrameRelease request = {.generation = generation, .seq = seq,
                                        .forward_fence = forward, .fence = fence};
@@ -541,14 +467,7 @@ static void release_frame(uint32_t generation, uint32_t seq, int fence, int forw
     if (fence >= 0) close(fence);
     return;
   }
-  struct FrameRelease* frame = malloc(sizeof *frame);
-  if (!frame) {
-    abort_release(&request);
-    if (fence >= 0) close(fence);
-    return;
-  }
-  *frame = request;
-  defer_release(frame);
+  defer_release(&request);
 }
 
 // The app's end of a link notification: invokes a static void DisplayLink method from a
@@ -567,6 +486,84 @@ static void tell_java(jmethodID method) {
   if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
 }
 
+// A timeline belongs to the Choreographer callback only. Copy its scalar
+// values on the view looper. At most one callback is outstanding, and no
+// new callbacks are posted while the guest is idle.
+struct Slot {
+  int64_t expected, deadline;
+  AVsyncId id;
+};
+struct Timing {
+  int64_t expected, deadline, submitted, period;
+  int acquire;  // owned only if submitted != 0 and acquire >= 0
+};
+enum { kSlots = 16 };
+static struct {
+  AChoreographer* clock;
+  void (*post)(AChoreographer*, AChoreographer_vsyncCallback, void*);
+  size_t (*length)(const AChoreographerFrameCallbackData*);
+  int64_t (*expected)(const AChoreographerFrameCallbackData*, size_t);
+  int64_t (*deadline)(const AChoreographerFrameCallbackData*, size_t);
+  AVsyncId (*id)(const AChoreographerFrameCallbackData*, size_t);
+  void (*set)(ASurfaceTransaction*, AVsyncId);
+  int pending;
+  size_t count;
+  struct Slot slots[kSlots];
+} g_timeline;  // g_lock
+
+static void timeline_init(void) {
+  // The APK still runs on API 29. Timelines require API 33.
+  g_timeline.post = dlsym(RTLD_DEFAULT, "AChoreographer_postVsyncCallback");
+  g_timeline.length = dlsym(RTLD_DEFAULT, "AChoreographerFrameCallbackData_getFrameTimelinesLength");
+  g_timeline.expected = dlsym(RTLD_DEFAULT, "AChoreographerFrameCallbackData_getFrameTimelineExpectedPresentationTimeNanos");
+  g_timeline.deadline = dlsym(RTLD_DEFAULT, "AChoreographerFrameCallbackData_getFrameTimelineDeadlineNanos");
+  g_timeline.id = dlsym(RTLD_DEFAULT, "AChoreographerFrameCallbackData_getFrameTimelineVsyncId");
+  g_timeline.set = dlsym(RTLD_DEFAULT, "ASurfaceTransaction_setFrameTimeline");
+  if (g_timeline.post && g_timeline.length && g_timeline.expected && g_timeline.deadline &&
+      g_timeline.id && g_timeline.set && ALooper_forThread())
+    g_timeline.clock = AChoreographer_getInstance();
+}
+
+static void timeline_update(const AChoreographerFrameCallbackData* data, void* context) {
+  pthread_mutex_lock(&g_lock);
+  g_timeline.pending = 0;
+  g_timeline.count = 0;
+  if ((uint32_t)(uintptr_t)context == g_generation && g_layer) {
+    size_t n = g_timeline.length(data);
+    if (n > kSlots) n = kSlots;
+    for (size_t i = 0; i < n; ++i) {
+      g_timeline.slots[i] = (struct Slot){g_timeline.expected(data, i), g_timeline.deadline(data, i),
+                                          g_timeline.id(data, i)};
+    }
+    g_timeline.count = n;
+  }
+  pthread_mutex_unlock(&g_lock);
+}
+
+// The guest's target describes a refresh a quarter-period past not_before.
+// Match that refresh only. A late submit must not be pushed out one more
+// refresh just because the next deadline looks easier to meet.
+static struct Timing timeline_target(ASurfaceTransaction* t, int64_t not_before) {
+  if (!g_timeline.clock || !not_before) return (struct Timing){0};
+  if (!g_timeline.pending) {
+    g_timeline.pending = 1;
+    g_timeline.post(g_timeline.clock, timeline_update, (void*)(uintptr_t)g_generation);
+  }
+  if (g_timeline.count < 2) return (struct Timing){0};
+  const int64_t now = mono_ns();
+  for (size_t i = 0; i < g_timeline.count; ++i) {
+    const struct Slot s = g_timeline.slots[i];
+    int64_t period = i ? s.expected - g_timeline.slots[i - 1].expected
+                       : g_timeline.slots[1].expected - s.expected;
+    if (period < kDisplayRefreshPeriodMinNs || period > kDisplayRefreshPeriodMaxNs ||
+        s.expected < not_before || s.expected - not_before > 3 * period / 4 ||
+        s.deadline <= 0 || s.deadline >= s.expected || s.expected < now || s.id < 0) continue;
+    if (now < s.deadline) g_timeline.set(t, s.id);
+    return (struct Timing){s.expected, s.deadline, 0, period, -1};
+  }
+  return (struct Timing){0};
+}
+
 // When a frame is on the glass, for a host that asks (kDisplayGlassTime): the guest's display
 // tells iOS of each swap by it, and iOS keeps its beat by those times (kernel/iokit.cpp, the
 // display's frame info). A transaction's end comes with the time SurfaceFlinger took (latched)
@@ -574,6 +571,7 @@ static void tell_java(jmethodID method) {
 // own. The end comes before that refresh, and other frames' callbacks stand behind this one,
 // so a thread of its own waits for each fence.
 struct Glass {
+  struct Timing timing;
   uint32_t generation, seq;
   int64_t latch_ns;
   int fence;  // the present fence, owned; -1 where the screen gives none
@@ -619,6 +617,13 @@ static void* glass_main(void* arg) {
       if (ready > 0 && (p.revents & POLLIN)) glass_ns = fence_time(frame.fence);
       close(frame.fence);
     }
+    int64_t ready = frame.timing.submitted;
+    if (frame.timing.submitted && frame.timing.acquire >= 0) {
+      const int64_t signal = fence_time(frame.timing.acquire);
+      close(frame.timing.acquire);
+      if (!signal) ready = 0;
+      else if (signal > ready) ready = signal;
+    }
     // With no time of the panel's, the frame was shown all the same: the host says so with none.
     int64_t lead_ns = glass_ns > frame.latch_ns ? glass_ns - frame.latch_ns : 0;
     if (lead_ns > 100000000LL) lead_ns = 0;
@@ -627,6 +632,18 @@ static void* glass_main(void* arg) {
     pthread_mutex_lock(&g_client_lock);
     if (frame.generation == g_generation && g_client >= 0) {
       ssize_t sent;
+      if (ready && glass_ns > ready && glass_ns - ready <= UINT32_MAX) {
+        int64_t due = frame.timing.deadline;
+        if (frame.latch_ns < due) due = frame.latch_ns;
+        int64_t slack = frame.timing.period ? due - ready : 0;
+        if (glass_ns > frame.timing.expected + frame.timing.period / 2 && slack > 0) slack = 0;
+        if (slack >= INT32_MIN && slack <= INT32_MAX) {
+          struct DisplayPacket budget = {kDisplaySlack, frame.seq, (uint32_t)slack,
+                                         (uint32_t)frame.timing.period, (uint32_t)(glass_ns - ready)};
+          // Optional and paired by sequence. Losing it cannot lose the swap's timestamp.
+          send(g_client, &budget, sizeof budget, MSG_NOSIGNAL | MSG_DONTWAIT);
+        }
+      }
       do sent = send(g_client, &packet, sizeof packet, MSG_NOSIGNAL | MSG_DONTWAIT);
       while (sent < 0 && errno == EINTR);
       // A full socket loses this frame's time, no more: the next frame's tells the host again.
@@ -638,7 +655,7 @@ static void* glass_main(void* arg) {
 }
 
 // Takes the fence. A frame more than the thread can hold loses its time (the oldest waiting).
-static void glass_wait(uint32_t generation, uint32_t seq, int64_t latch_ns, int fence) {
+static void glass_wait(uint32_t generation, uint32_t seq, int64_t latch_ns, int fence, struct Timing timing) {
   pthread_mutex_lock(&g_glass_lock);
   if (!g_glass_started) {
     pthread_t t;
@@ -649,16 +666,19 @@ static void glass_wait(uint32_t generation, uint32_t seq, int64_t latch_ns, int 
     pthread_attr_destroy(&attr);
   }
   if (!g_glass_started) {
+    if (timing.submitted && timing.acquire >= 0) close(timing.acquire);
     pthread_mutex_unlock(&g_glass_lock);
     if (fence >= 0) close(fence);
     return;
   }
   if (g_glass_count == kGlassWaiting) {
+    struct Timing old = g_glass[g_glass_first].timing;
+    if (old.submitted && old.acquire >= 0) close(old.acquire);
     if (g_glass[g_glass_first].fence >= 0) close(g_glass[g_glass_first].fence);
     g_glass_first = (g_glass_first + 1) % kGlassWaiting;
     --g_glass_count;
   }
-  g_glass[(g_glass_first + g_glass_count++) % kGlassWaiting] = (struct Glass){generation, seq, latch_ns, fence};
+  g_glass[(g_glass_first + g_glass_count++) % kGlassWaiting] = (struct Glass){timing, generation, seq, latch_ns, fence};
   pthread_cond_signal(&g_glass_changed);
   pthread_mutex_unlock(&g_glass_lock);
 }
@@ -671,6 +691,7 @@ struct Shown {
   uint32_t replaced_seq;
   int replaced;
   uint32_t seq;
+  struct Timing timing;
   int timed;            // the host asks when frame `seq` is on the glass
   struct Layer* layer;  // held
 };
@@ -686,8 +707,11 @@ static void on_complete(void* context, ASurfaceTransactionStats* stats) {
     // and was never on the glass.
     const int64_t latch_ns = ASurfaceTransactionStats_getLatchTime(stats);
     const int fence = ASurfaceTransactionStats_getPresentFenceFd(stats);
-    if (latch_ns > 0) glass_wait(shown->generation, shown->seq, latch_ns, fence);
-    else if (fence >= 0) close(fence);
+    if (latch_ns > 0) glass_wait(shown->generation, shown->seq, latch_ns, fence, shown->timing);
+    else {
+      if (fence >= 0) close(fence);
+      if (shown->timing.submitted && shown->timing.acquire >= 0) close(shown->timing.acquire);
+    }
   }
   int notify_shown = 0;
   pthread_mutex_lock(&g_lock);
@@ -769,6 +793,25 @@ static int next_is_frame(int fd) {
   struct DisplayPacket next;
   return recv(fd, &next, sizeof next, MSG_PEEK | MSG_DONTWAIT) == sizeof next &&
          next.magic == kDisplayFrame;
+}
+
+// Checks whether a newer kDisplayFrame is already queued, even when preceded by its fd-less
+// kDisplayFrameTime header. Consumes only the timing packet (preserving it for the next loop
+// iteration) and never drops the current frame on a timing header alone.
+static int peek_next_frame(int fd, uint32_t* timed_seq, int64_t* timed_ns) {
+  struct DisplayPacket next;
+  if (recv(fd, &next, sizeof next, MSG_PEEK | MSG_DONTWAIT) != (ssize_t)sizeof next) return 0;
+  const int kind = display_next_packet_kind(next.magic);
+  if (kind == 1) return 1;
+  if (kind == 2) {
+    if (recv(fd, &next, sizeof next, MSG_DONTWAIT) == (ssize_t)sizeof next &&
+        next.magic == kDisplayFrameTime) {
+      *timed_seq = next.a;
+      *timed_ns = (int64_t)((uint64_t)next.c << 32 | next.b);
+      return next_is_frame(fd);
+    }
+  }
+  return 0;
 }
 
 // Listener only. Neither the UI nor the release callbacks need to wait for a commit.
@@ -881,6 +924,37 @@ static void attach_cursor_image(void) {
   ASurfaceTransaction_delete(t);
 }
 
+// setGeometry can move a negative destination origin to (0, 0), leaving the
+// picture offset from the panel's touches. Clip those edges ourselves. The
+// source is in buffer coordinates, before the rotation.
+static int clipped_pixels(int origin, int end, int pixels) {
+  if (origin >= 0) return 0;
+  int64_t span = (int64_t)end - origin;
+  int64_t cut = (-(int64_t)origin * pixels + span / 2) / span;
+  return cut < pixels ? (int)cut : pixels - 1;
+}
+
+static void clip_panel(struct Look* look) {
+  ARect* d = &look->dest;
+  if (d->left >= 0 && d->top >= 0) return;
+  if (d->right <= 0 || d->bottom <= 0) {
+    look->placed = look->visible = 0;
+    return;
+  }
+  ARect* s = &look->source;
+  int swap = look->transform & ANATIVEWINDOW_TRANSFORM_ROTATE_90;
+  int x = clipped_pixels(d->left, d->right, swap ? s->bottom : s->right);
+  int y = clipped_pixels(d->top, d->bottom, swap ? s->right : s->bottom);
+  switch (look->transform) {
+    case ANATIVEWINDOW_TRANSFORM_ROTATE_90:  s->bottom -= x; s->left += y; break;
+    case ANATIVEWINDOW_TRANSFORM_ROTATE_180: s->right -= x; s->bottom -= y; break;
+    case ANATIVEWINDOW_TRANSFORM_ROTATE_270: s->top += x; s->right -= y; break;
+    default: s->left += x; s->top += y; break;
+  }
+  if (d->left < 0) d->left = 0;
+  if (d->top < 0) d->top = 0;
+}
+
 // The layer's place and look and the cursor's as they should be now (g_lock held, g_layer
 // there): `look` cleared, then filled, so two of them compare as bytes.
 static void look_now(struct Look* look) {
@@ -893,6 +967,7 @@ static void look_now(struct Look* look) {
     look->source = (ARect){0, 0, (int32_t)g_frame_width, (int32_t)g_frame_height};
     look->dest = (ARect){g_left, g_top, g_left + g_width, g_top + g_height};
     look->transform = g_transform;
+    clip_panel(look);
   }
   if (g_cursor_control) cursor_look(&look->cursor);
 }
@@ -940,6 +1015,14 @@ static void apply(AHardwareBuffer* buffer, uint32_t width, uint32_t height, int 
     if (ticket) g_on_commit(t, (void*)ticket, on_commit);
     SetBufferWithRelease set = buffer_release_api();
     const int timed = (flags & kDisplayGlassTime) != 0;
+    struct Timing timing = {0};
+    if (timed && (flags & kDisplayTimeline)) timing = timeline_target(t, not_before_ns);
+    if (timed && (timing.period || (flags & kDisplayMeasure))) {
+      // Keep our own descriptor: setBuffer takes the original. Read its
+      // signal time on the present worker without blocking the listener.
+      timing.acquire = fence >= 0 ? fcntl(fence, F_DUPFD_CLOEXEC, 0) : -1;
+      if (fence < 0 || timing.acquire >= 0) timing.submitted = mono_ns();
+    }
     if (set) {
       struct FrameRelease* frame = malloc(sizeof *frame);
       *frame = (struct FrameRelease){.generation = g_generation, .seq = seq,
@@ -952,16 +1035,18 @@ static void apply(AHardwareBuffer* buffer, uint32_t width, uint32_t height, int 
         if (shown) {
           shown->generation = g_generation;
           shown->seq = seq;
+          shown->timing = timing;
           shown->timed = timed;
           shown->layer = g_layer;
           ++g_layer->holds;
           ASurfaceTransaction_setOnComplete(t, shown, on_complete);
-        }
+        } else if (timing.submitted && timing.acquire >= 0) close(timing.acquire);
       }
     } else {
       ASurfaceTransaction_setBuffer(t, g_layer->control, buffer, fence);
       struct Shown* shown = calloc(1, sizeof *shown);
       shown->generation = g_generation;
+      shown->timing = timing;
       shown->replaced = g_on_screen;
       shown->replaced_seq = g_on_screen_seq;
       shown->seq = seq;
@@ -1004,10 +1089,10 @@ static void serve(int fd) {
   pthread_mutex_lock(&g_client_lock);
   g_client = fd;
   ++g_generation;
+  g_timeline.count = 0;
   g_display_sent_ns = 0;
   memset(g_frame_times, 0, sizeof g_frame_times);
   g_frame_idx = 0;
-  g_hint_last_frame_ns = 0;
   pthread_mutex_unlock(&g_client_lock);
   g_on_screen = 0;
   g_layer_shown = 0;
@@ -1019,6 +1104,7 @@ static void serve(int fd) {
   // The time sent ahead of a frame ('IDTM'), and the sequence of the frame it is of.
   uint32_t timed_seq = 0;
   int64_t timed_ns = 0;
+  int64_t last_frame_ns = 0;
   for (;;) {
     struct DisplayPacket p;
     _Alignas(struct cmsghdr) char control[CMSG_SPACE(sizeof(int) * 4)];
@@ -1095,10 +1181,28 @@ static void serve(int fd) {
       // Its time, where one came ahead of it that the screen can still keep it to: one long
       // past or far off is no refresh's.
       int64_t t0 = mono_ns();
+      if (g_hint_session && g_hint_notify_workload && last_frame_ns > 0 &&
+          t0 - last_frame_ns > kHintIdleGapNs) {
+        g_hint_notify_workload(g_hint_session, true, false, "idroid-display-resume");
+      }
+      last_frame_ns = t0;
       int64_t not_before_ns = id && timed_ns && timed_seq == p.c ? timed_ns : 0;
       if (not_before_ns < t0 - 1000000000LL || not_before_ns > t0 + 250000000LL) not_before_ns = 0;
       timed_ns = 0;
-      int skip = not_before_ns ? 0 : superseded(fd);
+      // If the physical display is genuinely capped slower than the guest's nominal cadence
+      // (e.g. 60 Hz thermal/power cap on a 120 Hz guest), holding frames to 120 Hz desired
+      // present times creates queue buildup; let SurfaceFlinger present ASAP with coalescing.
+      const int64_t live_period_ns =
+          display_refresh_period_ns(atomic_load_explicit(&g_display_rate, memory_order_relaxed));
+      pthread_mutex_lock(&g_lock);
+      const int64_t guest_period_ns = g_guest_period_ns > 0 ? g_guest_period_ns
+                                                            : (g_rate > 10.0f ? g_hint_target_ns : 0);
+      pthread_mutex_unlock(&g_lock);
+      if (not_before_ns && display_rate_is_throttled(guest_period_ns, live_period_ns)) not_before_ns = 0;
+      int skip = not_before_ns
+                     ? display_should_skip_late_frame(not_before_ns, t0,
+                                                      peek_next_frame(fd, &timed_seq, &timed_ns))
+                     : superseded(fd);
       t0 = mono_ns();
       pthread_mutex_lock(&g_lock);
       struct Buffer* b = NULL;
@@ -1132,14 +1236,10 @@ static void serve(int fd) {
       pthread_mutex_lock(&g_client_lock);
       if (had_frame) {
         g_frame_times[g_frame_idx] = t0;
-        g_frame_idx = (g_frame_idx + 1) % kFlowFrames;
+        g_frame_idx = (g_frame_idx + 1) % kDisplayFlowFrames;
       }
       send_display_refresh_locked();
       pthread_mutex_unlock(&g_client_lock);
-      if (g_hint_session && g_hint_notify_workload && g_hint_last_frame_ns > 0 && had_frame &&
-          t0 - g_hint_last_frame_ns > 250000000LL)
-        g_hint_notify_workload(g_hint_session, true, true, "idroid-display-resume");
-      if (had_frame) g_hint_last_frame_ns = t0;
       if (g_hint_session && want != g_hint_applied_ns && g_hint_update_target &&
           g_hint_update_target(g_hint_session, want) == 0)
         g_hint_applied_ns = want;
@@ -1160,8 +1260,7 @@ static void serve(int fd) {
   g_display_sent_ns = 0;
   memset(g_frame_times, 0, sizeof g_frame_times);
   g_frame_idx = 0;
-  g_hint_last_frame_ns = 0;
-  // Wake workers holding a duplicate of this socket before we close the connection.
+  // Wake the release worker if it holds a duplicate of this socket.
   shutdown(fd, SHUT_RDWR);
   pthread_mutex_unlock(&g_client_lock);
   pace(0, 0, 0);
@@ -1247,7 +1346,8 @@ static void pin_to_perf_cores(void) {
 }
 
 static void* listen_main(void* arg) {
-  (void)arg;
+  const char* name = arg;
+  pthread_setname_np(pthread_self(), "display-link");
   setpriority(PRIO_PROCESS, 0, -8);
   pin_to_perf_cores();
   pthread_mutex_lock(&g_lock);
@@ -1255,8 +1355,8 @@ static void* listen_main(void* arg) {
   pthread_mutex_unlock(&g_lock);
   struct sockaddr_un sa = {0};
   sa.sun_family = AF_UNIX;
-  const size_t n = strlen(IDROID_DISPLAY_LINK_NAME);
-  memcpy(sa.sun_path + 1, IDROID_DISPLAY_LINK_NAME, n);
+  const size_t n = strlen(name);
+  memcpy(sa.sun_path + 1, name, n);
   int ls = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
   if (ls < 0 || bind(ls, (struct sockaddr*)&sa, (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + n)) != 0 ||
       listen(ls, 1) != 0) {
@@ -1270,6 +1370,15 @@ static void* listen_main(void* arg) {
       if (errno == EINTR) continue;
       break;
     }
+    // The companion channel only carries frames from this application's GPU host.
+    if (strcmp(name, IDROID_COMPANION_DISPLAY_NAME) == 0) {
+      struct ucred peer;
+      socklen_t len = sizeof peer;
+      if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &len) != 0 || len != sizeof peer || peer.uid != getuid()) {
+        close(fd);
+        continue;
+      }
+    }
     serve(fd);
   }
   close(ls);
@@ -1278,7 +1387,7 @@ static void* listen_main(void* arg) {
 
 // The surface the layer lies on (null: none), from the panel's view.
 JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setSurface(JNIEnv* env, jclass cls, jobject surface,
-                                                                   jobject parent) {
+                                                                   jobject parent, jboolean companion) {
   if (g_vm == NULL) (*env)->GetJavaVM(env, &g_vm);
   if (g_display_link == NULL) g_display_link = (jclass)(*env)->NewGlobalRef(env, cls);
   if (g_on_frame_size == NULL) {
@@ -1397,17 +1506,20 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setSurface(JNIEnv* env,
     }
     g_rate_set = 0;  // a new layer has no rate yet
   }
+  g_timeline.count = 0;
   g_has_surface = (surface != NULL);
   pace(0, 0, 0);
   send_showing();
   if (!g_started) {
+    timeline_init();
     g_on_commit = dlsym(RTLD_DEFAULT, "ASurfaceTransaction_setOnCommit");
     g_started = 1;
     pthread_t t;
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-    pthread_create(&t, &attr, listen_main, NULL);
+    pthread_create(&t, &attr, listen_main,
+                   companion ? IDROID_COMPANION_DISPLAY_NAME : IDROID_DISPLAY_LINK_NAME);
     pthread_attr_destroy(&attr);
   }
   pthread_mutex_unlock(&g_lock);
@@ -1426,8 +1538,10 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setPacing(JNIEnv* env, 
   if (g_on_commit) pace(period_ns, duration_ns, drag);
 }
 
-// How many pictures a second the host sends at most.
-JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setFrameRate(JNIEnv* env, jclass cls, jfloat hz) {
+// How many pictures a second the layer asks for (`hz`, possibly capped by battery saver) and
+// the guest's nominal boot cadence (`guest_hz`).
+JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setFrameRate(
+    JNIEnv* env, jclass cls, jfloat hz, jfloat guest_hz) {
   (void)env;
   (void)cls;
   pthread_mutex_lock(&g_lock);
@@ -1435,6 +1549,8 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setFrameRate(JNIEnv* en
   // Only recorded here: the listener applies a changed target before the next frame it
   // reports (g_hint_applied_ns), so the session's calls stay on that one thread.
   if (hz > 10.0f) g_hint_target_ns = (int64_t)(1000000000.0 / hz);
+  const float nominal = guest_hz > 10.0f ? guest_hz : hz;
+  if (nominal > 10.0f) g_guest_period_ns = (int64_t)(1000000000.0 / nominal);
   if (g_layer && g_rate != g_rate_set) {
     ASurfaceTransaction* t = ASurfaceTransaction_create();
     set_rate(t);
@@ -1451,17 +1567,10 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setPanel(JNIEnv* env, j
   (void)env;
   (void)cls;
   pthread_mutex_lock(&g_lock);
-  int32_t transform = transform_for_quarter_turns(quarter_turns);
-  bool shown = on != JNI_FALSE;
-  if (left == g_left && top == g_top && width == g_width && height == g_height &&
-      transform == g_transform && shown == g_shown) {
-    pthread_mutex_unlock(&g_lock);
-    return;
-  }
   g_left = left, g_top = top, g_width = width, g_height = height;
-  g_transform = transform;
-  g_shown = shown;
-  if (!shown) pace(0, 0, 0);
+  g_transform = transform_for_quarter_turns(quarter_turns);
+  g_shown = on;
+  if (!on) pace(0, 0, 0);
   if (g_layer) {
     ASurfaceTransaction* t = ASurfaceTransaction_create();
     set_look(t);
@@ -1630,13 +1739,18 @@ JNIEXPORT jboolean JNICALL Java_dev_idroid_panel_DisplayLink_listeningNative(JNI
 // Live presented refresh rate of the physical Android display (bounded by its active mode),
 // used to relax ADPF targets under thermal or power caps without reacting to idle LTPO dips.
 JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setDisplayRefreshRate(
-    JNIEnv* env, jclass cls, jfloat mode_hz, jfloat live_hz, jboolean capped) {
+    JNIEnv* env, jclass cls, jint display_id, jfloat mode_hz, jfloat live_hz, jboolean capped) {
   (void)env;
   (void)cls;
   pthread_mutex_lock(&g_client_lock);
-  const float current = atomic_load_explicit(&g_display_rate, memory_order_relaxed);
-  const float hz = display_choose_refresh_hz(mode_hz, live_hz, current, capped ? 1 : 0,
-                                             frames_flowing_locked(mono_ns()));
+  int switched = 0;
+  const float hz = display_update_refresh_state(&g_display_state, display_id, mode_hz, live_hz,
+                                                capped ? 1 : 0, frames_flowing_locked(mono_ns()),
+                                                &switched);
+  if (switched) {
+    memset(g_frame_times, 0, sizeof g_frame_times);
+    g_frame_idx = 0;
+  }
   if (display_refresh_period_ns(hz) > 0) {
     atomic_store_explicit(&g_display_rate, hz, memory_order_relaxed);
     send_display_refresh_locked();

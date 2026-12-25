@@ -10,10 +10,14 @@ namespace idroid::vm {
 
 inline constexpr uint64_t kPage = 0x4000;
 inline constexpr uint64_t kGuestLo = 0x100000000ull;    // 4 GiB: end of __PAGEZERO
-// WebKit needs a contiguous 32 GiB mmap for Gigacage on iOS. The fixed 34–50 GiB
+// WebKit needs a contiguous 32 GiB mmap for Gigacage on iOS, and a 128 GiB mmap
+// (trimmed to a 64 GiB-aligned 64 GiB region) on macOS. The fixed 34–50 GiB
 // reservation splits the address space below the commpages.
-inline constexpr uint64_t kGuestHiDefault = 0x1800000000ull;  // 96 GiB (iOS)
-inline constexpr uint64_t guest_hi() { return kGuestHiDefault; }
+inline constexpr uint64_t kGuestHiDefault = 0x1800000000ull;  // 96 GiB (iOS/watchOS/iPadOS)
+inline constexpr uint64_t kGuestHiMac = 0x3000000000ull;      // 192 GiB (macOS: 128 GiB above commpages)
+inline constexpr uint64_t kGuestHiMax = kGuestHiMac;
+inline uint64_t g_guest_hi = kGuestHiDefault;
+inline uint64_t guest_hi() { return g_guest_hi; }
 inline constexpr uint64_t kSharedRegionBase = 0x180000000ull;
 inline constexpr uint64_t kCommpage = 0xFFFFFC000ull;
 inline constexpr uint64_t kCommpageRo = 0xFFFFF4000ull;
@@ -56,6 +60,20 @@ void before_fork();
 void after_fork();
 
 struct Range { uint64_t lo, hi; };  // page-aligned [lo, hi)
+
+// Sub-page zero-fill tail [lo, hi) inside the final 16 KiB guest page of a private regular-file
+// mapping on hosts with a smaller page size (e.g. 4 KiB Linux). Returns {0, 0} when no tail
+// overlay is needed (file reaches or covers len, host_page >= kPage, or the file already extends
+// into the last host sub-page of its final guest page).
+inline Range private_file_tail(uint64_t in_file, uint64_t len, uint64_t host_page) {
+  if (in_file == 0 || in_file >= len || host_page == 0 || host_page >= kPage ||
+      (host_page & (host_page - 1)) != 0 || (kPage % host_page) != 0)
+    return {0, 0};
+  const uint64_t host_end = (in_file + host_page - 1) & ~(host_page - 1);
+  const uint64_t guest_end = round_up(in_file) < len ? round_up(in_file) : len;
+  if (host_end >= guest_end) return {0, 0};
+  return {host_end, guest_end};
+}
 // Drops every guest mapping except the sorted, non-overlapping `kept` ranges (inherited
 // read-only shared cache segments) and starts over.
 void reset_keeping(const Range* kept, int nkept);
@@ -69,6 +87,16 @@ void clear_ro_cache_dirty();
 // Marks [addr, addr+len) used or free in the allocator (no host mapping change).
 void mark(uint64_t addr, uint64_t len, bool used);
 bool is_free(uint64_t addr, uint64_t len);
+// Whether addr's guest page is free, without the lock: for a signal handler (a fault), which
+// may have interrupted its holder. A page being mapped or released meanwhile reads either way.
+bool page_free_unlocked(uint64_t addr);
+// Whether a host SIGSEGV of si_code at addr is a protection failure (XNU's SIGBUS): a fault the
+// kernel raised (si_code above 0, ACCERR or MAPERR alike) on an allocated guest page. For a
+// signal handler, as page_free_unlocked.
+bool fault_is_protection(int si_code, uint64_t addr);
+// Atomically checks that page-aligned [addr, addr+round_up(len)) is free in the guest
+// range and marks it used under the allocator lock; false if invalid or any page is used.
+bool claim_if_free(uint64_t addr, uint64_t len);
 // Guest virtual bytes currently mapped (excluding the unused PROT_NONE reservation).
 uint64_t mapped_bytes();
 
@@ -84,6 +112,14 @@ void release(uint64_t addr, uint64_t len);
 // mach_vm_allocate / mach_vm_map of anonymous memory. *addr in/out; flags are VM_FLAGS_*
 // (ANYWHERE 0x1, OVERWRITE 0x4000); mask is the alignment mask. Returns a kern_return_t.
 int map_anon(uint64_t* addr, uint64_t size, uint64_t mask, uint32_t flags, int prot);
+// As map_anon, but install an already populated, page-aligned host mapping
+// with protection prot in one move. The caller still owns it on failure.
+int map_staged(uint64_t* addr, uint64_t len, uint64_t mask, uint32_t flags, int prot, void* staged);
+// Claim/validate the destination first, then prepare an independent host mapping.
+// An overwrite destination is untouched until preparation succeeds.
+using PrepareMapping = int (*)(void* context, void** staged);
+int map_prepared(uint64_t* addr, uint64_t len, uint64_t mask, uint32_t flags, int prot,
+                 PrepareMapping prepare, void* context);
 int protect(uint64_t addr, uint64_t size, int prot);
 int deallocate(uint64_t addr, uint64_t size);
 
@@ -116,8 +152,9 @@ bool write_code(uint64_t addr, const void* bytes, size_t n, bool cache_kept = fa
 // Makes the private anonymous memory [addr, addr + len) memory that can be mapped a second
 // time (share_at): its bytes go into a memory file, which takes their place at the same
 // addresses with protection `prot`. Threads that write there meanwhile wait (their write
-// faults are held: write_held), so no write is lost. False if the host refuses.
-bool make_shareable(uint64_t addr, uint64_t len, int prot);
+// faults are held: write_held), so no write is lost. The caller can lend a fresh,
+// zero-filled file of size len so a later memory entry can reuse the same pages.
+bool make_shareable(uint64_t addr, uint64_t len, int prot, int backing_fd = -1);
 // Maps the shared memory at [src, src + len) (one host mapping) again at dst, over what is
 // there: the same pages at both. False if src is not shared memory.
 bool share_at(uint64_t src, uint64_t len, uint64_t dst);

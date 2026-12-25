@@ -11,15 +11,15 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"math"
+	"io/fs"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
-	"slices"
 	"regexp"
 	"runtime"
+	"slices"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -35,7 +35,8 @@ import (
 //     (regular: value_add + offset | high8 << 56; auth: value_add + offset, no signature);
 //   - rewrites `mrs xN, tpidrro_el0` to `mov xN, x18` in executable mappings (Linux keeps
 //     TPIDRRO_EL0 at zero; ikernel keeps the guest's thread pointer in x18, which Apple's
-//     ABI leaves to the platform);
+//     ABI leaves to the platform). Keep the original instruction sites for ikernel,
+//     which can read the current thread's TSD even when the caller uses x18;
 //   - rewrites the address-authentication instructions to their plain forms, and LDAPR to
 //     LDAR for a host without RCpc (rewriteCode);
 //   - and makes the code patches below.
@@ -53,18 +54,13 @@ type codePatch struct {
 	padCPU      bool   // CPU overlay target verified on the pad as well as the phone
 	cpuSubcache string // when set, validate here and apply privately on the CPU only
 	cpuApp      bool   // gate on the app's Metal device, not the window server's
+	always      bool   // apply privately on iOS with or without a GPU (alwaysFile), with cpuSubcache
 	phone       bool   // only on the known phone cache, plus the known pad if alsoPad
 	alsoPad     bool   // the same target verified in padCacheUUID
-	camera      bool   // generated from the camera inventory: transitions are kept in its state file
-	unpatch     bool   // restore the firmware's own words (an override the inventory no longer has)
 	addr        uint64
 	expect      []uint32
 	words       []uint32
-	previous    []uint32 // an earlier generated form, accepted instead of the sum's original bytes
-	alternate   []uint32 // the other recorded generated form, while a pending transition has another Curr
-	original    []uint32 // the firmware's own words, proven by the GPU restore file (legacy roots)
-	verified    []uint32 // state-recorded or sum-verified firmware words, for partial-write recovery
-	sum         string   // the SHA-256, in hex, of the bytes that words replaces
+	sum         string // the SHA-256, in hex, of the bytes that words replaces
 }
 
 func branch(from, to uint64) uint32 { return 0x14000000 | uint32(((to-from)>>2)&0x3FFFFFF) }
@@ -152,6 +148,56 @@ var codePatches = []codePatch{
 	// display gamut for UIKit assets and the GPU compositor's formats.
 	{addr: 0x1A0687AC4, cpuSubcache: ".09", padCPU: true, sum: "3d086ff82ea1aca123d2ffba7a39a3b1fc80e502cc87552cc678999a2c44e7ec",
 		words: []uint32{0x52800020}},
+	// QuartzCore (24B156, software compositor): keep the P3 display gamut above for UIKit
+	// asset lookup, but avoid 16-bit half-float (RGBAh) and 10-bit XR layer backing stores
+	// and float CGImage uploads when backboardd composites in software. The software
+	// compositor decodes RGBAh per pixel in scalar C++ (~17% of backboardd CPU) and
+	// outputs to an 8-bit framebuffer anyway. GPU boots never load idroid-cpu.
+	// - -[CALayer setContentsFormat:] and -[CAContext setContentsFormat:]: map RGBAh (1)
+	//   and RGBA10XR (2) to RGBA8 (0); keep A8, Gray8, and Automatic.
+	{addr: 0x1843BA9B8, cpuSubcache: ".01", sum: "2c8870d72f1e0a0cf3d194f6fa218f26f0f9a0ae77a8a335efc7aa752e52c153",
+		words: []uint32{0x52800005}},
+	{addr: 0x1843BA9D4, cpuSubcache: ".01", sum: "147a04645f5a40bf4d5a84eebf022aa160ae1c5b325c7a1ef69493c6a130983a",
+		words: []uint32{0x52800005}},
+	{addr: 0x1846BCAD0, cpuSubcache: ".01", sum: "13aceca952f6f4e04032aff97fae374cadec753577c92bdbefabfd9faf545c24",
+		words: []uint32{0x52800014}},
+	{addr: 0x1846BCAEC, cpuSubcache: ".01", sum: "5a7693a0a597a8865b91806a3d6315e532018f70d18673d358bd13284013856f",
+		words: []uint32{0x52800014}},
+	// - CABackingStoreUpdate_ (Automatic format): select 8-bit ARGB8 (1) / opaque XRGB8 (3)
+	//   instead of RGBA16/RGBAh/RGBA10XR when wide/deep colors are drawn, while keeping
+	//   A8/Gray8/LA8 monochrome downgrades intact.
+	{addr: 0x1843BB1F0, cpuSubcache: ".01", sum: "9aced62970cf0b22c407ffc3d7d3d7cae3dc9a7f33e212cb786b86f782c2fc29",
+		words: []uint32{0x52800028, 0x52800029}},
+	{addr: 0x1843BB2DC, cpuSubcache: ".01", sum: "48b2df7daa105fb300e957e3fc7ad60dd28e690cc64f62c7eac85f95f36a4ab5",
+		words: []uint32{0x52800029}},
+	{addr: 0x1843BB2F0, cpuSubcache: ".01", sum: "c310696d87da492876d669b9837d4c6e29cdea31cd83fae21050e7500549db2c",
+		words: []uint32{0x52800028, 0x52800069}},
+	// - CA::Render image upload: reject float formats (RGBAh/RGBAf/RGBXh/RGBAf32) from the
+	//   direct-copy mask and blockset component mapper so they fall back once to
+	//   create_image_by_rendering, which takes its 8-bit ARGB8/XRGB8 path (where the
+	//   bitmap context helper already converts extended color spaces to standard RGB).
+	{addr: 0x1843B5CA4, cpuSubcache: ".01", sum: "df7b8a9d1e3939df8e4d3d042a6c0b55b2066f213c11dff5a87192d24b538a10",
+		words: []uint32{0xD293E5E8, 0xF2AFFFA8}},
+	{addr: 0x18446CD48, cpuSubcache: ".01", sum: "9c0bf977d029fcc97581d7f19e0fcce16ec55d24d4bb4905dacc55224adcb7cd",
+		words: []uint32{0x1A88C120}},
+	{addr: 0x184407E84, cpuSubcache: ".01", sum: "c77d194655edf3b9173ac47e74a520696b69bb54a0dc9f54d435d1a3eefa5983",
+		words: []uint32{0x14000014}},
+	// PosterBoard on iPhone 24B156 (#4387). In
+	// _accessQueue_configureFileSystemForNewContents:atPath:error: the temporary
+	// path's contentsURL can be nil. Passing that to
+	// pf_posterPathInstanceURLForVersionsURL:version: aborts the whole process.
+	// Take the existing directory creation failure path (error -3328, no
+	// underlying error) instead. Its cleanup releases the instance URL and
+	// directory error, so initialize both slots alongside the path and identity.
+	// Selectors and class reference from the phone cache's Objective-C metadata.
+	{addr: 0x222CE8D14, phone: true, sum: "ba7ef13376bccb3cffc875ad6f3ca93a1961eb9d58191c47644edea30b60e4fd",
+		words: []uint32{0xA90403FF}}, // stp xzr, x0, [sp, #64]
+	// Read identity.version while identity is still in x0. Save it across the
+	// contentsURL getter in x20, deferring the class load to make room for cbz.
+	{addr: 0x222CE8D5C, phone: true, sum: "6cb1199c087fd67b398df7d1a01dc09e044374d3fac276f288a05f135982fc0e",
+		words: []uint32{0xA90303FF, branch(0x222CE8D60, 0x228017650) | 0x80000000, 0xAA0003F4}},
+	{addr: 0x222CE8D74, phone: true, sum: "4016c19e20f56c5571faea667b17d63589fd470b059861d2f56b9a815c1b288f",
+		words: posterInstanceURL()},
 	// PosterBoard _imageForView: builds CARenderer options with a Metal command
 	// queue. Without a device that queue is nil and NSDictionary raises (#1343).
 	{addr: posterPC, cpuSubcache: ".36", sum: "b0231dcf2ed0a506533eed70b809c2644cbfa6f3719e1a3270c6dd7bf5f69915",
@@ -168,10 +214,44 @@ var codePatches = []codePatch{
 	{addr: 0x1B409055C, cpuSubcache: ".13", sum: "bcd421e838a0c4da10dfe6fbc5722e0402ce81a3eac35dee0ded37210d008096",
 		words: []uint32{branch(0x1B409055C, 0x1B40E8F5C)}},
 	// PRSCodableImage: use UTTypePNG instead of UTTypeHEIC for a new bitmap.
-	// HEVC encoding fails with -12782, leaving Settings with no image to decode.
+	// HEVC encoding fails with -12782, leaving Settings with no image to decode: "Unable to
+	// Save Wallpaper" from a photo, GPU or not. Same target in the iPad's cache.
 	// adrp/add x8, UTTypePNG (0x1E0BDCCE0), before the existing load.
-	{addr: 0x1C60B3DC0, cpuSubcache: ".17", sum: "4eef8fc7e52ca4aff89ea1862559cc88a4908aee046a2c448b11deb7391ecec6",
+	{addr: 0x1C60B3DC0, cpuSubcache: ".17", always: true, padCPU: true, sum: "4eef8fc7e52ca4aff89ea1862559cc88a4908aee046a2c448b11deb7391ecec6",
 		words: []uint32{0xB00D5948, 0x91338108}},
+	// +[PFParallaxAssetResource saveImage:toURL:error:] (PhotosFormats): a poster made from a photo
+	// archives its proxy image as HEIC, and HEVC encoding fails with -12782 here: "Unable to Save
+	// Wallpaper". The function takes the HEIC type identifier from the framework's table of
+	// constants and then uses it; the two words write the page and the offset of UTTypePNG
+	// (0x1E0BDCCE0) into the same register in its place. The reader,
+	// +newImageWithContentsOfURL:error:, makes its image source without a type. Same bytes in
+	// the iPad's cache.
+	{addr: 0x1B41A920C, cpuSubcache: ".13", always: true, padCPU: true, sum: "39e9f2c633039210f1a9ed75fe9b8232433a482b26be3fbf11b42dedd3c7b2a8",
+		words: []uint32{0xF0165188, 0x91338108}},
+	// PFFigEncodeCVPixelBufferToData and ...ToURL (PhotosFormats): the layer stack's matte and
+	// background are encoded as HEIF with the 'hvc1' codec, which fails here (-12782, "Failed to
+	// write layer stack"). Take the 'jpeg' codec constant (0x1E5AEA7A0, the one
+	// PFFigJPEGDataFromImage uses) in place of 'hvc1' (0x1E5AEA800): add x8, x8, #0x7a0.
+	{addr: 0x1B41B2820, cpuSubcache: ".13", always: true, padCPU: true, sum: "1239d82441fbff8dac609ced4f401f6f5aba694f4442a062fb46c0ca8a689db0",
+		words: []uint32{0x911E8108}},
+	{addr: 0x1B41B2640, cpuSubcache: ".13", always: true, padCPU: true, sum: "1239d82441fbff8dac609ced4f401f6f5aba694f4442a062fb46c0ca8a689db0",
+		words: []uint32{0x911E8108}},
+	// AVIOKitOutputSettingsAssistantVideoEncoderCapabilities on iPhone 24B156:
+	// averageNonDroppableFrameIntervalIsSupportedByDefaultEncoderForVideoCodec:
+	// assumes any H.264 encoder supports temporal layers. The software encoder
+	// rejects AverageNonDroppableFrameRate, so AVAssetWriterInput throws on
+	// AVOutputSettingsAssistant's own 60 fps preset (#4572). Report NO here
+	// (mov w0, #0; ret) to omit that hint and keep ExpectedFrameRate intact.
+	{addr: 0x19692D6E4, phone: true, sum: "25bf99d71a3670d53ce414cec458f5dca0d00305cfa6694de97b6d7f359001e5",
+		words: []uint32{0x52800000, 0xD65F03C0}},
+	// H264SW (24B156): a non-reference B picture can repeat the preceding reference's
+	// frame_num in some streams. With gaps enabled, treating that as a full wrap fills
+	// the reference list with missing pictures and turns subsequent frames green (#2139).
+	// H.264 8.2.5.2 excludes both PrevRefFrameNum and its modular successor. For frames,
+	// branch to the field path's equality check before the common successor check
+	// (cbz w8, 0x2460E7C54). Genuine gaps still take the usual path.
+	{addr: 0x2460E7C48, cpuSubcache: ".44", always: true, sum: "9b8402508b5fcaa482a2300aacc7bbe77762bd698de8c86b7de0ea0d67b7511c",
+		words: []uint32{0x34000068}},
 	// WeatherUI: WeatherConditionBackgroundModel.canShowAnimatedBackground
 	// takes its disabled path. Weather keeps the gradient instead of submitting
 	// a VFXLoadRequest. Removal requests still reach executeRequests: after
@@ -254,460 +334,70 @@ var codePatches = []codePatch{
 		words: []uint32{branch(0x229366B38, 0x2300DE040) | 0x80000000, 0x910103E0}},
 	{addr: 0x229366B5C, phone: true, sum: "27b44ae046e4fe6856c456d0d2b573ccbbb3e71ba58c0e4327f5a2fbd26ac7d3",
 		words: []uint32{branch(0x229366B5C, 0x2300DE040) | 0x80000000}},
-	// CameraUI (24B156): three of the 4K video capability getters ask NO, so a profile or
-	// preparation without a real 4K stream offers no 4K. The fourth, 4K30, follows the camera
-	// inventory (camera4kPatches), as does the format menu's 4K/60 filter.
-	// Each getter opens with the same two instructions, so the four share one sum.
-	{addr: 0x1BF3CA980, phone: true, sum: "fa69285c8fe99ce3eacb700ad30f117f2df9484ea328726d30ec1d955dd76bb4",
-		words: []uint32{0x52800000, 0xD65F03C0}}, // is4k24VideoSupportedForDevice:
-	{addr: 0x1BF3CABD8, phone: true, sum: "fa69285c8fe99ce3eacb700ad30f117f2df9484ea328726d30ec1d955dd76bb4",
-		words: []uint32{0x52800000, 0xD65F03C0}}, // is4k60VideoSupportedForDevice:
-	{addr: 0x1BF3CACE0, phone: true, sum: "fa69285c8fe99ce3eacb700ad30f117f2df9484ea328726d30ec1d955dd76bb4",
-		words: []uint32{0x52800000, 0xD65F03C0}}, // is4K120VideoSupportedForDevice:
+	// VideoProcessing (24B156): for the usages of a video stream, the screen sent to an AirPlay
+	// receiver's among them, a compression session takes HEVC to its own rate control. That
+	// needs statistics of each frame that only Apple's encoder gives and fails every frame
+	// without them (-12902). Take HEVC the way the other usages go, with the frames as the
+	// encoder makes them: the phone's hardware encoder keeps to the rate itself
+	// (guest/airplay). Without Apple's hardware neither way has another encoder.
+	{addr: 0x22C7A5298, phone: true, sum: "5a376905b758f6550042c329a2377c53b247fdc62698ea494096e2a706df4359",
+		words: []uint32{branch(0x22C7A5298, 0x22C7A5314)}},
+	// SpringBoard: apps fill a screen of a size no iPhone has (fullScreenApps).
+	{addr: fullScreenPC, phone: true, sum: "7dd1a1ecdefa542f95b57739ec0c4ff80484e6ac6420cb9f3661f1f22c81fe0f", words: fullScreenApps()},
+	// Vision (24B156): VNGenerateInstanceMaskDetector advertises only the Neural
+	// Engine for the foreground mask (#3703). Android has no ANE. Have this
+	// detector ask VNComputeDeviceUtilities for allCPUComputeDevices instead.
+	// Vision then sets up the model for the CPU, including its resize kernels.
+	// Forcing just the Espresso engine later fails during upsampling.
+	{addr: 0x1A5F10D10, phone: true, sum: "d03414dba7970e7ba2c1f5520768ee55f916496a57c2b2baeaf3aa2f2b51cbe6",
+		words: []uint32{branch(0x1A5F10D10, 0x1A5EA3D14) | 0x80000000}},
 }
 
-// CameraUI's lens capability getters are patched from the phone's camera inventory
-// (camera-capabilities.json beside the root, written by CameraLink.capabilities): the display
-// zoom factors follow the phone's lenses, and the telephoto/triple camera patches are made
-// only where the phone has that lens.
-type cameraPatchParams struct {
-	present      bool // an inventory exists (even a wide-only one: the video-menu patch applies)
-	ultra        bool
-	ultraDisplay float64
-	tele         bool
-	teleDisplay  float64
-	video4k30    bool
-	front4k30    bool
-}
+const fullScreenPC = 0x226A19290
 
-// activeCameraPatchParams is the inventory the next selectCodePatches uses.
-var activeCameraPatchParams cameraPatchParams
-
-// cameraPatchSignature is the inventory's part of the cache-patch version stamp; empty where
-// there is no inventory. Presence alone changes the selection (the 720p30 menu fix applies
-// to a wide-only phone too), so a wide-only inventory stamps as well.
-func cameraPatchSignature(p cameraPatchParams) string {
-	if !p.present {
-		return ""
-	}
-	s := "|camera"
-	if p.ultra {
-		s += fmt.Sprintf("|u%g", p.ultraDisplay)
-	}
-	if p.tele {
-		s += fmt.Sprintf("|t%g", p.teleDisplay)
-	}
-	if p.video4k30 {
-		s += "|v4k30"
-	}
-	if p.front4k30 {
-		s += "|f4k30"
-	}
-	return s
-}
-
-// readCameraPatchParams reads the display zoom factors CameraLink put in the inventory
-// (DisplayZoom: the ultra wide's ratio and the telephoto's shown step relative to the wide
-// camera), and whether Camera2 can stream real 3840x2160 YUV video. No inventory: no
-// capability patch (camera4kPatches asks NO for 4K30 either way).
-func readCameraPatchParams(root string) cameraPatchParams {
-	return parseCameraInventory(filepath.Join(filepath.Dir(root), "camera-capabilities.json"))
-}
-
-func parseCameraInventory(path string) cameraPatchParams {
-	var p cameraPatchParams
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return p
-	}
-	var lenses map[string]struct {
-		DisplayZoom *float64 `json:"DisplayZoom"`
-		VideoWidth  *int     `json:"videoWidth"`
-		VideoHeight *int     `json:"videoHeight"`
-	}
-	if err := json.Unmarshal(data, &lenses); err != nil {
-		return p
-	}
-	p.present = true
-	if l, ok := lenses["Back Camera"]; ok && l.VideoWidth != nil && l.VideoHeight != nil &&
-		*l.VideoWidth >= 3840 && *l.VideoHeight >= 2160 {
-		p.video4k30 = true
-	}
-	if l, ok := lenses["Front Camera"]; ok && l.VideoWidth != nil && l.VideoHeight != nil &&
-		*l.VideoWidth >= 3840 && *l.VideoHeight >= 2160 {
-		p.front4k30 = true
-	}
-	if l, ok := lenses["Back Ultra Wide Camera"]; ok && l.DisplayZoom != nil && *l.DisplayZoom > 0 {
-		p.ultra, p.ultraDisplay = true, *l.DisplayZoom
-	}
-	if l, ok := lenses["Back Telephoto Camera"]; ok && l.DisplayZoom != nil && *l.DisplayZoom > 0 {
-		p.tele, p.teleDisplay = true, *l.DisplayZoom
-	}
-	return p
-}
-
-// is4k30Supported is -[CAMCaptureCapabilities is4k30VideoSupportedForDevice:], which opens
-// like the other three 4K getters. Those always ask NO (codePatches); this one is of the
-// generated set, because 4K30 is the one the bridge can record.
-const is4k30Supported = 0x1BF3CAA3C
-
-// camera4kPatches offers 4K30 where the camera inventory has a real 3840x2160 Camera2
-// stream, and filters the format menu so 4K and 60 fps are never offered together.
-// Without such a stream is4k30VideoSupportedForDevice: asks NO like the other getters: the
-// firmware's own answer would offer a 4K the bridge records at 1080p. As one of the
-// generated patches it moves between NO and the firmware's words with the inventory, and
-// asks NO where there is no inventory at all. Every target is identified by the SHA-256 of
-// the bytes each patch replaces; the replacement words below are this repository's own.
-func camera4kPatches(p cameraPatchParams) []codePatch {
-	patches := []codePatch{}
-	if !p.video4k30 {
-		patches = append(patches, codePatch{addr: is4k30Supported,
-			sum:   "fa69285c8fe99ce3eacb700ad30f117f2df9484ea328726d30ec1d955dd76bb4",
-			words: []uint32{0x52800000, 0xD65F03C0}, camera: true})
-	}
-	if p.present && !p.front4k30 {
-		// The front inventory has no UHD30 stream, independently of the back camera.
-		// Both front capability getters must agree with the profile's missing UHD30 format.
-		patches = append(patches,
-			codePatch{addr: 0x1BF3D1AB8, sum: "535bcc2840f4eedca036faaf10134b2a32974230d03200984e2543a2c1fff5fc",
-				words: []uint32{0x52800000, 0xD65F03C0}, camera: true},
-			codePatch{addr: 0x1BF3D2404, sum: "5bbeb73b40b72538b21d23daaa42b863e30f486836a30caaf3cec71a33c03530",
-				words: []uint32{0x52800000, 0xD65F03C0}, camera: true})
-	}
-	if !p.video4k30 && !p.front4k30 {
-		return patches
-	}
-	// CameraUI's format menu lists every resolution and frame rate found among the supported
-	// configurations, independent of the current selection. Filter the menu choices while
-	// the view model rebuilds them: when the current configuration is 4K, drop the 60 fps
-	// configurations (raw 1 = 1080p60, raw 9 = 4K60); when the current configuration is 60 fps,
-	// drop the 4K configurations (raw 5, 9, 10, 12, 13, 14). The filter is a small stub in the
-	// unused UI-test entry point -[CAMApplication runSwitchCamerasTestWithTestPlan:options:]
-	// (after the zoom stubs), entered from shouldSwitchToVideoConfiguration:videoEncodingBehavior:
-	// after its own check succeeds.
-	const (
-		filterStub   = 0x1BF2AA580
-		shouldSwitch = 0x1BF326D84 // the test of its own check's result in shouldSwitchToVideoConfiguration:
-		epilogue     = 0x1BF326E18 // where a refusal leaves it
-		cont         = 0x1BF326D88 // where an acceptance continues
-	)
-	stub := []uint32{
-		0x340003C0, // cbz w0, +0x78 (return_zero)
-		0xA9BF7BFD, // stp x29, x30, [sp, #-16]!
-		0xAA1703E0, // mov x0, x23 (self)
-		branch(filterStub+0x0C, 0x1C00C9F50) | 0x80000000, // bl _currentGraphConfiguration
-		0xB40002E0, // cbz x0, +0x6c (allowed)
-		branch(filterStub+0x14, 0x1C00F0780) | 0x80000000, // bl videoConfiguration
-		0xF100381F,                        // cmp x0, #14
-		0x54000288,                        // b.hi +0x6c (allowed)
-		0xF1003A9F,                        // cmp x20, #14
-		0x54000248,                        // b.hi +0x6c (allowed)
-		0x52800029,                        // mov w9, #1
-		0x1AC02129,                        // lsl w9, w9, w0
-		0x5280002A,                        // mov w10, #1
-		0x1AD4214A,                        // lsl w10, w10, w20
-		0x528EC40B,                        // mov w11, #0x7620 (4K configurations)
-		0x5280404C,                        // mov w12, #0x202 (60 fps configurations)
-		0x6A0B013F,                        // tst w9, w11
-		0x54000060,                        // b.eq +0x8 (check2)
-		0x6A0C015F,                        // tst w10, w12
-		0x540000A1,                        // b.ne +0x14 (rejected)
-		0x6A0C013F,                        // tst w9, w12
-		0x540000C0,                        // b.eq +0x18 (allowed)
-		0x6A0B015F,                        // tst w10, w11
-		0x54000080,                        // b.eq +0x10 (allowed)
-		0xA8C17BFD,                        // ldp x29, x30, [sp], #16
-		0x52800000,                        // mov w0, #0
-		branch(filterStub+0x68, epilogue), // b epilogue
-		0xA8C17BFD,                        // ldp x29, x30, [sp], #16
-		0x52800020,                        // mov w0, #1
-		branch(filterStub+0x74, cont),     // b continue
-		0x52800000,                        // mov w0, #0
-		branch(filterStub+0x7C, epilogue), // b epilogue
-	}
-	patches = append(patches,
-		// The digest covers all 32 replaced words, not just the zoom stubs' first eight.
-		codePatch{addr: filterStub, sum: "fa6300aa1040430cd106e397954ba77086c394cb1de4bcc718240e2d6090dfc9", words: stub},
-		codePatch{addr: shouldSwitch, sum: "8a405df21b3ca6dcc6444e7cdb197382def9a4532625020442cb0f2917409993",
-			words: []uint32{branch(shouldSwitch, filterStub)}})
-	for i := range patches {
-		patches[i].camera = true
-	}
-	return patches
-}
-
-// cameraInventoryOverride is cacheCmd's -camera-inventory file: the inventory of a
-// standalone cache directory that belongs to no prepared root.
-var cameraInventoryOverride string
-
-// preparedRootOfCacheDir identifies a prepared system's plain or Cryptex cache.
-// Standalone cache directories return an empty root and have no completion stamp.
-func preparedRootOfCacheDir(dir string) string {
-	const cacheSuffix = "/System/Library/Caches/com.apple.dyld"
-	const cryptexSuffix = "/private/preboot/Cryptexes/OS"
-	d := filepath.Clean(dir)
-	if abs, err := filepath.Abs(d); err == nil {
-		d = abs
-	}
-	d = filepath.ToSlash(d)
-	if !strings.HasSuffix(d, cacheSuffix) {
-		return ""
-	}
-	root := strings.TrimSuffix(d, cacheSuffix)
-	return strings.TrimSuffix(root, cryptexSuffix)
-}
-
-// cameraPatchParamsForCacheDir resolves the inventory for every layout the cache patches
-// are applied in: a prepared root's System cache, plain or Cryptex (the inventory lives
-// beside the root), and a standalone directory (the explicit override, or the file in or
-// beside the cache directory). Every patching path uses this one resolution, so the
-// patches applied always match the inventory refreshCachePatches stamps for.
-func cameraPatchParamsForCacheDir(dir string) cameraPatchParams {
-	if cameraInventoryOverride != "" {
-		return parseCameraInventory(cameraInventoryOverride)
-	}
-	if root := preparedRootOfCacheDir(dir); root != "" {
-		return readCameraPatchParams(root)
-	}
-	for _, p := range []string{filepath.Join(dir, "camera-capabilities.json"),
-		filepath.Join(filepath.Dir(dir), "camera-capabilities.json")} {
-		if _, err := os.Stat(p); err == nil {
-			return parseCameraInventory(p)
-		}
-	}
-	return cameraPatchParams{}
-}
-
-// cameraPatchState is what a generated CameraUI patch replaced, what it should become, and,
-// while a transition is pending, the other generated form the cache may still hold. Recovery
-// accepts both Curr and Prev; the completed transition drops Prev without needing the firmware.
-type cameraPatchState struct {
-	Orig []uint32 `json:"orig"`
-	Curr []uint32 `json:"curr"`
-	Prev []uint32 `json:"prev,omitempty"`
-}
-
-// cameraWritten is the pre-patch content of this patchCache run's camera patches.
-var cameraWritten = map[uint64][]uint32{}
-
-// cameraPatchesSkipped is set when a generated CameraUI set could not be verified: the
-// transition is not complete, so no state is recorded and no stamp is written for it.
-var cameraPatchesSkipped bool
-
-const cameraPatchStateFile = "idroid-camera-patches.json"
-
-func readCameraPatchState(dir string) (string, map[uint64]cameraPatchState) {
-	state := map[uint64]cameraPatchState{}
-	data, err := os.ReadFile(filepath.Join(dir, cameraPatchStateFile))
-	if err != nil {
-		return "", state
-	}
-	var envelope struct {
-		UUID    string                      `json:"uuid"`
-		Patches map[string]cameraPatchState `json:"patches"`
-	}
-	if err := json.Unmarshal(data, &envelope); err != nil {
-		return "", state
-	}
-	for k, v := range envelope.Patches {
-		if addr, err := strconv.ParseUint(k, 16, 64); err == nil {
-			state[addr] = v
-		}
-	}
-	return envelope.UUID, state
-}
-
-func writeCameraPatchState(dir string, state map[uint64]cameraPatchState) error {
-	path := filepath.Join(dir, cameraPatchStateFile)
-	if len(state) == 0 {
-		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
-			return err
-		}
-		return nil
-	}
-	raw := map[string]cameraPatchState{}
-	for addr, st := range state {
-		raw[fmt.Sprintf("%x", addr)] = st
-	}
-	data, err := json.Marshal(map[string]any{"uuid": activeCacheUUID, "patches": raw})
-	if err != nil {
-		return err
-	}
-	return writeFileAtomic(path, data)
-}
-
-// cameraCapabilityPatches returns the CameraUI patches for a phone with those lenses.
-// CAMCaptureCapabilities fills the camera app's lens support and display zoom factors from
-// the model's hardware capabilities (the dual-camera iPhone14,7 profile reports no
-// telephoto), so the Camera app never offers a zoom step past the wide camera even where
-// AVFoundation enumerates the phone's telephoto. The capability getters are redirected to
-// inventory-derived values, and the zoom control's mode selectors are steered so Photo and
-// both video frame rates take the emulated triple-camera zoom points and switch physical
-// lenses continuously while sliding:
+// -[SBApplication _classicModeFromSupportedTypes] (24B156) compares the screen's size with
+// those of the iPhones and iPads it knows, and an app whose size is not among them runs in the
+// frame of an older iPhone, with black bars around it. An Android phone's panel seldom has an
+// iPhone's size, so that was every app but the system's own.
 //
-//	-[CAMCaptureCapabilities isBackTelephotoSupported] -> return true
-//	-[CAMCaptureCapabilities isBackTripleCameraSupported] -> return true
-//	-[CAMCaptureCapabilities superWideDisplayZoomFactor] -> branch to a stub
-//	-[CAMCaptureCapabilities telephotoDisplayZoomFactor] -> branch to a stub
+// The method begins with a way out for an app with a launch storyboard: -1, the screen's own
+// size (_defaultClassicMode makes it 0, as for a system app). It is taken when
+// _useSupportedTypesForSplashBoard is false, which this firmware's never is. Take it on another
+// condition instead: SpringBoard has no type for the screen, and the app is an iPhone app of the
+// iOS 11 SDK or later, the first with safe areas to lay out in (type 0x40, the 375x812 screen,
+// which SpringBoard gives to just those). Nothing here names a size, so any panel will do. A
+// screen SpringBoard knows, an app without a launch storyboard, an older one and an iPad's
+// all go on to its own choice as before.
 //
-// The two display zoom stubs are `ldr d0, literal; ret; .quad <display zoom>`, in the
-// first 32 bytes of -[CAMApplication runSwitchCamerasTestWithTestPlan:options:] (a UI
-// test-plan entry point the Camera app never runs): the ultra wide stub first, the
-// telephoto's second. The emulated triple's maximum zoom stubs read the caller's raw
-// telephoto relative factor, scale it by the wide-dual switch-over factor and a literal,
-// and return the product, which puts the emulated set's maximum display at the single
-// telephoto device's own maximum. Every target is identified by the SHA-256 of the bytes
-// each patch replaces; the replacement words below are this repository's own.
-func cameraCapabilityPatches(p cameraPatchParams) []codePatch {
-	if !p.present {
-		return nil
-	}
+// The method has the app in x0 and x19 here. The instruction after these is mov x19, #-1.
+func fullScreenApps() []uint32 {
 	const (
-		slotAddr     = 0x1BF2AA4DC // -[CAMApplication runSwitchCamerasTestWithTestPlan:options:]
-		superWidePtr = 0x1BF1E27F8 // -[CAMCaptureCapabilities superWideDisplayZoomFactor]
-		telephotoPtr = 0x1BF3D1DB0 // -[CAMCaptureCapabilities telephotoDisplayZoomFactor]
-		backTelePtr  = 0x1BF3D1DA0 // -[CAMCaptureCapabilities isBackTelephotoSupported]
-		triplePtr    = 0x1BF20D6CC // -[CAMCaptureCapabilities isBackTripleCameraSupported]
-		defaultZoom  = 0x1BF3CF3D4 // -[CAMCaptureCapabilities defaultZoomFactorForMode:device:videoConfiguration:captureOrientation:videoStabilizationStrength:videoEncodingBehavior:customLens:outputToExternalStorage:isTrueVideo:frontRearSimultaneousVideoEnabled:prefersHDR10BitVideo:smartFramingFieldOfView:overrodeWithForcedZoomValue:]
+		ownChoice           = 0x226A192E8
+		usesSplashBoard     = 0x2281192D0 // the stubs of objc_msgSend
+		typeOfThisScreen    = 0x2280C7630 // _supportedTypeForClassicModeNone: 0 for a size not known
+		supportsTypeInX2    = 0x2280C7640 // _supportsApplicationType:
+		allScreenIPhoneType = 0x40
 	)
-	stub := func(v float64) []uint32 {
-		bits := math.Float64bits(v)
-		return []uint32{0x5C000040, 0xD65F03C0, uint32(bits), uint32(bits >> 32)}
+	at := func(i uint64) uint64 { return fullScreenPC + 4*i }
+	call := func(i, to uint64) uint32 { return branch(at(i), to) | 0x80000000 }
+	return []uint32{
+		// ldr x0, [x0, #0xb0]: its SBApplicationInfo, as in -[SBApplication bundleURL]
+		0xF9405800,
+		call(1, usesSplashBoard),
+		// cbz w0
+		cbz64(at(2), 0, ownChoice) &^ 0x80000000,
+		// mov x0, x19
+		0xAA1303E0,
+		call(4, typeOfThisScreen),
+		// cbnz x0
+		cbz64(at(5), 0, ownChoice) | 0x01000000,
+		// mov x0, x19; mov w2, #0x40
+		0xAA1303E0,
+		0x52800002 | allScreenIPhoneType<<5,
+		call(8, supportsTypeInX2),
+		// cbz w0
+		cbz64(at(9), 0, ownChoice) &^ 0x80000000,
 	}
-	dead := []uint32{0xD65F03C0, 0xD503201F, 0xD503201F, 0xD503201F}
-	// tripleMaxStub: ldr d0,[x0,#rawOff]; ldr d1,[x0,#0x428]; fmul d0,d0,d1; ldr d1,literal;
-	// fmul d0,d0,d1; ret; .quad p.teleDisplay
-	tripleMaxStub := func(rawOff uint32) []uint32 {
-		bits := math.Float64bits(p.teleDisplay)
-		return []uint32{0xFD400000 | (rawOff/8)<<10, 0xFD421401, 0x1E610800, 0x5C000061,
-			0x1E610800, 0xD65F03C0, uint32(bits), uint32(bits >> 32)}
-	}
-	patches := []codePatch{}
-	if p.ultra || p.tele {
-		words := make([]uint32, 0, 8)
-		if p.ultra {
-			words = append(words, stub(p.ultraDisplay)...)
-		} else {
-			words = append(words, dead...)
-		}
-		if p.tele {
-			words = append(words, stub(p.teleDisplay)...)
-		} else {
-			words = append(words, dead...)
-		}
-		patches = append(patches, codePatch{
-			addr:  slotAddr,
-			sum:   "ac6119d9de96283e19e3dd61266b837bc7ec317212b47ed137b8ad415eb8e5bc",
-			words: words,
-		})
-	}
-	if p.ultra {
-		patches = append(patches, codePatch{
-			addr:  superWidePtr,
-			sum:   "18d470deca55f53a9f7139b3439516c4834bce1836ef43acfa7c1374f48f1800",
-			words: []uint32{branch(superWidePtr, slotAddr)},
-		})
-	}
-	if p.tele {
-		patches = append(patches,
-			codePatch{addr: backTelePtr,
-				sum:   "8dfbefec539824f6c3360e7d4936644b988246091769912831eaf856d2117733",
-				words: []uint32{0x52800020, 0xD65F03C0}},
-			codePatch{addr: telephotoPtr,
-				sum:   "86bb84e2c986791517474e4c9d66405c59e7d57fb66b00433d2d7792dac9ce55",
-				words: []uint32{branch(telephotoPtr, slotAddr+16)}},
-			// With the telephoto display zoom, video 60 fps resolves the wide-dual device and
-			// gets three significant zoom stops (0.6x, 1x, 3.2x), where every other video
-			// format has at most two. The continuous zoom control uses a row of buttons
-			// for this configuration and its single-button mode when no maximum-zoom
-			// button is present. Select the mode directly from whether that button exists
-			// instead of deriving it from the number of stops.
-			codePatch{addr: 0x1BF2E3868,
-				sum:   "53530b415c05ba1c6e565b20977348669ecf8c6d1c4bb525d0e7bdd337244e15",
-				words: []uint32{0x2A1703E8}},
-			// Video 60 fps resolves the wide-dual device and emulates the triple camera zoom
-			// (shouldEmulateTripleCameraZoomForMode:...): its zoom points are built from the
-			// telephoto and triple capability numbers, which the dual-camera iPhone14,7
-			// profile leaves at 1.0 (no telephoto). With those at 1.0 the final zoom point
-			// falls back below the first (zoomFactors first == last), so the control clamps
-			// every dial value to its minimum and the zoom button never leaves 0.6x. Return
-			// the telephoto display zoom as the wide-to-tele relative factor (the capability
-			// init derives the telephoto display factor from it), and have the triple
-			// camera's maximum zoom factors give the single telephoto device's maximum
-			// display: -[CAMCaptureCapabilities _backDualCameraSwitchOverZoomFactor] goes to
-			// a stub (ldr d0,literal; ret, T), and maximumZoomFactorForMode's back-triple
-			// video and photo calls go to stubs that return the single camera's maximum
-			// video or photo zoom factor (ivars 0x3a0 and 0x390) times the wide-dual
-			// switch-over factor (0x428, S) times T. The emulated triple's zoom factors are
-			// superwide-relative, so M = raw*T*S puts its maximum display at M/S = raw*T,
-			// the same maximum the single telephoto device reaches.
-			codePatch{addr: 0x1BF3D2140,
-				sum:   "7e2b6d40dbb32d40d6f26e2cab9dc5e81728d7fea62e99687f2e519a2224b607",
-				words: []uint32{branch(0x1BF3D2140, 0x1BF2AA4FC), 0xD65F03C0}},
-			codePatch{addr: 0x1BF2AA4FC,
-				sum:   "d9deeed2ca1d749491f8ab009b5c79adf4fbcd0680e43bb855d8582c3db1b821",
-				words: stub(p.teleDisplay)},
-			codePatch{addr: 0x1BF3CF278,
-				sum:   "ca3369131999d248a6ec757e433afb7cab6122bca763ea66683d38057aded9d5",
-				words: []uint32{0x97FB6CA5}},
-			codePatch{addr: 0x1BF3CF220,
-				sum:   "ae98fc47dd9836b3381806f89df0bd883b51bcc149afac196eac280716929093",
-				words: []uint32{0x97FB6CC3}},
-			codePatch{addr: 0x1BF2AA50C,
-				sum:   "dda5cba4443e836212765eaf0cbf28136cbfd18c7bf23c7262148e1a3e81b1ac",
-				words: tripleMaxStub(0x3A0)},
-			codePatch{addr: 0x1BF2AA52C,
-				sum:   "4cdacac02b2a2736404f99146e9ba9b3f6062550c306e09aec4e066ed4214fd0",
-				words: tripleMaxStub(0x390)},
-			// Photo mode's dial stays inside one physical lens because the emulated
-			// triple-zoom check refuses early for a supported triple. Send the mode and
-			// camera-position test to a stub that answers "not triple" for Photo on the
-			// back camera only and tail calls the original check otherwise: Photo then
-			// takes the emulated-triple zoom points and switches lenses as the dial
-			// crosses the stops.
-			codePatch{addr: 0x1BF2B3830,
-				sum:   "74f90e19ffa09b86ffbacdde480d65abc8808b40cd187b1048118ced6bc958b5",
-				words: []uint32{0x97FFDB47}},
-			codePatch{addr: 0x1BF2AA54C,
-				sum:   "20e7df5ffce9a785492b31673fb332b45a9be5db1e05e32b1a175d52b18cf792",
-				words: []uint32{0x35000082, 0x35000063, 0x52800000, 0xD65F03C0, 0x1438E1F5}},
-			// Video 30 fps is considered triple-camera supported, so its check refuses
-			// earlier still. Answer "not triple" for Video on the back camera and tail
-			// call the original otherwise: 30/24 fps then take the emulated-triple path
-			// like 60 fps. Slo-mo and spatial (the other modes) keep the original check.
-			codePatch{addr: 0x1BF2442DC,
-				sum:   "6a92e302bf01299aaab7c1af0f02625340bedb918587ba0cc483888a9ffaebfa",
-				words: []uint32{0x140198A1}},
-			codePatch{addr: 0x1BF2AA560,
-				sum:   "0f938c600f8003295c5fbb837cc6d982404713abf2f724c19a6ff2dca362e443",
-				words: []uint32{0xF100047F, 0x54000061, 0x52800000, 0xD65F03C0, 0x1438E154}},
-		)
-	}
-	if p.ultra && p.tele {
-		// This synthesized triple-camera capability set makes the default back-camera
-		// zoom fall on the wide-dual switch-over value (2x). Return 1.0, the wide
-		// camera's native factor, so the Camera app opens at 1x: fmov d0,#1.0; ret.
-		patches = append(patches, codePatch{
-			addr:  defaultZoom,
-			sum:   "33d616f9f5b8cb9d6a3bf723795ce65945796486185e48b3d8481b6024a710d6",
-			words: []uint32{0x1E6E1000, 0xD65F03C0},
-		})
-	}
-	// iOS 26 CameraUI drops 720p30 (raw video configuration 6) from the format menu when
-	// the device supports 4K30, unless the stored preference is already 720p30. The
-	// menu's case 6 ends by comparing the stored video configuration with 6; keep the
-	// option selectable so the menu offers 720p30, 1080p30 and 4K30 together:
-	// mov w25, #1; nop. Independent of the secondary lenses: a wide-only phone whose
-	// stream reaches 4K hits the same CameraUI behavior.
-	patches = append(patches, codePatch{
-		addr:  0x1BF326BC8,
-		sum:   "3c816572e3ed4c734f785d00c933e94ac57d2c712bb564142098f7e81849d960",
-		words: []uint32{0x52800039, 0xD503201F},
-	})
-	for i := range patches {
-		patches[i].camera = true
-	}
-	return patches
 }
 
 const posterPC = 0x222D56470
@@ -746,6 +436,18 @@ func posterSnapshot() []uint32 {
 	return w
 }
 
+func posterInstanceURL() []uint32 {
+	const classRef = 0x268127068
+	page, _ := adrpAdd(0x222CE8D84, 8, classRef)
+	return []uint32{
+		cbz64(0x222CE8D74, 0, 0x222CE903C),
+		0xAA0003F3,                                       // x19 holds the retained URL for the release after the call
+		0xAA0003E2,                                       // x2 = contentsURL
+		0xAA1403E3,                                       // x3 = version
+		page, 0xF9400100 | ((classRef & 4095) / 8 << 10), // x0 = class
+	}
+}
+
 const layeredIconPC = 0x1C2059ED8
 
 // 24B156 ISShouldSkipCacheForIcon normally excludes all ISLayeredIcon
@@ -779,103 +481,6 @@ func layeredIconCache() []uint32 {
 	emit(0xF100001F, 0x1A9F07F5) // cmp x0, #0; cset w21, ne
 	emit(branch(pc(), 0x1C2059F44))
 	return w
-}
-
-// This PhotosFormats patch is applied only in PhotosPosterProvider's private cache
-// mappings. fwprep supplies the code changes and the Darwin helper's address table
-// so the transformed cache on disk remains usable by other PhotosFormats clients.
-const wallpaperCacheUUID = "2031cc2ca338374fac86d04d7e4b2b5c"
-const wallpaperCacheMetadata = "idroid-wallpaper-jpeg"
-
-func saveWallpaperCacheMetadata(dir string) error {
-	f, err := os.Open(filepath.Join(dir, "dyld_shared_cache_arm64e"))
-	if os.IsNotExist(err) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	var uuid [16]byte
-	if _, err := f.ReadAt(uuid[:], 0x58); err != nil {
-		return nil // no complete cache header
-	}
-	if fmt.Sprintf("%x", uuid) != wallpaperCacheUUID {
-		return nil
-	}
-	const proxy = 0x1b41a920c
-	const exporter = 0x1b41b2574
-	const jpegType = 0x1e0bdcdb8
-	delta := uint32((jpegType >> 12) - (proxy >> 12))
-	proxyWords := [4]uint32{
-		0x90000008 | (delta&3)<<29 | ((delta&0x1fffff)>>2)<<5,
-		0xf9400100 | ((jpegType&0xfff)/8)<<10,
-		0xd503201f, // nop
-		0,
-	}
-	out := append([]byte("IDRJPEG1"), uuid[:]...)
-	for _, address := range [...]uint64{
-		0x180000000, proxy, exporter,
-		// Match WallpaperJpegAPI in guest/wallpaper/jpeg_abi.h.
-		0x1b0f1abc0, // cvPixelFormat
-		0x1b0f2107c, // cvWidth
-		0x1b0f210d4, // cvHeight
-		0x1b0f320e0, // cvLock
-		0x1b0f32450, // cvBase
-		0x1b0f35cf4, // cvStride
-		0x1b0f328e0, // cvPlaneCount
-		0x1b0f31e30, // cvPlaneBase
-		0x1b0f3281c, // cvPlaneStride
-		0x1b0f323b8, // cvPlaneHeight
-		0x180551938, // libcMalloc
-		0x183b2c4f0, // cgDeviceRGB
-		0x183b32160, // cgBitmapCreate
-		0x183b53288, // cgBitmapImage
-		0x18067c96c, // cfMutableData
-		0x1878a7924, // cgDestination
-		0x1e27dd398, // jpegTypeIdentifier
-		0x1878a70e8, // cgAddImage
-		0x187892600, // cgFinalize
-		0x180620f18, // cfDataLength
-		0x180620f70, // cfDataBytes
-		0x1807740d0, // cfWriteURL
-		0x180601c70, // cfRelease
-		0x180549494, // libcFree
-		0x1b0f32164, // cvUnlock
-	} {
-		out = le.AppendUint64(out, address)
-	}
-	for _, word := range proxyWords {
-		out = le.AppendUint32(out, word)
-	}
-	path := filepath.Join(dir, wallpaperCacheMetadata)
-	if old, err := os.ReadFile(path); err == nil && bytes.Equal(old, out) {
-		return nil
-	}
-	return writeFileAtomic(path, out)
-}
-
-func finishCachePatches(dir string) error {
-	if err := saveRestoreFiles(dir); err != nil {
-		return err
-	}
-	return saveWallpaperCacheMetadata(dir)
-}
-
-// A phone upgraded in place only needs the metadata. Its cache pages and Data
-// volume are left alone.
-func refreshWallpaperCacheMetadata(root string) error {
-	for _, dir := range []string{
-		filepath.Join(root, "private/preboot/Cryptexes/OS", iosCacheDir),
-		filepath.Join(root, iosCacheDir),
-	} {
-		if _, err := os.Stat(filepath.Join(dir, "dyld_shared_cache_arm64e")); err == nil {
-			return saveWallpaperCacheMetadata(dir)
-		} else if !os.IsNotExist(err) {
-			return err
-		}
-	}
-	return nil
 }
 
 var le = binary.LittleEndian
@@ -1035,9 +640,10 @@ func rewriteTpidrro(b []byte, m mapping) int {
 // CoreFoundation's objects): one function stores the code, another makes it again from the same
 // values and traps where it differs. How a processor computes it is its own affair, and the core
 // types of some chips do not agree on it (pacga_linux_arm64.go): a thread that went on on another
-// core found its data damaged. For such a host alone (Options.SoftPacga) it becomes a UDF, which
-// no core runs and whose number names its registers: ikernel computes the code, with a key of its
-// own, as it does where the processor has no PACGA (kernel/isa_compat.cpp).
+// core found its data damaged. Some kernels give each thread a key of its own, with the same end.
+// For such a host alone (Options.SoftPacga) it becomes a UDF, which no core runs and whose number
+// names its registers: ikernel computes the code, with a key of its own, as it does where the
+// processor has no PACGA (kernel/isa_compat.cpp).
 // Only instruction sections are looked at: the cache's executable mappings also hold
 // strings and constants, which a pattern of 19 fixed bits would match now and then.
 const (
@@ -1060,12 +666,81 @@ const (
 	pacAutZero     = 0xDAC12000 // PACIZA..AUTDZB Xd (Rn = 31)
 	xpacdMask      = 0xFFFFFFE0
 	xpacd          = 0xDAC147E0 // XPACD Xd
+	xpaci          = 0xDAC143E0 // XPACI Xd
+	stubLoad       = 0xF9400230 // LDR X16, [X17]
+	stubBranch     = 0xD71F0A11 // BRAA X16, X17
 	ldraaMask      = 0xFF200400
 	ldraa          = 0xF8200400 // LDRAA/LDRAB Xt, [Xn, #imm]{!}
 	ldrUnsignedOff = 0xF9400000 // LDR Xt, [Xn, #imm12*8]
 	ldurUnscaled   = 0xF8400000 // LDUR Xt, [Xn, #imm9]
 	ldrPreIndex    = 0xF8400C00 // LDR Xt, [Xn, #imm9]!
+	ldaprMask      = 0x3FFFFC00
+	ldapr          = 0x38BFC000 // LDAPR{B,H} Wt/Xt, [Xn] (size in bits 31:30)
+	ldar           = 0x08DFFC00 // LDAR{B,H} Wt/Xt, [Xn]
+	bucketLoad     = 0xA8FF25B1 // LDP X17, X9, [X13], #-16
+	bucketCompare  = 0xEB01013F // CMP X9, X1
+	bucketSign     = 0xCA01014A // EOR X10, X10, X1
+	branchCondMask = 0xFF00001F
+	branchNE       = 0x54000001 // B.NE label
+	cbzX9          = 0xB4000009 // CBZ X9, label
+	pacgaMask      = 0xFFE0FC00
+	pacga          = 0x9AC03000 // PACGA Xd, Xn, Xm|SP
+	udfPacga       = 0x00008000 // UDF #(1<<15 | m<<10 | n<<5 | d): PACGA for ikernel to do
 )
+
+// emptySlotCheck is what the word at off becomes on a host without LSE2, or 0 where it stays.
+// A method cache's entry is 16 bytes, the method's address and its selector. libobjc fills an
+// empty one with a single STP, and objc_msgSend and its kin read it with a single LDP, with no
+// lock: that needs the 16 bytes to be seen whole, which only LSE2 (Armv8.4) promises. Without
+// it the new selector can be read with the old address, 0, and the call jumps there.
+//
+//	    ldp  x17, x9, [x13], #-16
+//	    cmp  x9, x1
+//	    b.ne next
+//	hit: eor x10, x10, x1    <- becomes cbz x17, miss
+//	    ...
+//	next: cbz x9, miss
+//
+// The EOR is the first half of the value that checks the address's signature. Those checks are
+// in their plain forms (plainPauth), so nothing uses it. The function's second loop branches
+// back to hit, so one check does for both. An address read with no selector goes to miss as it
+// is, and _cache_getImp has such a check of its own. start and end are the section's.
+func emptySlotCheck(b []byte, off, start, end uint64) uint32 {
+	if le.Uint32(b[off:]) != bucketSign || off < start+12 ||
+		le.Uint32(b[off-12:]) != bucketLoad || le.Uint32(b[off-8:]) != bucketCompare {
+		return 0
+	}
+	target := func(at uint64, w uint32) uint64 { return at + uint64(int64(int32(w<<8)>>13)*4) } // imm19
+	bne := le.Uint32(b[off-4:])
+	if bne&branchCondMask != branchNE {
+		return 0
+	}
+	next := target(off-4, bne)
+	if next < start || next+4 > end {
+		return 0
+	}
+	cbz := le.Uint32(b[next:])
+	if cbz&branchCondMask != cbzX9 {
+		return 0
+	}
+	return cbz64(off, 17, target(next, cbz))
+}
+
+// plainLdapr is LDAPR's LDAR, or 0 where w is no LDAPR.
+func plainLdapr(w uint32) uint32 {
+	if w&ldaprMask != ldapr {
+		return 0
+	}
+	return ldar | w&0xC00003FF
+}
+
+// softPacga is the UDF that stands for w, or 0 where w is no PACGA.
+func softPacga(w uint32) uint32 {
+	if w&pacgaMask != pacga {
+		return 0
+	}
+	return udfPacga | (w>>16&0x1F)<<10 | w&0x3FF
+}
 
 // plainPauth is w's plain form, or 0 where w is none of the rewritten ones.
 func plainPauth(w uint32) uint32 {
@@ -1101,22 +776,44 @@ func plainPauth(w uint32) uint32 {
 // __TEXT and fails on any change to it (launchd then stops the boot).
 var codeKeep = map[string]bool{"/usr/lib/system/libcorecrypto.dylib": true}
 
-// rewriteCode rewrites the instruction sections of the images whose Mach-O header lies in
-// the executable mapping m (an image's __TEXT, header first, is in one mapping).
-func rewriteCode(b []byte, m mapping) int {
+// rewriteStubs rewrites the stubs of an executable mapping that holds no image. A call
+// from one image to another goes through a stub, which loads the target from the caller's
+// __auth_got and ends in BRAA X16, X17; the cache moves the stubs out of the images into
+// mappings of their own, with no Mach-O header and so no section to tell code from data.
+// Only the stub's last two instructions together are matched (64 fixed bits).
+func rewriteStubs(b []byte, m mapping) int {
 	n := 0
+	for off, end := m.foff, m.foff+m.size; off+8 <= end; off += 4 {
+		if le.Uint32(b[off:]) == stubLoad && le.Uint32(b[off+4:]) == stubBranch {
+			le.PutUint32(b[off+4:], plainPauth(stubBranch))
+			n++
+		}
+	}
+	return n
+}
+
+// rewriteCode rewrites the instruction sections of the images whose Mach-O header lies in
+// the executable mapping m (an image's __TEXT, header first, is in one mapping), and for
+// a host without PAuth the stubs of a mapping without any. Collect TPIDRRO_EL0 reads
+// on the same pass, before rewriteTpidrro makes them indistinguishable from ordinary moves.
+func rewriteCode(b []byte, m mapping, o Options, tsd *[]uint64) int {
+	n, images := 0, 0
 	end := m.foff + m.size
 	for h := m.foff; h+32 <= end; h += 0x1000 {
 		if le.Uint32(b[h:]) == machMagic64 && le.Uint32(b[h+4:]) == cpuTypeArm64 {
-			n += rewriteImage(b, m, h)
+			images++
+			n += rewriteImage(b, m, h, o, tsd)
 		}
+	}
+	if images == 0 && o.NoPauth {
+		n += rewriteStubs(b, m)
 	}
 	return n
 }
 
 // rewriteImage rewrites the instruction sections, as far as they lie in m, of the image whose
 // Mach-O header is at h in the file.
-func rewriteImage(b []byte, m mapping, h uint64) int {
+func rewriteImage(b []byte, m mapping, h uint64, o Options, tsd *[]uint64) int {
 	n, end := 0, m.foff+m.size
 	ncmds, cmdsEnd := le.Uint32(b[h+16:]), h+32+uint64(le.Uint32(b[h+20:]))
 	if cmdsEnd > end {
@@ -1140,16 +837,36 @@ func rewriteImage(b []byte, m mapping, h uint64) int {
 		if c[1] != lcSegment64 || size < 72 {
 			continue
 		}
+		seg, sizeVM := le.Uint64(b[lc+24:]), le.Uint64(b[lc+32:])
+		executable := le.Uint32(b[lc+60:])&4 != 0
 		nsects := uint64(le.Uint32(b[lc+64:]))
 		for s := lc + 72; s+80 <= lc+size && nsects > 0; s, nsects = s+80, nsects-1 {
 			addr, ssize, flags := le.Uint64(b[s+32:]), le.Uint64(b[s+40:]), le.Uint32(b[s+64:])
-			if flags&(sectInstrPure|sectInstrSome) == 0 || addr < m.addr || addr+ssize > m.addr+m.size {
+			if flags&(sectInstrPure|sectInstrSome) == 0 || addr < m.addr || ssize > m.size || addr-m.addr > m.size-ssize {
 				continue
 			}
+			record := tsd != nil && executable && flags&sectInstrPure != 0 && addr&3 == 0 &&
+				addr >= seg && ssize <= sizeVM && addr-seg <= sizeVM-ssize
 			from := m.foff + addr - m.addr
 			for off := from; off+4 <= from+ssize; off += 4 {
 				w := le.Uint32(b[off:])
-				if p := plainPauth(w); p != 0 {
+				if record && w&mrsTpidrroMask == mrsTpidrro && w&31 != 31 {
+					*tsd = append(*tsd, (addr+off-from)<<5|uint64(w&31))
+				}
+				p := plainPauth(w)
+				if p == 0 && o.NoPauth && w&xpacdMask == xpaci {
+					p = insnNop
+				}
+				if p == 0 && o.Ldar {
+					p = plainLdapr(w)
+				}
+				if p == 0 && o.NoLse2 {
+					p = emptySlotCheck(b, off, from, from+ssize)
+				}
+				if p == 0 && o.SoftPacga {
+					p = softPacga(w)
+				}
+				if p != 0 {
 					le.PutUint32(b[off:], p)
 					n++
 				}
@@ -1196,18 +913,31 @@ var watchCodePatches = []codePatch{
 	{addr: 0x1C3C03CFC, expect: []uint32{0xD503237F}, words: []uint32{0xD65F03C0}},
 }
 
-// macOS 27.2.1 (26B131, MacBookAir10,1): libsystem_malloc's xzone pointer-range reservation
+// macOS 27.2.1 (26B131, MacBookAir10,1).
+const macNativeGlyphAddr = 0x18F2F57EC
+
+// libsystem_malloc's xzone pointer-range reservation
 // probes a fixed 40-bit address (0x7180000000 + 24 GiB), where 39-bit Android hosts map
 // Bionic/linker64/stack, so fixed mach_vm_map returns KERN_NO_SPACE (3). Clearing the
 // strict-abort flag lets libmalloc take its built-in fallback cleanly. Unlike
 // watchCodePatches, this patch is required with and without a GPU and is never restored.
 var macCodePatches = []codePatch{
 	{addr: 0x181E8C00C, expect: []uint32{0x39556108}, words: []uint32{0x52800008}},
+
+	// CoreUI's metric-centred symbol glyphs: use the existing native-size
+	// rasterizer for small glyphs too (mov w26, #0). The 2x bitmap is valid,
+	// but its Core Image downsample returns transparent pixels on the guest
+	// Metal path. IconServices then caches just the coloured enclosure.
+	// Choose the scale before CoreUI computes both the transform and the bounds.
+	{addr: macNativeGlyphAddr, sum: "e10ae31aa3d6786c60df39869a99d9d07b89b7a79a6041fd6940598a83edd1a0", words: []uint32{0x5280001A}},
 }
 
 // The patches of the caches that have their own, by the UUID in the main file's header;
 // every other cache gets codePatches, which fail on a cache they were not made for.
 var patchesByCache = map[string][]codePatch{
+	// Apple TV and HomeView use the GPU. Only generic cache preparation applies.
+	"547d8c2fd4093c43925b559e06c4c148": nil, // HomeAccessory17,1 24V669
+	"ea61f97a47773ae1b13f1679d66c1aba": nil, // AppleTV14,1 24K312
 	"5d2c3c24243038ad87c8de1e45cab89c": watchCodePatches,
 	"c208f2eb29b03d9eba5645fd90e37b16": macCodePatches,
 }
@@ -1219,13 +949,7 @@ var restoreForGPUByCache = map[string]bool{
 }
 
 // selectCodePatches chooses the patches for the cache in dir, for the calls that follow.
-// activeCacheUUID is the cache selectCodePatches last identified ("" where unknown): the
-// camera patch state is valid for that cache alone.
-var activeCacheUUID string
-
 func selectCodePatches(dir string) {
-	activeCameraPatchParams = cameraPatchParamsForCacheDir(dir)
-	activeCacheUUID = ""
 	activePatches = nil // those for the iPhone's cache alone only once it is known to be that
 	for _, p := range codePatches {
 		if !p.phone {
@@ -1245,7 +969,6 @@ func selectCodePatches(dir string) {
 		return
 	}
 	id := fmt.Sprintf("%x", uuid)
-	activeCacheUUID = id
 	if id == phoneCacheUUID {
 		activePatches = codePatches
 	} else if id == padCacheUUID {
@@ -1263,11 +986,6 @@ func selectCodePatches(dir string) {
 			replaced.words = map[uint64]uint32{}
 			replaced.Unlock()
 		}
-	}
-	// The CameraUI patches are the phone cache's alone, like the codePatches marked phone.
-	if id == phoneCacheUUID {
-		activePatches = append(activePatches, cameraCapabilityPatches(activeCameraPatchParams)...)
-		activePatches = append(activePatches, camera4kPatches(activeCameraPatchParams)...)
 	}
 }
 
@@ -1393,6 +1111,10 @@ const padCacheUUID = "a9b5c49dec3a39079f126fb734da05a1"
 const cpuFile = "idroid-cpu"
 const cpuAppsFile = "idroid-cpu-apps"
 
+// For what a system needs with a GPU as well: the patches ikernel makes in each process's own
+// copy of the cache on iOS, whatever draws the window server (kernel/loader.cpp).
+const alwaysFile = "idroid-always"
+
 // Also runs on an existing install from fwprep job. Only read the
 // subcaches the overlay uses, and never rebase or modify them.
 func saveCPUOverlay(dir string) error {
@@ -1412,9 +1134,21 @@ func saveCPUOverlay(dir string) error {
 		return nil
 	}
 	if id == phoneCacheUUID {
-		return errors.Join(saveCPUFile(main, dir, id, cpuFile), saveCPUFile(main, dir, id, cpuAppsFile))
+		return errors.Join(saveCPUFile(main, dir, id, cpuFile), saveCPUFile(main, dir, id, cpuAppsFile),
+			saveCPUFile(main, dir, id, alwaysFile))
 	}
-	return saveCPUFile(main, dir, id, cpuFile)
+	return errors.Join(saveCPUFile(main, dir, id, cpuFile), saveCPUFile(main, dir, id, alwaysFile))
+}
+
+// The file a patch with cpuSubcache goes to.
+func overlayFile(p codePatch) string {
+	switch {
+	case p.always:
+		return alwaysFile
+	case p.cpuApp:
+		return cpuAppsFile
+	}
+	return cpuFile
 }
 
 func saveCPUFile(main, dir, id, name string) error {
@@ -1422,7 +1156,7 @@ func saveCPUFile(main, dir, id, name string) error {
 	var out strings.Builder
 	fmt.Fprintf(&out, "uuid %s\n", id)
 	for _, p := range codePatches {
-		if p.cpuSubcache == "" || (id == padCacheUUID && !p.padCPU) || p.cpuApp != (name == cpuAppsFile) {
+		if p.cpuSubcache == "" || (id == padCacheUUID && !p.padCPU) || overlayFile(p) != name {
 			continue
 		}
 		if err := checkCPUCode(main+p.cpuSubcache, p); err != nil {
@@ -1493,13 +1227,9 @@ func applyCodePatches(b []byte) (int, error) {
 	}
 	var todo []located
 	done := 0
-	skipCamera := false
 	for i := range activePatches {
 		p := &activePatches[i]
 		if p.cpuSubcache != "" {
-			continue
-		}
-		if p.camera && skipCamera {
 			continue
 		}
 		for _, m := range maps {
@@ -1507,8 +1237,7 @@ func applyCodePatches(b []byte) (int, error) {
 				continue
 			}
 			off := m.foff + p.addr - m.addr
-			width := max(len(p.words), len(p.expect), len(p.previous), len(p.alternate), len(p.verified))
-			if uint64(len(b))-off < uint64(width)*4 {
+			if uint64(len(b))-off < uint64(max(len(p.words), len(p.expect)))*4 {
 				return 0, fmt.Errorf("patch at %#x is out of range", p.addr)
 			}
 			same := true
@@ -1516,62 +1245,13 @@ func applyCodePatches(b []byte) (int, error) {
 				same = same && le.Uint32(b[off+uint64(i)*4:]) == w
 			}
 			if !same {
-				// A generated patch's earlier form is a valid base too: an inventory
-				// change rewrites it without the firmware's original bytes.
-				generated := false
-				matches := func(words []uint32) bool {
-					if len(words) != len(p.words) {
-						return false
-					}
-					for i, w := range words {
-						if le.Uint32(b[off+uint64(i)*4:]) != w {
-							return false
-						}
-					}
-					return true
-				}
-				// Either side of a pending transition is a valid recovery base.
-				generated = matches(p.previous) || matches(p.alternate)
-				if !generated && p.camera && len(p.verified) > 0 && len(p.verified) == len(p.words) {
-					// mmap writes are not atomic per patch. Accept a mixture only where every
-					// word belongs to the recorded original or generated forms; the complete
-					// target is rewritten below. Any unknown word keeps the whole set untouched.
-					generated = true
-					for i, w := range p.words {
-						have := le.Uint32(b[off+uint64(i)*4:])
-						if have == w ||
-							(len(p.previous) == len(p.words) && have == p.previous[i]) ||
-							(len(p.alternate) == len(p.words) && have == p.alternate[i]) ||
-							have == p.verified[i] {
-							continue
-						}
-						generated = false
-						break
+				for i, w := range p.expect {
+					if have := le.Uint32(b[off+uint64(i)*4:]); have != w {
+						return 0, fmt.Errorf("patch at %#x: found %#x, not %#x", p.addr, have, w)
 					}
 				}
-				if !generated && len(p.original) == 0 {
-					ok := true
-					for i, w := range p.expect {
-						if have := le.Uint32(b[off+uint64(i)*4:]); have != w {
-							ok = false
-							break
-						}
-					}
-					if ok {
-						have := sha256.Sum256(b[off : off+uint64(len(p.words))*4])
-						ok = p.sum == "" || hex.EncodeToString(have[:]) == p.sum
-					}
-					if !ok {
-						if p.camera {
-							// An unverifiable generated patch (a root patched by an older
-							// build, with no restore file either): the whole CameraUI set
-							// stays as found, so a stub's dependents never point at stale
-							// code, and the boot's other updates still run.
-							skipCamera = true
-							break
-						}
-						return 0, fmt.Errorf("patch at %#x: not the code it was made for", p.addr)
-					}
+				if have := sha256.Sum256(b[off : off+uint64(len(p.words))*4]); p.sum != "" && hex.EncodeToString(have[:]) != p.sum {
+					return 0, fmt.Errorf("patch at %#x: not the code it was made for", p.addr)
 				}
 				todo = append(todo, located{p, off})
 			}
@@ -1579,26 +1259,8 @@ func applyCodePatches(b []byte) (int, error) {
 			break
 		}
 	}
-	if skipCamera {
-		kept := todo[:0]
-		for _, l := range todo {
-			if !l.p.camera {
-				kept = append(kept, l)
-			}
-		}
-		todo = kept
-		cameraPatchesSkipped = true
-		fmt.Fprintln(os.Stderr, "fwprep: CameraUI patches left as found (no verified original)")
-	}
 	replaced.Lock()
 	for _, l := range todo {
-		if l.p.camera {
-			old := make([]uint32, len(l.p.words))
-			for i := range old {
-				old[i] = le.Uint32(b[l.off+uint64(i)*4:])
-			}
-			cameraWritten[l.p.addr] = old
-		}
 		for i, w := range l.p.words {
 			if replaced.uuid != "" {
 				replaced.words[l.p.addr+uint64(i)*4] = le.Uint32(b[l.off+uint64(i)*4:])
@@ -1608,6 +1270,55 @@ func applyCodePatches(b []byte) (int, error) {
 	}
 	replaced.Unlock()
 	return done, nil
+}
+
+// Options are the host-dependent parts of the preparation.
+type Options struct {
+	Ldar    bool // LDAPR to LDAR: for a host without RCpc
+	NoPauth bool // XPACI to NOP, the stubs' BRAA to BR: for a host without PAuth
+	NoLse2  bool // objc_msgSend checks for an entry read in halves: for a host without LSE2
+	// PACGA to a UDF that ikernel answers: for a host whose cores do not agree on it
+	SoftPacga bool
+}
+
+// HostOptions are the options for the machine fwprep runs on (the phone, when the app
+// installs the firmware). Elsewhere (a Mac preparing a cache for a device) they are the
+// defaults, which suit a host with every feature.
+func HostOptions() Options {
+	o := hostOptions(runtime.GOOS, runtime.GOARCH, hostHWCap)
+	o.SoftPacga = coresDiffer(pacgaByCore())
+	return o
+}
+
+func hostOptions(goos, goarch string, hwcap func(uint64) bool) Options {
+	linux := goos == "linux" || goos == "android"
+	arm64 := goarch == "arm64"
+	return Options{
+		Ldar:    linux && arm64 && !hwcap(hwcapLRCPC),
+		NoPauth: linux && arm64 && !hwcap(hwcapPACA),
+		NoLse2:  linux && arm64 && !hwcap(hwcapUSCAT),
+	}
+}
+
+const (
+	atHWCap    = 16
+	hwcapLRCPC = 1 << 15
+	hwcapUSCAT = 1 << 25 // LSE2
+	hwcapPACA  = 1 << 30
+)
+
+// hostHWCap reports whether AT_HWCAP has bit; true where the auxiliary vector cannot be read.
+func hostHWCap(bit uint64) bool {
+	aux, err := os.ReadFile("/proc/self/auxv")
+	if err != nil {
+		return true
+	}
+	for i := 0; i+16 <= len(aux); i += 16 {
+		if le.Uint64(aux[i:]) == atHWCap {
+			return le.Uint64(aux[i+8:])&bit != 0
+		}
+	}
+	return true
 }
 
 // An install can leave these out before unpacking. The standalone cache command
@@ -1625,18 +1336,8 @@ func discardCacheFile(name string) bool {
 
 // prepareCache prepares the cache files in dir in place and deletes what the device has no
 // use for (the symbols, the atlas).
-func prepareCache(dir string, progress func(done, total int)) error {
+func prepareCache(dir string, o Options, progress func(done, total int)) error {
 	selectCodePatches(dir)
-	// Generated CameraUI patches are transitions, not one-way preparation steps. Defer them
-	// to cacheCmd's patchCache pass, which applies them with their previous forms and records
-	// the firmware's originals for a later inventory change.
-	static := activePatches[:0]
-	for _, p := range activePatches {
-		if !p.camera {
-			static = append(static, p)
-		}
-	}
-	activePatches = static
 	all, err := filepath.Glob(filepath.Join(dir, "dyld_shared_cache_arm64e*"))
 	if err != nil {
 		return err
@@ -1663,7 +1364,7 @@ func prepareCache(dir string, progress func(done, total int)) error {
 		go func() {
 			defer wg.Done()
 			for p := range next {
-				err := prepareCacheFile(p, true)
+				err := prepareCacheFile(p, o, true)
 				mu.Lock()
 				if err != nil && failure == nil {
 					failure = fmt.Errorf("%s: %w", filepath.Base(p), err)
@@ -1684,13 +1385,31 @@ func prepareCache(dir string, progress func(done, total int)) error {
 	if failure != nil {
 		return failure
 	}
-	return finishCachePatches(dir)
+	return saveRestoreFiles(dir)
+}
+
+// One index per executable mapping, including those with no reads. Workers may
+// finish a subcache before the main file, so bind it to its own file's UUID.
+// kernel/loader.cpp reads the little-endian count, UUID, mapping address and
+// sorted (unslid PC << 5 | destination register) entries.
+func writeTSDIndex(dir string, uuid []byte, addr uint64, sites []uint64) error {
+	slices.Sort(sites)
+	sites = slices.Compact(sites)
+	buf := make([]byte, 32, 32+8*len(sites))
+	copy(buf, "TSD1")
+	le.PutUint32(buf[4:], uint32(len(sites)))
+	copy(buf[8:24], uuid)
+	le.PutUint64(buf[24:], addr)
+	for _, site := range sites {
+		buf = le.AppendUint64(buf, site)
+	}
+	return writeFileAtomic(filepath.Join(dir, fmt.Sprintf("idroid-tsd-%x", addr)), buf)
 }
 
 // The standalone cache command knows the UUID before any worker starts. During
 // install a subcache may be unpacked before the main file, so leave the small
 // UUID-dependent patch list for patchCache once all files are present.
-func prepareCacheFile(path string, patch bool) error {
+func prepareCacheFile(path string, o Options, patch bool) error {
 	return mapFile(path, func(b []byte) error {
 		if !strings.HasPrefix(string(b[:7]), "dyld_v1") {
 			return nil
@@ -1713,8 +1432,12 @@ func prepareCacheFile(path string, patch bool) error {
 		}
 		for _, m := range plain {
 			if m.initp&4 != 0 {
+				var sites []uint64
+				rewriteCode(b, m, o, &sites)
+				if err := writeTSDIndex(filepath.Dir(path), b[0x58:0x68], m.addr, sites); err != nil {
+					return err
+				}
 				rewriteTpidrro(b, m)
-				rewriteCode(b, m)
 			}
 		}
 		if patch {
@@ -1726,17 +1449,18 @@ func prepareCacheFile(path string, patch bool) error {
 
 // mapFile gives fn the file, mapped shared and writable: what fn changes is the file's.
 // Sealed read-only cache files (e.g. macOS after sealMacSystemFiles) are made temporarily
-// owner-writable and restored to their original mode once unmapped.
+// owner-writable and restored to their original mode once unmapped. A symbolic link is refused:
+// an OTA's can take a file's place before the file is mapped (otaWriter.entry).
 func mapFile(path string, fn func(b []byte) error) error {
 	var restoreMode os.FileMode
 	restore := false
-	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	f, err := os.OpenFile(path, os.O_RDWR|syscall.O_NOFOLLOW, 0)
 	if err != nil && os.IsPermission(err) {
 		if st, serr := os.Stat(path); serr == nil && st.Mode().Perm()&0o200 == 0 {
 			if os.Chmod(path, st.Mode().Perm()|0o200) == nil {
 				restoreMode = st.Mode().Perm()
 				restore = true
-				f, err = os.OpenFile(path, os.O_RDWR, 0)
+				f, err = os.OpenFile(path, os.O_RDWR|syscall.O_NOFOLLOW, 0)
 			}
 		}
 	}
@@ -1760,319 +1484,11 @@ func mapFile(path string, fn func(b []byte) error) error {
 }
 
 // patchCache makes the code patches alone, in a prepared cache: for a patch added since.
-// legacyCameraOriginals reads the firmware's words the GPU restore file kept for this
-// cache: a root patched before the camera state file existed still has its originals here.
-func legacyCameraOriginals(dir string) map[uint64]uint32 {
-	words := map[uint64]uint32{}
-	b, err := os.ReadFile(filepath.Join(dir, restoreFile))
-	if err != nil {
-		return words
-	}
-	lines := strings.Split(string(b), "\n")
-	if len(lines) == 0 || lines[0] != "uuid "+activeCacheUUID {
-		return map[uint64]uint32{}
-	}
-	for _, l := range lines[1:] {
-		var a uint64
-		var w uint32
-		if n, _ := fmt.Sscanf(l, "%x %x", &a, &w); n == 2 {
-			words[a] = w
-		}
-	}
-	return words
-}
-
-// cameraLegacyOriginal returns the firmware's words for p from a pre-state-file restore
-// record, but only when that record covers p's whole range and hashes to the digest p was
-// made for. A partial or unrelated restore record proves nothing: in particular, missing
-// words must not become zero-filled "originals" that bypass verification and are later
-// written back over CameraUI.
-func cameraLegacyOriginal(p *codePatch, legacy map[uint64]uint32) []uint32 {
-	orig := make([]uint32, len(p.words))
-	raw := make([]byte, len(orig)*4)
-	for j := range orig {
-		word, ok := legacy[p.addr+4*uint64(j)]
-		if !ok {
-			return nil
-		}
-		orig[j] = word
-		le.PutUint32(raw[j*4:], word)
-	}
-	sum := sha256.Sum256(raw)
-	if p.sum == "" || hex.EncodeToString(sum[:]) != p.sum {
-		return nil
-	}
-	return orig
-}
-
-// cameraPatchTransitions attaches the previous generated state to the selected camera
-// patches and queues restores for overrides the inventory dropped, returning the state
-// recordCameraPatchState folds the run into.
-func cameraPatchTransitions(dir string) map[uint64]cameraPatchState {
-	cameraPatchesSkipped = false
-	uuid, state := readCameraPatchState(dir)
-	if uuid != activeCacheUUID {
-		// Another firmware's state in this directory: neither a base nor something to
-		// restore, or unrelated instructions would be overwritten.
-		state = map[uint64]cameraPatchState{}
-	}
-	cameraWritten = map[uint64][]uint32{}
-	covered := map[uint64]bool{}
-	legacy := legacyCameraOriginals(dir)
-	for i := range activePatches {
-		if !activePatches[i].camera {
-			continue
-		}
-		covered[activePatches[i].addr] = true
-		if st, ok := state[activePatches[i].addr]; ok {
-			activePatches[i].previous = st.Curr
-			activePatches[i].alternate = st.Prev
-			activePatches[i].verified = st.Orig
-		} else if len(legacy) > 0 {
-			// A root patched before the state file existed: a complete, digest-verified
-			// restore record proves the firmware's own words, so an earlier generated
-			// form is a valid base. Anything else uses the ordinary verification.
-			activePatches[i].original = cameraLegacyOriginal(&activePatches[i], legacy)
-		}
-	}
-	for addr, st := range state {
-		if !covered[addr] && len(st.Orig) > 0 {
-			// Restore only from the exact generated form (expect), never over other content.
-			activePatches = append(activePatches, codePatch{addr: addr, expect: st.Curr, words: st.Orig, previous: st.Curr, alternate: st.Prev, verified: st.Orig, camera: true, unpatch: true})
-		}
-	}
-	return state
-}
-
-// recordCameraPatchState writes the run's generated camera state, keeping the firmware's
-// original words from the first patch.
-func recordCameraPatchState(dir string, state map[uint64]cameraPatchState) error {
-	if cameraPatchesSkipped {
-		return nil // the old state still describes what is on the device
-	}
-	newState := map[uint64]cameraPatchState{}
-	for _, p := range activePatches {
-		if !p.camera || p.unpatch {
-			continue
-		}
-		orig := cameraWritten[p.addr]
-		if len(p.original) > 0 {
-			orig = p.original // the restore file's, for a root patched before the state file
-		}
-		if st, ok := state[p.addr]; ok {
-			orig = st.Orig // the firmware's words, from the first patch
-		}
-		if len(orig) == 0 {
-			continue // patched before the state file existed: the original is unknown
-		}
-		newState[p.addr] = cameraPatchState{Orig: orig, Curr: p.words}
-	}
-	return writeCameraPatchState(dir, newState)
-}
-
-// cameraPatchWords reads the current form of every requested patch in one pass over the
-// cache files. Only the header, mapping table and matching patch ranges are read.
-func cameraPatchWords(dir string, patches []*codePatch) map[uint64][]uint32 {
-	current := map[uint64][]uint32{}
-	if len(patches) == 0 {
-		return current
-	}
-	files, err := filepath.Glob(filepath.Join(dir, "dyld_shared_cache_arm64e*"))
-	if err != nil {
-		return current
-	}
-	resolved := map[uint64]bool{} // the first successfully read containing mapping decides
-	for _, path := range files {
-		if !cacheFileName.MatchString(filepath.Base(path)) {
-			continue
-		}
-		cameraPatchWordsFile(path, patches, current, resolved)
-	}
-	return current
-}
-
-func cameraPatchWordsFile(path string, patches []*codePatch, current map[uint64][]uint32,
-	resolved map[uint64]bool) {
-	f, err := os.Open(path)
-	if err != nil {
-		return
-	}
-	defer f.Close()
-	info, err := f.Stat()
-	if err != nil || info.Size() < 0 {
-		return
-	}
-	fileSize := uint64(info.Size())
-	readAt := func(off uint64, b []byte) bool {
-		n, err := f.ReadAt(b, int64(off))
-		return err == nil && n == len(b)
-	}
-	var header [0x18]byte
-	if fileSize < uint64(len(header)) || !readAt(0, header[:]) || !strings.HasPrefix(string(header[:7]), "dyld_v1") {
-		return
-	}
-	off, count := uint64(le.Uint32(header[0x10:])), uint64(le.Uint32(header[0x14:]))
-	tableBytes := count * 32
-	if off > fileSize || tableBytes > fileSize-off {
-		return
-	}
-	table := make([]byte, tableBytes)
-	if !readAt(off, table) {
-		return
-	}
-	for i := uint64(0); i < count; i++ {
-		entry := table[i*32:]
-		addr, size := le.Uint64(entry), le.Uint64(entry[8:])
-		foff := le.Uint64(entry[16:])
-		if foff > fileSize || size > fileSize-foff {
-			return // the same malformed mapping makes plainMappings reject this file
-		}
-		for _, p := range patches {
-			if resolved[p.addr] || p.addr < addr {
-				continue
-			}
-			delta := p.addr - addr
-			n := uint64(len(p.words)) * 4
-			if delta >= size || n > size-delta {
-				continue
-			}
-			raw := make([]byte, n)
-			if !readAt(foff+delta, raw) {
-				continue
-			}
-			resolved[p.addr] = true
-			words := make([]uint32, len(p.words))
-			for i := range words {
-				words[i] = le.Uint32(raw[i*4:])
-			}
-			current[p.addr] = words
-		}
-	}
-}
-
-// cameraPatchOriginals verifies which current words are the firmware's original. An already
-// applied or earlier generated form has no original here: it must come from the transition
-// state or a digest-verified legacy restore record instead.
-func cameraPatchOriginals(patches []*codePatch, current map[uint64][]uint32) map[uint64][]uint32 {
-	originals := map[uint64][]uint32{}
-	for _, p := range patches {
-		orig, ok := current[p.addr]
-		if !ok || slices.Equal(orig, p.words) {
-			continue
-		}
-		raw := make([]byte, len(orig)*4)
-		for i, word := range orig {
-			le.PutUint32(raw[i*4:], word)
-		}
-		sum := sha256.Sum256(raw)
-		if p.sum == "" || hex.EncodeToString(sum[:]) != p.sum {
-			continue // not verified as the firmware's original
-		}
-		originals[p.addr] = orig
-	}
-	return originals
-}
-
-// cameraPatchMixture reports whether every word belongs to one of the recorded forms.
-// Length-mismatched forms are not evidence for any position.
-func cameraPatchMixture(words []uint32, forms ...[]uint32) bool {
-	if len(words) == 0 {
-		return false
-	}
-	for i, word := range words {
-		matched := false
-		for _, form := range forms {
-			if len(form) == len(words) && word == form[i] {
-				matched = true
-				break
-			}
-		}
-		if !matched {
-			return false
-		}
-	}
-	return true
-}
-
-// prepareCameraPatchState atomically records every intended transition before patchCache
-// modifies a mapping. After an interruption, both sides are recoverable: original bytes are
-// verified and patched again, while intended words retain their original from this record.
-func prepareCameraPatchState(dir string, state map[uint64]cameraPatchState) error {
-	var missing, inspect []*codePatch
-	for i := range activePatches {
-		p := &activePatches[i]
-		if !p.camera || p.unpatch {
-			continue
-		}
-		st, ok := state[p.addr]
-		if !ok && len(p.original) == 0 {
-			missing = append(missing, p)
-			inspect = append(inspect, p)
-		} else if ok && len(st.Prev) > 0 && !slices.Equal(st.Curr, p.words) {
-			// A prior pending transition may already have reached the cache. Read which
-			// side it holds before replacing the record with another pending target.
-			inspect = append(inspect, p)
-		}
-	}
-	current := cameraPatchWords(dir, inspect)
-	originals := cameraPatchOriginals(missing, current)
-	pending := map[uint64]cameraPatchState{}
-	for addr, st := range state {
-		pending[addr] = st // an unpatch stays retryable until the final record
-	}
-	for i := range activePatches {
-		p := &activePatches[i]
-		if !p.camera || p.unpatch {
-			continue
-		}
-		var orig, prev []uint32
-		if st, ok := state[p.addr]; ok {
-			orig = st.Orig
-			prev = st.Prev
-			// Keep the form the cache actually holds. With no previous pending form,
-			// Curr is the committed one. Otherwise preserve Curr when complete, or a
-			// verified word-level mixture of Curr/Prev/Orig from an interrupted write.
-			// If no current form can be validated, retain the old alternate; the writable
-			// pass still accepts only recorded words.
-			if !slices.Equal(st.Curr, p.words) {
-				if len(prev) == 0 || slices.Equal(current[p.addr], st.Curr) {
-					prev = append([]uint32(nil), st.Curr...)
-				} else if cameraPatchMixture(current[p.addr], st.Curr, st.Prev, st.Orig) {
-					prev = append([]uint32(nil), current[p.addr]...)
-				}
-			}
-		} else if len(p.original) > 0 {
-			orig = p.original
-		} else {
-			orig = originals[p.addr]
-		}
-		if len(orig) == 0 {
-			continue
-		}
-		p.verified = orig
-		pending[p.addr] = cameraPatchState{Orig: orig, Curr: append([]uint32(nil), p.words...), Prev: prev}
-	}
-	return writeCameraPatchState(dir, pending)
-}
-
 func patchCache(dir string) error {
-	if root := preparedRootOfCacheDir(dir); root != "" {
-		// Every direct mutation path (including cache -patch-only) invalidates the
-		// completion stamp first. A later boot must recover even when its inventory
-		// again matches the old stamp. Standalone cache directories have no stamp.
-		stamp := filepath.Join(root, "System/Library/Caches/idroid/cache-patches.version")
-		if err := os.Remove(stamp); err != nil && !os.IsNotExist(err) {
-			return err
-		}
-	}
 	selectCodePatches(dir)
-	state := cameraPatchTransitions(dir)
 	all, err := filepath.Glob(filepath.Join(dir, "dyld_shared_cache_arm64e*"))
 	if err != nil {
 		return err
-	}
-	if err := prepareCameraPatchState(dir, state); err != nil {
-		return err // nothing has been mapped or modified yet
 	}
 	for _, p := range all {
 		if !cacheFileName.MatchString(filepath.Base(p)) {
@@ -2088,24 +1504,25 @@ func patchCache(dir string) error {
 			return fmt.Errorf("%s: %w", filepath.Base(p), err)
 		}
 	}
-	if err := recordCameraPatchState(dir, state); err != nil {
-		return err
-	}
-	return finishCachePatches(dir)
+	return saveRestoreFiles(dir)
 }
 
 // A root prepared by an older fwprep gets the code patches added since, before a boot
 // (`fwprep job`): the cache's files are patched in place, as `cache -patch-only` does, once for
 // each version of the list (a patch already made is left). The Data volume is not touched.
 const (
-	phoneCachePatchVersion = "phone-11\n"
+	watchCachePatchVersion = "2\n"        // 1: the empty face gallery; 2: appsRestoreFile
+	phoneCachePatchVersion = "phone-15\n" // 1: display gamut; 2: display query retry budget (also iPad); 3: ChronoServices PNG icons; 4: snapshots' gamut; 5: also iPad; 6: SpringBoard snapshot; 7: App Library search; 8: Clock and Calendar bases; 9: skip cameracaptured ISP shader prewarm; 10: AirPlay real-time PTP clock on host time; 11: HEVC streams past the rate control that needs Apple's encoder; 12: apps fill a screen of a size no iPhone has; 13: missing poster staging URL; 14: Vision subject masks on CPU; 15: H.264 export frame rate hint
 )
 
-// Injectable for an interruption test at the final completion-stamp write.
-var writeCachePatchStamp = writeFileAtomic
-
 func refreshCachePatches(root string) error {
+	if isMac(root) {
+		return nil // refreshMacCachePatches
+	}
 	version := phoneCachePatchVersion
+	if isWatch(root) {
+		version = watchCachePatchVersion
+	}
 	dir := ""
 	for _, rel := range []string{"private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld",
 		"System/Library/Caches/com.apple.dyld"} {
@@ -2118,33 +1535,356 @@ func refreshCachePatches(root string) error {
 	if dir == "" {
 		return nil // no cache yet: an install prepares it with this list
 	}
-	if !isWatch(root) {
-		// The CameraUI patches follow the camera inventory, so its signature is part of
-		// the stamp: a changed or first inventory patches again, from what the patches
-		// resolve for this directory, the same way the patching below does.
-		if sig := cameraPatchSignature(cameraPatchParamsForCacheDir(dir)); sig != "" {
-			version = strings.TrimSuffix(phoneCachePatchVersion, "\n") + sig + "\n"
-		}
-	}
 	stamp := filepath.Join(root, "System/Library/Caches/idroid/cache-patches.version")
 	if b, err := os.ReadFile(stamp); err == nil && string(b) == version {
 		return nil
 	}
-	// The old completion stamp must not survive any part of a new transition. In particular,
-	// returning to its inventory after an interruption must still enter patchCache for recovery.
-	if err := os.Remove(stamp); err != nil && !os.IsNotExist(err) {
-		return err
-	}
 	if err := patchCache(dir); err != nil {
 		return err
-	}
-	if cameraPatchesSkipped {
-		return nil // no stamp for a transition that did not happen: the next boot retries
 	}
 	if err := os.MkdirAll(filepath.Dir(stamp), 0o755); err != nil {
 		return err
 	}
-	return writeCachePatchStamp(stamp, []byte(version))
+	return writeFileAtomic(stamp, []byte(version))
+}
+
+// The images that have PACGA (iOS 27.2.1's: 732 of them).
+var pacgaImages = []string{
+	"/usr/lib/libobjc.A.dylib",
+	"/usr/lib/system/libsystem_trace.dylib",
+	"/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation",
+	"/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation",
+	"/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics",
+	"/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics",
+	"/System/Library/Frameworks/Foundation.framework/Foundation",
+	"/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation",
+	"/System/Library/Frameworks/JavaScriptCore.framework/JavaScriptCore",
+	"/System/Library/Frameworks/JavaScriptCore.framework/Versions/A/JavaScriptCore",
+}
+
+// pacgaProbe is injectable for tests of jobCmd's SoftPacga refresh path.
+var pacgaProbe = pacgaByCore
+
+// An iPhone's, iPad's or watch's cache whose PACGA were left, for want of the knowledge that this
+// host's cores do not agree on it, has them rewritten before a boot (`fwprep job`): by an older
+// fwprep, by one on a computer, or when Android let it run on some of the cores only. Preparing
+// the firmware anew would mean downloading it again. Only the images above are looked at, which
+// the main file's image table places. The stamp says it is done; where the cores agree, or cannot
+// be asked, there is none, and the next boot asks them again.
+const softPacgaVersion = "1\n"
+
+func refreshSoftPacga(root string, cores func() []coreCode) error {
+	dir := ""
+	for _, rel := range []string{
+		"System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld",
+		"private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld",
+		"System/Library/Caches/com.apple.dyld",
+	} {
+		d := filepath.Join(root, rel)
+		if _, err := os.Stat(filepath.Join(d, "dyld_shared_cache_arm64e")); err == nil {
+			dir = d
+			break
+		}
+	}
+	if dir == "" {
+		return nil // no cache yet: an install prepares it so
+	}
+	stamp := filepath.Join(root, "System/Library/Caches/idroid/soft-pacga.version")
+	if b, err := os.ReadFile(stamp); err == nil && string(b) == softPacgaVersion {
+		return nil
+	}
+	codes := cores()
+	if !coresDiffer(codes) {
+		return nil
+	}
+	fmt.Printf("this processor's cores do not agree on PACGA (%s): ikernel computes it for the shared cache\n",
+		describeCores(codes))
+	at, err := imageAddresses(filepath.Join(dir, "dyld_shared_cache_arm64e"), pacgaImages)
+	if err != nil {
+		return err
+	}
+	all, err := filepath.Glob(filepath.Join(dir, "dyld_shared_cache_arm64e*"))
+	if err != nil {
+		return err
+	}
+	for _, p := range all {
+		if !cacheFileName.MatchString(filepath.Base(p)) {
+			continue
+		}
+		if err := mapFile(p, func(b []byte) error {
+			if !strings.HasPrefix(string(b[:7]), "dyld_v1") {
+				return nil
+			}
+			plain, err := plainMappings(b)
+			if err != nil {
+				return err
+			}
+			for _, m := range plain {
+				for _, a := range at {
+					if m.initp&4 != 0 && a >= m.addr && a+32 <= m.addr+m.size {
+						rewriteImage(b, m, m.foff+a-m.addr, Options{SoftPacga: true}, nil)
+					}
+				}
+			}
+			return nil
+		}); err != nil {
+			return fmt.Errorf("%s: %w", filepath.Base(p), err)
+		}
+	}
+	if err := os.MkdirAll(filepath.Dir(stamp), 0o755); err != nil {
+		return err
+	}
+	return writeFileAtomic(stamp, []byte(softPacgaVersion))
+}
+
+// imageAddresses looks the named images up in the image table of a cache's main file
+// (dyld_cache_header's imagesOffset and imagesCount, or the older fields where those are 0):
+// 32 bytes each, the header's address first and the path's file offset at 24.
+func imageAddresses(main string, names []string) ([]uint64, error) {
+	var at []uint64
+	err := mapFile(main, func(b []byte) error {
+		size := uint64(len(b))
+		off, count := uint64(le.Uint32(b[0x1C0:])), uint64(le.Uint32(b[0x1C4:]))
+		if count == 0 {
+			off, count = uint64(le.Uint32(b[0x18:])), uint64(le.Uint32(b[0x1C:]))
+		}
+		if off+count*32 > size {
+			return fmt.Errorf("image table outside the file")
+		}
+		for i := uint64(0); i < count; i++ {
+			e := b[off+i*32:]
+			path := uint64(le.Uint32(e[24:]))
+			if path >= size {
+				continue
+			}
+			name, _, _ := bytes.Cut(b[path:min(path+1024, size)], []byte{0})
+			if slices.Contains(names, string(name)) {
+				at = append(at, le.Uint64(e))
+			}
+		}
+		return nil
+	})
+	return at, err
+}
+
+// mac-1: libmalloc fallback; mac-2: .resolve/33, umask perms, 8-bit FB, LaunchAgents prune;
+// mac-3: HW cursor (CAUseSWCursor=false); mac-4: admin group darwin; mac-5: native-size CoreUI symbols.
+const macCachePatchVersion = "mac-5\n"
+
+// The index still points at the old, empty symbols after upgrading CoreUI.
+// Drop only the generated indexes before login. IconServices reuses the shared
+// image store, including all the unrelated app icons.
+const macIconIndexRetryFile = "System/Library/Caches/idroid/mac-icon-index-retry.json"
+
+type macIconIndexIdentity struct {
+	Path  string `json:"path"`
+	Dev   uint64 `json:"dev"`
+	Ino   uint64 `json:"ino"`
+	Size  int64  `json:"size"`
+	Mtime int64  `json:"mtime"`
+}
+
+func iconIndexIdentity(p string, info os.FileInfo) (macIconIndexIdentity, error) {
+	if !info.Mode().IsRegular() {
+		return macIconIndexIdentity{}, fmt.Errorf("not a regular icon index: %s", p)
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return macIconIndexIdentity{}, fmt.Errorf("cannot identify icon index: %s", p)
+	}
+	return macIconIndexIdentity{Path: p, Dev: uint64(st.Dev), Ino: st.Ino,
+		Size: info.Size(), Mtime: info.ModTime().UnixNano()}, nil
+}
+
+func sameMacIconIndex(a, b macIconIndexIdentity) bool {
+	return a.Path == b.Path && a.Dev == b.Dev && a.Ino == b.Ino && a.Size == b.Size && a.Mtime == b.Mtime
+}
+
+func readMacIconIndexRetries(root *os.Root) ([]macIconIndexIdentity, error) {
+	f, err := root.Open(macIconIndexRetryFile)
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	var pending []macIconIndexIdentity
+	if err := json.NewDecoder(f).Decode(&pending); err != nil {
+		return nil, err
+	}
+	return pending, nil
+}
+
+func writeMacIconIndexRetries(root string, pending []macIconIndexIdentity) error {
+	path := filepath.Join(root, macIconIndexRetryFile)
+	if len(pending) == 0 {
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	data, err := json.Marshal(pending)
+	if err != nil {
+		return err
+	}
+	return writeFileAtomic(path, data)
+}
+
+func retryMacIconIndexes(root string, pending []macIconIndexIdentity) error {
+	r, err := os.OpenRoot(root)
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+	var remaining []macIconIndexIdentity
+	var failures []error
+	for _, expected := range pending {
+		valid, err := path.Match("private/var/folders/??/*/C/com.apple.iconservices/store.index", expected.Path)
+		if err != nil || !valid || !fs.ValidPath(expected.Path) {
+			failures = append(failures, fmt.Errorf("invalid icon index path in retry state"))
+			continue
+		}
+		info, err := r.Lstat(expected.Path)
+		if os.IsNotExist(err) || err == nil && !info.Mode().IsRegular() {
+			continue
+		}
+		if err != nil {
+			failures = append(failures, err)
+			remaining = append(remaining, expected)
+			continue
+		}
+		actual, err := iconIndexIdentity(expected.Path, info)
+		if err != nil {
+			failures = append(failures, err)
+			remaining = append(remaining, expected)
+			continue
+		}
+		// The old index was replaced or changed after the failed removal. Keep
+		// the regenerated index and forget this retry.
+		if !sameMacIconIndex(actual, expected) {
+			continue
+		}
+		if err := r.Remove(expected.Path); err != nil && !os.IsNotExist(err) {
+			failures = append(failures, err)
+			remaining = append(remaining, expected)
+		}
+	}
+	if err := writeMacIconIndexRetries(root, remaining); err != nil {
+		failures = append(failures, err)
+	}
+	return errors.Join(failures...)
+}
+
+func refreshMacIconIndexes(root string, discover bool) (bool, error) {
+	r, err := os.OpenRoot(root)
+	if err != nil {
+		return false, err
+	}
+	defer r.Close()
+	// The retry state is how a removal that fails in one boot is tried again in a
+	// later one. If it cannot be read or written, the removal still has to happen
+	// in this boot: keeping the old stamp would send the next boot through the
+	// upgrade again, and that boot would take an index IconServices rebuilt after
+	// the patch for a stale one and delete it.
+	pending, stateErr := readMacIconIndexRetries(r)
+	byPath := make(map[string]macIconIndexIdentity, len(pending))
+	for _, item := range pending {
+		byPath[item.Path] = item
+	}
+	if discover {
+		indexes, err := fs.Glob(r.FS(), "private/var/folders/??/*/C/com.apple.iconservices/store.index")
+		if err != nil {
+			return false, err
+		}
+		for _, p := range indexes {
+			if _, exists := byPath[p]; exists {
+				continue
+			}
+			info, err := r.Lstat(p)
+			if os.IsNotExist(err) || err == nil && !info.Mode().IsRegular() {
+				continue
+			}
+			if err != nil {
+				return false, err
+			}
+			item, err := iconIndexIdentity(p, info)
+			if err != nil {
+				return false, err
+			}
+			byPath[p] = item
+		}
+	}
+	paths := make([]string, 0, len(byPath))
+	for p := range byPath {
+		paths = append(paths, p)
+	}
+	sort.Strings(paths)
+	pending = pending[:0]
+	for _, p := range paths {
+		pending = append(pending, byPath[p])
+	}
+	snapshotErr := writeMacIconIndexRetries(root, pending)
+	return true, errors.Join(stateErr, snapshotErr, retryMacIconIndexes(root, pending))
+}
+
+func refreshMacCachePatches(root string) error {
+	if !isMac(root) {
+		return nil
+	}
+	var dir string
+	for _, rel := range []string{
+		"System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld",
+		"System/Library/dyld",
+	} {
+		cand := filepath.Join(root, rel)
+		if _, err := os.Stat(filepath.Join(cand, "dyld_shared_cache_arm64e")); err == nil {
+			dir = cand
+			break
+		}
+	}
+	if dir == "" {
+		return nil
+	}
+	stamp := filepath.Join(root, "System/Library/Caches/idroid/cache-patches.version")
+	previous, err := os.ReadFile(stamp)
+	if err == nil && string(previous) == macCachePatchVersion {
+		if _, err := refreshMacIconIndexes(root, false); err != nil {
+			fmt.Fprintf(os.Stderr, "fwprep: cannot retry macOS icon indexes: %v\n", err)
+		}
+		return nil
+	}
+	if err := patchCache(dir); err != nil {
+		return err
+	}
+	// mac-4 already has the data repairs. The icon-only upgrade need not
+	// rewrite preferences or rebuild the launchd directories a second time.
+	if string(previous) != "mac-4\n" {
+		if err := repairMacOSData(root); err != nil {
+			return err
+		}
+	}
+	switch string(previous) {
+	case "", "mac-1\n", "mac-2\n", "mac-3\n", "mac-4\n":
+		// Only invalidate on caches that received the glyph fix. A damaged
+		// icon cache must not prevent a boot or affect other users' indexes.
+		if slices.ContainsFunc(activePatches, func(p codePatch) bool { return p.addr == macNativeGlyphAddr }) {
+			ready, err := refreshMacIconIndexes(root, true)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "fwprep: cannot refresh macOS icon indexes: %v\n", err)
+			}
+			if !ready {
+				return nil // keep the old stamp so the retry state can be written next boot
+			}
+		}
+	}
+	if err := os.MkdirAll(filepath.Dir(stamp), 0o755); err != nil {
+		return err
+	}
+	return writeFileAtomic(stamp, []byte(macCachePatchVersion))
 }
 
 // cloneCache puts the firmware's cache files from src into dir, as clones where the file
@@ -2154,7 +1894,12 @@ func refreshCachePatches(root string) error {
 var cacheFileName = regexp.MustCompile(`^dyld_shared_cache_arm64e(\.[0-9]+(\.dyld[a-z]+)?)?$`)
 
 func cloneCache(src, dir string) error {
-	all, err := filepath.Glob(filepath.Join(src, "dyld_shared_cache_arm64e*"))
+	if dir == "" {
+		return errors.New("missing cache destination directory")
+	}
+	// Match the paths filepath.Join will use for each cache file.
+	src, dir = filepath.Clean(src), filepath.Clean(dir)
+	all, err := fs.Glob(os.DirFS(src), "dyld_shared_cache_arm64e*")
 	if err != nil {
 		return err
 	}
@@ -2164,12 +1909,27 @@ func cloneCache(src, dir string) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	for _, p := range all {
-		if !cacheFileName.MatchString(filepath.Base(p)) {
+	// Check the directories before unlinking any destination. Different paths
+	// can name the same cache, including through a symlink.
+	from, err := os.Stat(src)
+	if err != nil {
+		return err
+	}
+	dest, err := os.Stat(dir)
+	if err != nil {
+		return err
+	}
+	if os.SameFile(from, dest) {
+		return errors.New("cache -from requires a separate destination directory")
+	}
+	for _, name := range all {
+		if !cacheFileName.MatchString(name) {
 			continue
 		}
-		to := filepath.Join(dir, filepath.Base(p))
-		os.Remove(to)
+		p, to := filepath.Join(src, name), filepath.Join(dir, name)
+		if err := os.Remove(to); err != nil && !os.IsNotExist(err) {
+			return err
+		}
 		if runtime.GOOS == "darwin" && exec.Command("cp", "-c", p, to).Run() == nil {
 			continue
 		}
@@ -2184,7 +1944,11 @@ func cacheCmd(args []string) error {
 	fl := flag.NewFlagSet("cache", flag.ExitOnError)
 	from := fl.String("from", "", "the firmware's cache directory, copied into DIR first (DIR is otherwise prepared in place)")
 	patchOnly := fl.Bool("patch-only", false, "only the code patches, in a prepared DIR")
-	fl.StringVar(&cameraInventoryOverride, "camera-inventory", "", "the camera inventory for a standalone cache directory")
+	o := HostOptions()
+	fl.BoolVar(&o.Ldar, "ldar", o.Ldar, "rewrite LDAPR to LDAR, for a device without RCpc (the default on such a device)")
+	fl.BoolVar(&o.SoftPacga, "softpacga", o.SoftPacga, "have ikernel compute PACGA, for a device whose cores do not agree on it (the default on such a device)")
+	fl.BoolVar(&o.NoPauth, "nopauth", o.NoPauth, "rewrite XPACI and the stubs' BRAA, for a device without PAuth (the default on such a device)")
+	fl.BoolVar(&o.NoLse2, "nolse2", o.NoLse2, "make objc_msgSend check for a method cache's entry read in halves, for a device without LSE2 (the default on such a device)")
 	fl.Parse(args)
 	if fl.NArg() != 1 || (*from != "" && *patchOnly) {
 		usage()
@@ -2198,8 +1962,5 @@ func cacheCmd(args []string) error {
 			return err
 		}
 	}
-	if err := prepareCache(dir, func(done, total int) { fmt.Printf("progress %d %d\n", done, total) }); err != nil {
-		return err
-	}
-	return patchCache(dir)
+	return prepareCache(dir, o, func(done, total int) { fmt.Printf("progress %d %d\n", done, total) })
 }

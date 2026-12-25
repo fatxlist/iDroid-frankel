@@ -10,7 +10,7 @@
     <string name="net_unverified">Internet unverified</string>
     <string name="net_unknown">Status unknown</string>
     <string name="net_offline">No active network</string>
-    <string name="net_consent">Guest network not tested yet. Run a check inside %1$s? It will check the interface, resolve example.com and send an HTTPS HEAD request to https://example.com/ without cookies, credentials or files. If guest HTTPS fails after DNS succeeds, Android will also check the TLS handshake with example.com. The site can see your public IP address.</string>
+    <string name="net_consent">Guest network not tested yet. Run a check inside %1$s? It will check the interface, resolve example.com and send an HTTPS HEAD request to https://example.com/ without cookies, credentials or files. The site can see your public IP address.</string>
     <string name="net_run">Run check</string>
     <string name="net_not_running">Guest not tested. Start the selected system and try again.</string>
     <string name="net_unavailable">No guest result. Check that the guest is running the current version of the iDroid helper.</string>
@@ -27,5 +27,4 @@
     <string name="net_context">VPN · %1$s\nPrivate DNS · %2$s</string>
     <string name="net_enabled">On</string>
     <string name="net_disabled">Off</string>
-    <string name="net_android_tls">Android TLS · %s</string>
 </resources>

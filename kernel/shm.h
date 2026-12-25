@@ -28,14 +28,15 @@ T* make(size_t count = 1) { return static_cast<T*>(alloc(sizeof(T) * count)); }
 // A futex lock that works across processes (shared, not private, futexes). The word
 // holds the owner's thread id: if a process dies holding the lock (SIGKILL from launchd,
 // a crash inside the kernel), a locker that has waited a while finds the owner gone and
-// takes it. (Not Linux's robust futex list: Android's seccomp filter for app processes
-// rejects set_robust_list.)
+// takes it. The upper half of the word is when that thread read its id, which tells it from
+// a later thread given the same id. (Not Linux's robust futex list: Android's seccomp
+// filter for app processes rejects set_robust_list.)
 class Lock {
  public:
   void lock();
   void unlock();
 
-  std::atomic<uint32_t> s_{0};
+  std::atomic<uint64_t> s_{0};
 };
 
 struct Hold {
@@ -53,6 +54,8 @@ struct Hold {
 void quiesce_others();
 // Clears process-local quiesce state in a forked child before it takes any shm::Lock.
 void reset_after_fork();
+// Invalidates the calling thread's cached TID (used around CLONE_VM|CLONE_VFORK helpers).
+void clear_tid_cache();
 
 // Retains process-local quiescence participation across post-unlock shared-state work
 // (such as flushing deferred IPC futex wakes and handles after releasing ipc::g->lock).
@@ -105,6 +108,20 @@ inline thread_local std::atomic<uint32_t> t_signals{0};  // lock-free: safe in a
 
 // Who waits, so one thread's different waits on the same index learn apart.
 enum class SpinSite : uint32_t { kMachRcv = 1, kWorker = 2 };
+
+// Nanoseconds as ticks of a timer counting freq a second (rounded up, so that many ticks last
+// at least ns), and ticks back as nanoseconds (rounded down); in 128 bits and held at
+// UINT64_MAX, so exact to the tick whatever freq is. A whole ticks-per-microsecond factor is
+// not: CNTFRQ need not be a whole number of MHz (19.2 MHz on many Qualcomm parts).
+constexpr uint64_t ns_to_ticks(uint64_t ns, uint64_t freq) {
+  const __uint128_t t = (static_cast<__uint128_t>(ns) * freq + 999999999) / 1000000000;
+  return t > UINT64_MAX ? UINT64_MAX : static_cast<uint64_t>(t);
+}
+constexpr uint64_t ticks_to_ns(uint64_t ticks, uint64_t freq) {
+  if (!freq) return 0;
+  const __uint128_t ns = static_cast<__uint128_t>(ticks) * 1000000000 / freq;
+  return ns > UINT64_MAX ? UINT64_MAX : static_cast<uint64_t>(ns);
+}
 
 // Before sleeping on *word (while it holds expect): watches it, if this thread's waits on
 // (site, key) are worth it, for up to g_spin_cap_us and never past *timeout_ns (null or

@@ -24,20 +24,39 @@ address in -[RgfxBuffer gpuAddress] when the stored address is a guest pick
 
 Upstream-Status: Pending
 Signed-off-by: Ádám Hidegkuti <adam.hidegkuti@gmail.com>
-Signed-off-by: fatxlist <140213329+fatxlist@users.noreply.github.com>
 ---
- .../src/graphics/decode/surface_pages.rs      | 25 ++++++-------------
- guest/bundle/src/RgfxBuffer.mm                | 10 ++++++++
- 2 files changed, 18 insertions(+), 17 deletions(-)
+ .../src/graphics/decode/surface_pages.rs      | 33 ++++++-------------
+ guest/bundle/src/RgfxBuffer.mm                | 10 ++++++
+ 2 files changed, 20 insertions(+), 23 deletions(-)
 
 diff --git a/crates/reims-vgpu/src/graphics/decode/surface_pages.rs b/crates/reims-vgpu/src/graphics/decode/surface_pages.rs
-index 2958bd6a517c418cb20d6d5b97084bcc8047567d..30190288165400c283c548e713a64f3ee72412f9 100644
+index e5df20d6c7e271478c143ad4322d137a8d275626..9ddee3f7a80b212c0f6f5f01ff192ba746564471 100644
 --- a/crates/reims-vgpu/src/graphics/decode/surface_pages.rs
 +++ b/crates/reims-vgpu/src/graphics/decode/surface_pages.rs
-@@ -3823,23 +3823,14 @@ impl<P: Platform> super::GraphicsDecoder<P> {
+@@ -3852,10 +3852,8 @@ impl<P: Platform> super::GraphicsDecoder<P> {
+     }
+ 
+     /// A `PAGES_BUFFER_ADDRESS`' answer: [`RGFX_STATUS_OK`] and the GPU address of the buffer it
+-    /// names, a no-copy buffer a `BUFFER_OVER_PAGES` or a `BUFFER_OVER_HOST_MEMORY` of the
+-    /// sender's made, the address it lies at (a pages buffer's `gpuAddress` where the guest took
+-    /// `IMPORT_ADDRESSES_LATER`; the host's own for a region buffer the guest gave none, the
+-    /// guest's bundle's copy reserve); [`RGFX_STATUS_REFUSED`] where the host refused the buffer's
++    /// names in the sender's context, including buffers whose guest-selected address differs
++    /// from the address assigned by the host. [`RGFX_STATUS_REFUSED`] where the host refused the buffer's
+     /// create, [`RGFX_STATUS_NOT_FOUND`] where the id names no such buffer the sender may name
+     /// (another context's object among them), and [`RGFX_STATUS_INVALID_ARGUMENT`] for a body too
+     /// short, each with 0. `None` for a message too short to carry its seqno, which no
+@@ -3877,30 +3875,19 @@ impl<P: Platform> super::GraphicsDecoder<P> {
              return Some(answer(RGFX_STATUS_INVALID_ARGUMENT, 0));
          };
          let entry = self.entry(m.obj_id);
+-        // A region buffer's the guest does not keep: its bundle asks the address of its copy
+-        // reserve alone, to learn that the host made it.
+         if let Some(escape) = entry.and_then(|e| e.escape.as_ref())
+             && escape.over() != super::escape::NoCopy::HostMemory
+         {
+             escape.hand(super::escape::HandedTo::Guest);
+         }
 -        Some(
 -            match entry.map(|e| (&e.handle, e.escape.as_ref().map(|e| e.over()))) {
 -                Some((super::ObjHandle::Refused(refused), _)) => {
@@ -67,10 +86,10 @@ index 2958bd6a517c418cb20d6d5b97084bcc8047567d..30190288165400c283c548e713a64f3e
  
      /// Whether a `TEXTURE_FROM_BUFFER` or `LINEAR_TEXTURE_FROM_BUFFER` `message` is answered by a
 diff --git a/guest/bundle/src/RgfxBuffer.mm b/guest/bundle/src/RgfxBuffer.mm
-index 24fc83b5997e775c9c7ee57b887fb24cda9e607d..3920723c7da8e0b0c5ab18614899dba120883af9 100644
+index d4dabf75f5a46fd986951f5403bd553713825fc9..403104cc2e347fa7c3feded94717b75953e00466 100644
 --- a/guest/bundle/src/RgfxBuffer.mm
 +++ b/guest/bundle/src/RgfxBuffer.mm
-@@ -275,6 +275,7 @@ void rgfxOwesEscapeNote(RgfxBuffer *buffer, MTLResourceOptions options, RgfxSeri
+@@ -275,6 +275,7 @@ @implementation RgfxBuffer {
  	// (RGFX_FEATURE_IMPORT_ADDRESSES_LATER): `_gpuAddress` is 0 until its first read asks the
  	// host (RgfxSerializer::pagesBufferAddress), and holds the answer from then on.
  	BOOL _asksAddress;
@@ -78,7 +97,7 @@ index 24fc83b5997e775c9c7ee57b887fb24cda9e607d..3920723c7da8e0b0c5ab18614899dba1
  	// Held while the buffer's escape note is posted (rgfxNoteEscape:), so a thread whose act
  	// comes while another's posts it returns only once it has gone. No post path takes it.
  	os_unfair_lock _escapeLock;
-@@ -836,6 +837,15 @@ void rgfxOwesEscapeNote(RgfxBuffer *buffer, MTLResourceOptions options, RgfxSeri
+@@ -836,6 +837,15 @@ - (uint64_t)gpuAddress
  		at = _serializer->pagesBufferAddress(_objId);
  		if (at != 0)
  			__atomic_store_n(&_gpuAddress, at, __ATOMIC_RELAXED);

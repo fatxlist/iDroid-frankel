@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-#import <Accelerate/Accelerate.h>
+#include "nv12.h"
 #import <CoreMedia/CMSync.h>
 #import <Foundation/Foundation.h>
 #import <VideoToolbox/VideoToolbox.h>
@@ -27,37 +27,15 @@ extern OSStatus BWCMSampleBufferCreateCopyWithNewPixelBuffer(
 static bool convertPreview(CVPixelBufferRef source, CVPixelBufferRef image) {
   CFTypeRef matrix = CVBufferCopyAttachment(source, kCVImageBufferYCbCrMatrixKey, NULL);
   const vImage_YpCbCrToARGBMatrix *coefficients = kvImage_YpCbCrToARGBMatrix_ITU_R_601_4;
-  bool use709 = false;
   if (matrix) {
     if (CFEqual(matrix, kCVImageBufferYCbCrMatrix_ITU_R_709_2))
-      use709 = true;
+      coefficients = kvImage_YpCbCrToARGBMatrix_ITU_R_709_2;
     else if (!CFEqual(matrix, kCVImageBufferYCbCrMatrix_ITU_R_601_4))
       coefficients = NULL;
     CFRelease(matrix);
   }
   if (!coefficients) return false;
   bool full = CVPixelBufferGetPixelFormatType(source) == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
-  static vImage_YpCbCrToARGB tables[4];
-  static bool valid[4];
-  static dispatch_once_t once;
-  dispatch_once(&once, ^{
-    const vImage_YpCbCrToARGBMatrix *matrices[2] = {kvImage_YpCbCrToARGBMatrix_ITU_R_601_4,
-                                                    kvImage_YpCbCrToARGBMatrix_ITU_R_709_2};
-    for (int m = 0; m < 2; ++m) {
-      for (int f = 0; f < 2; ++f) {
-        vImage_YpCbCrPixelRange range = {f ? 0 : 16, 128, f ? 255 : 235, f ? 255 : 240,
-                                        255, 0, 255, 0};
-        valid[m * 2 + f] =
-            vImageConvert_YpCbCrToARGB_GenerateConversion(matrices[m], &range, &tables[m * 2 + f],
-                                                          kvImage420Yp8_CbCr8, kvImageARGB8888, 0) ==
-            kvImageNoError;
-      }
-    }
-  });
-  int key = (use709 ? 2 : 0) + (full ? 1 : 0);
-  if (!valid[key]) return false;
-  const vImage_YpCbCrToARGB *info = &tables[key];
-
   if (CVPixelBufferLockBaseAddress(source, kCVPixelBufferLock_ReadOnly)) return false;
   if (CVPixelBufferLockBaseAddress(image, 0)) {
     CVPixelBufferUnlockBaseAddress(source, kCVPixelBufferLock_ReadOnly);
@@ -69,23 +47,19 @@ static bool convertPreview(CVPixelBufferRef source, CVPixelBufferRef image) {
                                CVPixelBufferGetHeightOfPlane(source, i),
                                CVPixelBufferGetWidthOfPlane(source, i),
                                CVPixelBufferGetBytesPerRowOfPlane(source, i)};
-  vImage_Buffer output = {CVPixelBufferGetBaseAddress(image), CVPixelBufferGetHeight(image),
-                          CVPixelBufferGetWidth(image), CVPixelBufferGetBytesPerRow(image)};
-  const uint8_t bgra[] = {3, 2, 1, 0};
-  vImage_Error err = vImageConvert_420Yp8_CbCr8ToARGB8888(
-      &planes[0], &planes[1], &output, info, bgra, 255, kvImageNoFlags);
+  bool converted = nv12_to_bgra(planes, image, coefficients, full);
   CVPixelBufferUnlockBaseAddress(image, 0);
   CVPixelBufferUnlockBaseAddress(source, kCVPixelBufferLock_ReadOnly);
-  return err == kvImageNoError;
+  return converted;
 }
 
 @implementation IDroidPreviewConverter
 - (BOOL)shouldSkipPreview:(CMSampleBufferRef)sample {
   // The provider timestamps frames against the host clock. If the queue is
-  // three 60 Hz frames behind, keep updating the viewfinder as it catches up.
+  // three 30 Hz frames behind, keep updating the viewfinder as it catches up.
   double now = CMTimeGetSeconds(CMClockGetTime(CMClockGetHostTimeClock()));
   double pts = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sample));
-  if (now - pts > 0.045 && now - _lastPreview < 0.045) return YES;
+  if (now - pts > 0.100 && now - _lastPreview < 0.060) return YES;
   _lastPreview = now;
   return NO;
 }
@@ -101,10 +75,6 @@ static bool convertPreview(CVPixelBufferRef source, CVPixelBufferRef image) {
     if (CVPixelBufferPoolCreate(NULL, NULL, (CFDictionaryRef)attributes, &pool)) return NULL;
     if (_pool) CVPixelBufferPoolRelease(_pool);
     _pool = pool;
-    // A live preset switch can resize the output without replacing this converter.
-    // The cached BGRA description belongs to the previous pool geometry.
-    if (_format) CFRelease(_format);
-    _format = NULL;
     _width = width;
     _height = height;
   }

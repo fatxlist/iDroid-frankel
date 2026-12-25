@@ -21,17 +21,14 @@ inline long futex_call(void* addr, int op, int val, const struct timespec* ts = 
 
 class Lock {
  public:
+  bool try_lock() {
+    int c = 0;
+    return s_.compare_exchange_strong(c, 1, std::memory_order_acquire);
+  }
+
   void lock() {
     int c = 0;
     if (__builtin_expect(s_.compare_exchange_strong(c, 1, std::memory_order_acquire), 1)) return;
-    lock_slow(c);
-  }
-  void unlock() {
-    if (__builtin_expect(s_.exchange(0, std::memory_order_release) == 2, 0)) unlock_slow();
-  }
-
- private:
-  __attribute__((noinline)) void lock_slow(int c) {
     // Preserve host errno across contended futex waits so callers in syscall helpers never see EAGAIN/EINTR.
     const int saved_errno = errno;
     if (c != 2) c = s_.exchange(2, std::memory_order_acquire);
@@ -46,13 +43,18 @@ class Lock {
     }
     errno = saved_errno;
   }
-
-  __attribute__((noinline)) void unlock_slow() {
-    const int saved_errno = errno;
-    futex_call(&s_, FUTEX_WAKE_PRIVATE, 1);
-    errno = saved_errno;
+  void unlock() {
+    if (__builtin_expect(s_.exchange(0, std::memory_order_release) == 2, 0)) {
+      const int saved_errno = errno;
+      futex_call(&s_, FUTEX_WAKE_PRIVATE, 1);
+      errno = saved_errno;
+    }
+  }
+  void reset_after_fork() {
+    if (s_.load(std::memory_order_relaxed) != 0) s_.store(0, std::memory_order_relaxed);
   }
 
+ private:
   std::atomic<int> s_{0};
 };
 

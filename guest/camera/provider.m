@@ -13,13 +13,13 @@
 #include <poll.h>
 #include <pthread.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
 
 #include "base.h"
-#include "sharpen.h"
+#include "encoder.h"
+#include "nv12.h"
 
 extern bool cameraEncoderStarting(void);
 
@@ -33,6 +33,24 @@ extern bool cameraEncoderStarting(void);
 #define TORCH_FLAG_HAS_FLASH (1u << 2)
 #define TORCH_FLAG_KNOWN (1u << 3)
 #define TORCH_FLAG_BRIDGE_ENABLED (1u << 4)
+
+#define CAMERA_CMD_STILL_FLASH_OFF 1u
+#define CAMERA_CMD_STILL_FLASH_ON 3u
+#define CAMERA_CMD_STILL_FLASH_AUTO 4u
+#define CAMERA_CMD_ENABLE_SCENE_META 5u
+
+#define CAMERA_FRAME_TAG_SCENE_META 2u
+#define SCENE_META_AE_STABLE (1u << 0)
+#define SCENE_META_AE_LIMITS_REACHED (1u << 1)
+#define SCENE_META_DARK_SCENE (1u << 2)
+
+struct __attribute__((packed)) SceneMeta {
+  uint32_t flags;
+  int32_t lux;
+  float normalizedSnr;
+  float exposureTimeSec;
+  int32_t agc;
+};
 
 struct __attribute__((packed)) TorchRequest {
   uint32_t magic;
@@ -57,21 +75,16 @@ struct StreamState {
   NSMutableDictionary *properties;
   bool hasStillOutput;
   bool outputsChanged;
-  bool rateBoundary; /* a 30 <-> high-rate crossing needs the connection's reader combination renegotiated */
-  bool restartPending; /* a retired pump cannot publish until a complete compatible output set returns */
   int width, height;
-  int maxFrameRate; /* fwprep's FigCaptureStreamFormats: 60 only where Camera2 proved it */
-  uint32_t shapeWidth, shapeHeight; /* the continuous shape announced on this connection */
   bool front;
-  bool hasAutoFocus;
-  /* The kernel device the stream opens (its byte to the app: 5 back, 6 ultra wide, 7 front,
-     9 telephoto; 8 is the encoder's), the Fig port type and the profile's uniqueName (fwprep's
-     iDroidStream, iDroidPortType). */
+  /* The kernel device the stream opens (its byte to the app: 5 back, 6 ultra wide, 7 front),
+     the Fig port type and the profile's uniqueName (fwprep's iDroidStream, iDroidPortType). */
   const char *device;
   CFStringRef port;
   CFStringRef unique;
-  int sensorID; /* the sensor the capture stack matches its configuration to (fwprep's) */
   int control; /* fd + 1 while active, zero-initialized by Core Media */
+  uint8_t bias, point, focusPoint, exposurePoint;
+  uint16_t cropWidth, cropHeight;
   int torchFd; /* /dev/idroid-torch fd + 1 while active */
   float torchLevel;
   bool torchConfirmedOn;
@@ -83,105 +96,8 @@ struct StreamState {
   bool pumping;
   pthread_t pumpThread;
   bool hasPumpThread;
+  struct SceneMeta sceneMeta;
 };
-
-static NSArray *stream_outputs(NSDictionary *props, bool *hasStill, bool starting);
-static int start_stream_at(CFTypeRef stream, uint64_t requiredSession, bool conditional);
-
-static int stream_requested_fps_locked(struct StreamState *state) {
-  id value = state->properties ? state->properties[@"MaximumFrameRate"] : nil;
-  if (![value isKindOfClass:[NSNumber class]]) return 30;
-  int fps = (int)([(NSNumber *)value doubleValue] + 0.5);
-  if (fps < 1 || fps > 240) return 30;
-  return fps > 45 ? 60 : 30;
-}
-
-// The app reads 0x02 and a little-endian 32-bit frame rate: it asks Android's Camera2
-// for that frame rate (control.aeTargetFpsRange). 0x01 remains the still-capture request.
-static void stream_send_fps_locked(struct StreamState *state) {
-  if (!state->control) return;
-  uint8_t msg[5];
-  msg[0] = 2;
-  uint32_t fps = (uint32_t)stream_requested_fps_locked(state);
-  memcpy(msg + 1, &fps, sizeof fps);
-  ssize_t n;
-  do {
-    n = send(state->control - 1, msg, sizeof(msg), MSG_DONTWAIT);
-  } while (n < 0 && errno == EINTR);
-}
-
-// The app logs what became of the frames it sent: 0x03 and three little-endian 32-bit
-// counts, those the pump read, those it gave the capture graph, and those that found no
-// pixel buffer to be given in.
-static void stream_send_stats(int fd, uint32_t frames, uint32_t given, uint32_t noBuffer) {
-  uint8_t msg[13];
-  msg[0] = 3;
-  memcpy(msg + 1, &frames, 4);
-  memcpy(msg + 5, &given, 4);
-  memcpy(msg + 9, &noBuffer, 4);
-  ssize_t n;
-  do {
-    n = send(fd, msg, sizeof(msg), MSG_DONTWAIT);
-  } while (n < 0 && errno == EINTR);
-}
-
-// The shape of the stream's outputs for the app: 0x04 and two little-endian 32-bit counts.
-// Frames of a video consumer's shape from Android's camera spare the guest's scaler the cut
-// and scale of every recorded frame; the viewfinder's pool stands in where there is none (the
-// app keeps its own size when its camera does not have the shape).
-static void stream_send_shape_locked(struct StreamState *state, uint32_t width, uint32_t height) {
-  if (!state->control || !width || !height) return;
-  uint8_t msg[9];
-  msg[0] = 4;
-  memcpy(msg + 1, &width, 4);
-  memcpy(msg + 5, &height, 4);
-  ssize_t n;
-  do {
-    n = send(state->control - 1, msg, sizeof(msg), MSG_DONTWAIT);
-  } while (n < 0 && errno == EINTR);
-}
-
-// A pool's dimensions, from its attributes or, where absent, one of its buffers.
-static void output_size(NSDictionary *output, uint32_t *width, uint32_t *height) {
-  CVPixelBufferPoolRef pool = (CVPixelBufferPoolRef)output[@"BufferPool"];
-  if (!pool) return;
-  CFDictionaryRef attributes = CVPixelBufferPoolGetPixelBufferAttributes(pool);
-  CFNumberRef w = attributes ? CFDictionaryGetValue(attributes, kCVPixelBufferWidthKey) : NULL;
-  CFNumberRef h = attributes ? CFDictionaryGetValue(attributes, kCVPixelBufferHeightKey) : NULL;
-  int wi = 0, hi = 0;
-  if (w) CFNumberGetValue(w, kCFNumberIntType, &wi);
-  if (h) CFNumberGetValue(h, kCFNumberIntType, &hi);
-  if (wi > 0 && hi > 0) {
-    *width = (uint32_t)wi;
-    *height = (uint32_t)hi;
-    return;
-  }
-  CVPixelBufferRef pixel = NULL;
-  if (!CVPixelBufferPoolCreatePixelBuffer(NULL, pool, &pixel)) {
-    *width = (uint32_t)CVPixelBufferGetWidth(pixel);
-    *height = (uint32_t)CVPixelBufferGetHeight(pixel);
-    CVPixelBufferRelease(pixel);
-  }
-}
-
-// Called with the stream lock held. Inspect every continuous output and choose the largest
-// required source, independent of NSDictionary enumeration order: a small data consumer must
-// never make the source smaller than preview, nor hide a newly enabled recording pool.
-static void output_shape(NSArray *outputs, uint32_t *width, uint32_t *height) {
-  uint64_t bestArea = 0;
-  for (NSDictionary *output in outputs) {
-    if ([output[@"StillImage"] boolValue]) continue;
-    uint32_t w = 0, h = 0;
-    output_size(output, &w, &h);
-    if (w && h && (uint64_t)w * h > bestArea) {
-      bestArea = (uint64_t)w * h;
-      *width = w;
-      *height = h;
-    }
-  }
-  // A still-only snapshot has no continuous source. Leave the shape zero so a
-  // conditional restart stays pending until preview/video returns.
-}
 
 static uint64_t torch_now_ns(void) {
   struct timespec ts;
@@ -211,9 +127,17 @@ static void torch_reconcile_status_locked(struct StreamState *state,
                                           uint64_t now) {
   state->torchStatus = *st;
   state->torchStatusValid = true;
-  const bool usable = (st->flags & TORCH_FLAG_HAS_FLASH) &&
-                      (st->flags & TORCH_FLAG_AVAILABLE);
-  if (!usable) {
+  if (!(st->flags & TORCH_FLAG_HAS_FLASH)) {
+    state->torchLevel = 0.0f;
+    state->torchConfirmedOn = false;
+    state->torchOnDeadlineNs = 0;
+    return;
+  }
+  if (!(st->flags & TORCH_FLAG_AVAILABLE)) {
+    if (state->torchLevel > 0.0f && !state->torchConfirmedOn &&
+        now < state->torchOnDeadlineNs) {
+      return;
+    }
     state->torchLevel = 0.0f;
     state->torchConfirmedOn = false;
     state->torchOnDeadlineNs = 0;
@@ -345,6 +269,30 @@ static int torch_set_level(struct StreamState *state, CFTypeRef v) {
     } while (pr < 0 && errno == EINTR);
     struct TorchStatus openedStatus;
     bool openedStatusValid = torch_read_status(openedFd, &openedStatus);
+    if (openedStatusValid && (openedStatus.flags & TORCH_FLAG_HAS_FLASH) &&
+        !(openedStatus.flags & TORCH_FLAG_AVAILABLE)) {
+      // Wait briefly for a Camera2 open/reopen handoff to restore torch availability.
+      const uint64_t waitDeadline = torch_now_ns() + 250000000ULL;
+      while (!(openedStatus.flags & TORCH_FLAG_AVAILABLE)) {
+        const uint64_t now = torch_now_ns();
+        if (now >= waitDeadline) break;
+        int timeoutMs = (int)((waitDeadline - now + 999999ULL) / 1000000ULL);
+        if (timeoutMs > 25) timeoutMs = 25;
+        struct pollfd wpfd = {openedFd, POLLIN, 0};
+        int wpr;
+        do {
+          wpr = poll(&wpfd, 1, timeoutMs);
+        } while (wpr < 0 && errno == EINTR);
+        if (wpr <= 0) continue;
+        struct TorchStatus nextStatus;
+        if (torch_read_status(openedFd, &nextStatus)) {
+          openedStatus = nextStatus;
+          if (!(openedStatus.flags & TORCH_FLAG_HAS_FLASH)) break;
+        } else {
+          break;
+        }
+      }
+    }
 
     pthread_mutex_lock(&state->lock);
     if (state->torchGen != gen) {
@@ -400,19 +348,28 @@ static int torch_set_level(struct StreamState *state, CFTypeRef v) {
   return 0;
 }
 
+static uint8_t flash_command_for_value(id value) {
+  if (!value) return CAMERA_CMD_STILL_FLASH_OFF;
+  if ([value isKindOfClass:[NSString class]]) {
+    NSString *mode = (NSString *)value;
+    if ([mode isEqualToString:@"ForceFlashOn"]) return CAMERA_CMD_STILL_FLASH_ON;
+    if ([mode isEqualToString:@"Auto"]) return CAMERA_CMD_STILL_FLASH_AUTO;
+    return CAMERA_CMD_STILL_FLASH_OFF;
+  }
+  if ([value isKindOfClass:[NSNumber class]]) {
+    int mode = [(NSNumber *)value intValue];
+    if (mode == 1) return CAMERA_CMD_STILL_FLASH_ON;
+    if (mode == 2) return CAMERA_CMD_STILL_FLASH_AUTO;
+  }
+  return CAMERA_CMD_STILL_FLASH_OFF;
+}
+
 static int stream_copy(CFTypeRef o, CFStringRef k, CFAllocatorRef a,
                        CFTypeRef *out) {
   (void)a;
   *out = NULL;
   struct StreamState *state = CMBaseObjectGetDerivedStorage(o);
-  enum { minFrameRate = 15 };
-  // cameraInfoByPortType expects a 3x4 float matrix in an NSData object. With no
-  // physical cross-lens calibration, identity describes the unshifted camera view.
-  static const float identityCameraView[] = {
-    1, 0, 0, 0,
-    0, 1, 0, 0,
-    0, 0, 1, 0,
-  };
+  enum { minFrameRate = 15, maxFrameRate = 30 };
   NSDictionary *empty = [NSDictionary dictionary];
   NSDictionary *configuration =
       @{@"Width" : @(state->width),
@@ -427,41 +384,14 @@ static int stream_copy(CFTypeRef o, CFStringRef k, CFAllocatorRef a,
     @"VideoOutputHandlers" : [NSDictionary dictionary],
     @"VideoOutputsEnabled" : [NSDictionary dictionary],
     @"MinimumFrameRate" : @(minFrameRate),
-    @"MaximumFrameRate" : @(state->maxFrameRate),
+    @"MaximumFrameRate" : @(maxFrameRate),
 
     @"SupportedColorSpaces" : @[ @0 ],
     @"FormatIndex" : @0,
-    // cameraInfoByPortType copies this dictionary into the preview stitcher's
-    // per-port camera information. Adaptive-correction registration requires
-    // both lowercase keys and fails graph creation when the property is absent.
-    @"SensorDimensions" : @{@"width" : @(state->width), @"height" : @(state->height)},
-    @"CameraViewMatrix" : [NSData dataWithBytes:identityCameraView length:sizeof(identityCameraView)],
-    @"OpticalCenterOffsetInPhysicalSensorDimensions" : @{@"X" : @0.0, @"Y" : @0.0},
+    @"ExposureBias" : @256,
     @"PortType" : (NSString *)state->port,
     @"UniqueID" : (NSString *)state->unique
   };
-  if (CFEqual(k, CFSTR("ModuleInfo"))) {
-    *out = CFRetain((CFTypeRef) @{
-      @"sensorID" : @(state->sensorID),
-      @"SensorID" : @(state->sensorID),
-      @"ModuleLensID" : @(state->hasAutoFocus ? 0 : 1),
-      @"ModuleFocusID" : @(state->hasAutoFocus ? 1 : 0),
-      @"ModuleActuatorID" : @0,
-      @"ModuleIntegratorID" : @0,
-      @"ModuleIRFilterID" : @0
-    });
-    return 0;
-  }
-  if (CFEqual(k, CFSTR("WhiteBalanceGain"))) {
-    *out = CFRetain((CFTypeRef) @{
-      @"RedGain" : @1.0, @"GreenGain" : @1.0, @"BlueGain" : @1.0
-    });
-    return 0;
-  }
-  if (CFEqual(k, CFSTR("DepthEngineSupportedOutputConfigurations"))) {
-    *out = CFRetain((CFTypeRef) @[]);
-    return 0;
-  }
   if (CFEqual(k, CFSTR("TorchLevel"))) {
     if (!torch_host_has_flash(state)) return -12784;
     pthread_mutex_lock(&state->lock);
@@ -469,6 +399,15 @@ static int stream_copy(CFTypeRef o, CFStringRef k, CFAllocatorRef a,
     float level = state->torchLevel;
     pthread_mutex_unlock(&state->lock);
     *out = CFRetain((CFTypeRef) @(level));
+    return 0;
+  }
+  if (CFEqual(k, CFSTR("FlashMode"))) {
+    if (!torch_host_has_flash(state)) return -12784;
+    pthread_mutex_lock(&state->lock);
+    id mode = state->properties[@"FlashMode"];
+    if (!mode) mode = @"ForceFlashOff";
+    *out = CFRetain((CFTypeRef)mode);
+    pthread_mutex_unlock(&state->lock);
     return 0;
   }
   pthread_mutex_lock(&state->lock);
@@ -485,13 +424,14 @@ static int stream_copy(CFTypeRef o, CFStringRef k, CFAllocatorRef a,
     for (NSString *name in @[@"PixelSize", @"FocalLength", @"LensFNumber"])
       if (state->properties[name]) props[name] = empty;
     pthread_mutex_unlock(&state->lock);
-    if (torch_host_has_flash(state))
+    if (torch_host_has_flash(state)) {
       props[@"TorchLevel"] = [NSDictionary dictionary];
+      props[@"FlashMode"] = [NSDictionary dictionary];
+    }
     props[@"StillImageCaptureNow"] = [NSDictionary dictionary];
+    for (NSString *name in @[@"AEWindowParams", @"AFWindowParams", @"AutoFocusNow"])
+      props[name] = empty;
     props[@"SupportedFormatsArray"] = [NSDictionary dictionary];
-    props[@"ModuleInfo"] = [NSDictionary dictionary];
-    props[@"WhiteBalanceGain"] = [NSDictionary dictionary];
-    props[@"DepthEngineSupportedOutputConfigurations"] = [NSDictionary dictionary];
     *out = CFRetain((CFTypeRef)props);
     return 0;
   }
@@ -510,35 +450,131 @@ static int stream_copy(CFTypeRef o, CFStringRef k, CFAllocatorRef a,
       @"SupportedPixelFormats" : @[ @0x34323076, @0x34323066 ]
     };
     if (fmt) {
+      // Keep NV12 first and leave the JPEG/still branch's formats alone.
+      NSMutableDictionary *video = [output mutableCopy];
+      video[@"SupportedPixelFormats"] = [output[@"SupportedPixelFormats"]
+          arrayByAddingObject:@(kCVPixelFormatType_32BGRA)];
       *out = CFRetain((CFTypeRef) @[ @{
         @"SupportedOutputs" :
-            @{@"PrimaryScaler" : output, @"StillImage" : output},
+            @{@"PrimaryScaler" : video, @"StillImage" : output},
         @"SensorWidth" : @(state->width),
         @"SensorHeight" : @(state->height),
-        @"SensorID" : @(state->sensorID),
         @"FormatDescription" : (id)fmt,
-        @"VideoMaxFrameRate" : @(state->maxFrameRate),
+        @"VideoMaxFrameRate" : @(maxFrameRate),
         @"VideoMinFrameRate" : @(minFrameRate),
         // Without this, AVCaptureDeviceFormat.maxExposureDuration is zero.
         // Round up to whole microseconds; Fig caps it at exactly 1/minFrameRate.
         @"VideoMaxIntegrationTime" : @((1000000 + minFrameRate - 1) / minFrameRate)
       } ]);
+      [video release];
       CFRelease(fmt);
     }
   }
   return *out ? 0 : -12784;
 }
+// Under the stream lock. A point carries the PrimaryScaler's source crop
+// in delivered pixels (two big-endian shorts). Wait for it on each open.
+static void send_command(struct StreamState *state, uint8_t command) {
+  if (!state->control || !command) return;
+  if (command >= 128 && !state->cropWidth) return;
+  uint8_t bytes[] = {command, state->cropWidth >> 8, state->cropWidth & 255,
+                     state->cropHeight >> 8, state->cropHeight & 255};
+  size_t length = command >= 128 ? sizeof(bytes) : 1;
+  int fd = state->control - 1;
+  ssize_t n;
+  do {
+    n = send(fd, bytes, length, MSG_DONTWAIT);
+  } while (n < 0 && errno == EINTR);
+  // A later shutter must never be consumed as part of a truncated point.
+  if (n > 0 && (size_t)n < length) shutdown(fd, SHUT_WR);
+}
+
+static void start_controls(struct StreamState *state, int fd) {
+  state->control = fd + 1;
+  state->cropWidth = state->cropHeight = 0;
+  send_command(state, state->bias);
+}
+
+static void preview_crop(struct StreamState *state, uint16_t width, uint16_t height) {
+  if (state->cropWidth == width && state->cropHeight == height) return;
+  state->cropWidth = width;
+  state->cropHeight = height;
+  send_command(state, state->point);
+}
+
+static void send_metering(struct StreamState *state, CFStringRef key, id value) {
+  uint8_t command;
+  // Observed on 24B156. Fig sends a linear gain (256 at 0 EV, 1024
+  // at +2 EV) and windows in thousandths of the delivered frame.
+  if (CFEqual(key, CFSTR("AutoFocusNow"))) {
+    if ([value isKindOfClass:[NSNumber class]] && [value boolValue])
+      send_command(state, state->point);
+    return;
+  }
+  if (CFEqual(key, CFSTR("ExposureBias"))) {
+    if (!value) {
+      if (state->bias) send_command(state, 96);  // zero EV on the live stream
+      state->bias = 0;
+      return;
+    }
+    if (![value isKindOfClass:[NSNumber class]]) return;
+    double gain = [value doubleValue];
+    if (!isfinite(gain) || gain <= 0) return;
+    double ev = log2(gain / 256.0);
+    command = 96 + lround(fmax(-5, fmin(5, ev)) * 6);
+    if (command == state->bias) return;
+  } else if (CFEqual(key, CFSTR("AFWindowParams")) ||
+             CFEqual(key, CFSTR("AEWindowParams"))) {
+    bool focus = CFEqual(key, CFSTR("AFWindowParams"));
+    uint8_t *point = focus ? &state->focusPoint : &state->exposurePoint;
+    if (focus && [value isKindOfClass:[NSArray class]]) value = [value firstObject];
+    if (!value) {
+      *point = 0;
+      uint8_t remaining = focus ? state->exposurePoint : state->focusPoint;
+      if (state->point == remaining) return;
+      state->point = remaining;
+      // CameraMetering.CLEAR_POINT has no crop payload and triggers no tap.
+      send_command(state, remaining ? remaining : 2);
+      return;
+    }
+    if (![value isKindOfClass:[NSDictionary class]]) return;
+    for (NSString *field in @[@"hStart", @"vStart", @"width", @"height"])
+      if (![value[field] isKindOfClass:[NSNumber class]]) return;
+    double x = [value[@"hStart"] doubleValue], y = [value[@"vStart"] doubleValue];
+    double w = [value[@"width"] doubleValue], h = [value[@"height"] doubleValue];
+    if (!(x >= 0 && y >= 0 && w > 0 && h > 0 && x + w <= 1000 && y + h <= 1000)) return;
+    double u = (x + w / 2) / 1000, v = (y + h / 2) / 1000;
+    command = 128 + lround(u * 15) * 8 + lround(v * 7);
+    *point = command;
+  } else {
+    return;
+  }
+  if (command >= 128) state->point = command;
+  else state->bias = command;
+  send_command(state, command);
+}
+
 static int set(CFTypeRef o, CFStringRef k, CFTypeRef v) {
   if (CFEqual(k, CFSTR("FormatIndex")))
     return [(NSNumber *)v intValue] == 0 ? 0 : -12784;
   struct StreamState *state = CMBaseObjectGetDerivedStorage(o);
   if (CFEqual(k, CFSTR("TorchLevel")))
     return torch_set_level(state, v);
+  if (CFEqual(k, CFSTR("FlashMode")) && !torch_host_has_flash(state))
+    return -12784;
   if (CFEqual(k, CFSTR("StillImageCaptureNow"))) {
     int err = -12780;
     pthread_mutex_lock(&state->lock);
     if (state->control && state->hasStillOutput) {
-      const uint8_t shutter = 1;
+      id flashVal = nil;
+      if (v && [(id)v isKindOfClass:[NSDictionary class]]) {
+        NSDictionary *opts = (NSDictionary *)v;
+        flashVal = opts[@"FlashMode"];
+        if (!flashVal) flashVal = opts[@"CMIOFlashMode"];
+      }
+      if (!flashVal) flashVal = state->properties[@"FlashMode"];
+      const uint8_t shutter =
+          state->front ? CAMERA_CMD_STILL_FLASH_OFF : flash_command_for_value(flashVal);
       ssize_t n;
       do {
         n = send(state->control - 1, &shutter, 1, MSG_DONTWAIT);
@@ -549,74 +585,46 @@ static int set(CFTypeRef o, CFStringRef k, CFTypeRef v) {
     return err;
   }
   id old = nil;
-  bool outputsKey = CFEqual(k, CFSTR("VideoOutputsEnabled")) ||
-                    CFEqual(k, CFSTR("VideoOutputHandlers")) ||
-                    CFEqual(k, CFSTR("VideoOutputConfigurations"));
-  bool rateKey = CFEqual(k, CFSTR("MinimumFrameRate")) || CFEqual(k, CFSTR("MaximumFrameRate"));
   pthread_mutex_lock(&state->lock);
   if (!state->properties)
     state->properties = [[NSMutableDictionary alloc] init];
-  if (outputsKey)
+  if (CFEqual(k, CFSTR("VideoOutputsEnabled")) ||
+      CFEqual(k, CFSTR("VideoOutputHandlers")) ||
+      CFEqual(k, CFSTR("VideoOutputConfigurations")))
     state->outputsChanged = true;
-  int previousFps = rateKey ? stream_requested_fps_locked(state) : 0;
+  send_metering(state, k, (id)v);
   old = [state->properties[(NSString *)k] retain];
   if (v)
     state->properties[(NSString *)k] = (id)v;
   else
     [state->properties removeObjectForKey:(NSString *)k];
-  if (rateKey) {
-    // Geometry and the still/video reader combination are connection properties. Re-evaluate
-    // both when the rate changes; a same-shape 30 <-> high-rate crossing also reopens.
-    int fps = stream_requested_fps_locked(state);
-    bool crossing = state->control && ((previousFps <= 30) != (fps <= 30));
-    if (crossing) state->rateBoundary = true;
-    state->outputsChanged = true;
-    bool defer = crossing || state->rateBoundary;
-    if (state->control && state->shapeWidth && fps > 30) {
-      bool hasStill = false;
-      NSArray *current = stream_outputs(state->properties, &hasStill, false);
-      uint32_t width = 0, height = 0;
-      output_shape(current, &width, &height);
-      uint64_t oldArea = (uint64_t)state->shapeWidth * state->shapeHeight;
-      bool currentUHD = oldArea >= (uint64_t)3840 * 2160;
-      defer = defer || currentUHD || (width && height && (uint64_t)width * height < oldArea);
-    }
-    // Do not run a new rate on an outgoing reader. start_stream_at sends the deferred
-    // rate and shape on the replacement socket, after either setter order.
-    if (!defer) stream_send_fps_locked(state);
-  }
-  uint64_t retrySession = state->session;
-  bool retry = state->restartPending && !state->control && (outputsKey || rateKey);
   pthread_mutex_unlock(&state->lock);
   [old release];
-  if (retry) {
-    // A retired pump cannot consume restored dictionaries. Retry publication from
-    // this setter until a complete compatible configuration is available again.
-    int err = start_stream_at(o, retrySession, true);
-    if (err) fprintf(stderr, "camera-provider output restart is still pending: %d\n", err);
-  }
   return 0;
 }
 typedef void (^FrameHandler)(CVPixelBufferRef, CMTime);
-static int stop_stream(CFTypeRef stream) {
+static int stop_stream_internal(CFTypeRef stream, bool releaseTorch) {
   struct StreamState *state = CMBaseObjectGetDerivedStorage(stream);
   if (!state->lockInit) return 0;
   pthread_mutex_lock(&state->lock);
   state->session++;
+  // Always advance torchGen so any in-flight torch_set_level() open/wait started before
+  // stop_stream() cannot finish and light the standalone LED after the stream stops.
   state->torchGen++;
   int fd = state->control ? state->control - 1 : -1;
   state->control = 0;
-  // Close the torch descriptor without sending an explicit OFF so ikernel emits
-  // ownership-aware RELEASE (preserving a flashlight turned back on from Android).
-  int tfd = state->torchFd ? state->torchFd - 1 : -1;
-  state->torchFd = 0;
-  state->torchLevel = 0.0f;
-  state->torchConfirmedOn = false;
-  state->torchOnDeadlineNs = 0;
-  state->torchStatusValid = false;
+  int tfd = -1;
+  if (releaseTorch) {
+    // Close the torch descriptor without sending an explicit OFF so ikernel emits
+    // ownership-aware RELEASE (preserving a flashlight turned back on from Android).
+    tfd = state->torchFd ? state->torchFd - 1 : -1;
+    state->torchFd = 0;
+    state->torchLevel = 0.0f;
+    state->torchConfirmedOn = false;
+    state->torchOnDeadlineNs = 0;
+    state->torchStatusValid = false;
+  }
   state->hasStillOutput = false;
-  state->rateBoundary = false;
-  state->restartPending = false;
   pthread_mutex_unlock(&state->lock);
   if (tfd >= 0) close(tfd);
   if (fd >= 0) {
@@ -631,27 +639,17 @@ static int stop_stream(CFTypeRef stream) {
   pthread_mutex_unlock(&state->lock);
   return 0;
 }
-// How much sharpening the guest gives a frame the camera left unsharpened (the frame tag's bit
-// 7), in 256ths (sharpen.h): 64 keeps the look of the 30 fps frames, where the camera sharpens
-// a denoised picture. IDROID_CAMERA_SHARPEN overrides it, to try a value on a phone.
-static int sharpen_amount(void) {
-  static int amount;
-  static dispatch_once_t once;
-  dispatch_once(&once, ^{
-    const char *set = getenv("IDROID_CAMERA_SHARPEN");
-    char *end = NULL;
-    long value = set ? strtol(set, &end, 10) : 0;
-    amount = set && end != set && *end == 0 && value >= 0 && value <= 256 ? (int)value : 64;
-  });
-  return amount;
+
+static int stop_stream(CFTypeRef stream) {
+  return stop_stream_internal(stream, false);
 }
 
-static bool fill_nv12(CVPixelBufferRef pixel, const uint8_t *luma, const uint8_t *chroma, size_t width,
-                      size_t height) {
-  if (CVPixelBufferGetPlaneCount(pixel) != 2 || CVPixelBufferLockBaseAddress(pixel, 0))
-    return false;
-  const size_t dstWidth = CVPixelBufferGetWidthOfPlane(pixel, 0);
-  const size_t dstHeight = CVPixelBufferGetHeightOfPlane(pixel, 0);
+static int invalidate_stream(CFTypeRef stream) {
+  return stop_stream_internal(stream, true);
+}
+static bool scale_nv12(vImage_Buffer planes[2], uint8_t *bytes, size_t width, size_t height,
+                       uint16_t *cropW, uint16_t *cropH) {
+  const size_t dstWidth = planes[0].width, dstHeight = planes[0].height;
   size_t cropWidth = width, cropHeight = height;
   if (width * dstHeight > height * dstWidth)
     cropWidth = (height * dstWidth / dstHeight) & ~(size_t)1;
@@ -660,16 +658,16 @@ static bool fill_nv12(CVPixelBufferRef pixel, const uint8_t *luma, const uint8_t
   // NV12 shares one CbCr pair among four luma samples. Use the same even origin for both planes.
   const size_t left = ((width - cropWidth) / 2) & ~(size_t)1;
   const size_t top = ((height - cropHeight) / 2) & ~(size_t)1;
+  if (!cropWidth || !cropHeight) return false;
+  *cropW = cropWidth;
+  *cropH = cropHeight;
   vImage_Error err = kvImageNoError;
   for (size_t p = 0; p < 2 && !err; ++p) {
     size_t subsample = p ? 2 : 1;
-    uint8_t *plane = p ? (uint8_t *)chroma : (uint8_t *)luma;
-    const uint8_t *start = plane + (top / subsample) * width + left;
+    uint8_t *plane = p ? bytes + width * height : bytes;
+    uint8_t *start = plane + (top / subsample) * width + left;
     vImage_Buffer src = {start, cropHeight / subsample, cropWidth / subsample, width};
-    vImage_Buffer dst = {CVPixelBufferGetBaseAddressOfPlane(pixel, p),
-                         CVPixelBufferGetHeightOfPlane(pixel, p),
-                         CVPixelBufferGetWidthOfPlane(pixel, p),
-                         CVPixelBufferGetBytesPerRowOfPlane(pixel, p)};
+    vImage_Buffer dst = planes[p];
     if (src.width == dst.width && src.height == dst.height) {
       for (size_t y = 0; y < src.height; ++y)
         memcpy((uint8_t *)dst.data + y * dst.rowBytes, start + y * width, cropWidth);
@@ -678,68 +676,24 @@ static bool fill_nv12(CVPixelBufferRef pixel, const uint8_t *luma, const uint8_t
               : vImageScale_Planar8(&src, &dst, NULL, kvImageNoFlags);
     }
   }
-  CVPixelBufferUnlockBaseAddress(pixel, 0);
   return err == kvImageNoError;
 }
 
-static bool fill_bgra(CVPixelBufferRef pixel, const uint8_t *luma, const uint8_t *chroma,
-                      size_t width, size_t height, bool use709, bool fullRange) {
-  static vImage_YpCbCrToARGB tables[4];
-  static bool valid[4];
-  static dispatch_once_t once;
-  dispatch_once(&once, ^{
-    const vImage_YpCbCrToARGBMatrix *matrices[2] = {kvImage_YpCbCrToARGBMatrix_ITU_R_601_4,
-                                                    kvImage_YpCbCrToARGBMatrix_ITU_R_709_2};
-    for (int m = 0; m < 2; ++m) {
-      for (int f = 0; f < 2; ++f) {
-        vImage_YpCbCrPixelRange range = {f ? 0 : 16, 128, f ? 255 : 235, f ? 255 : 240,
-                                        255, 0, 255, 0};
-        valid[m * 2 + f] =
-            vImageConvert_YpCbCrToARGB_GenerateConversion(matrices[m], &range, &tables[m * 2 + f],
-                                                          kvImage420Yp8_CbCr8, kvImageARGB8888, 0) ==
-            kvImageNoError;
-      }
-    }
-  });
-  int key = (use709 ? 2 : 0) + (fullRange ? 1 : 0);
-  if (!valid[key] || CVPixelBufferLockBaseAddress(pixel, 0)) return false;
-  const size_t dstWidth = CVPixelBufferGetWidth(pixel);
-  const size_t dstHeight = CVPixelBufferGetHeight(pixel);
-  size_t cropWidth = width, cropHeight = height;
-  if (width * dstHeight > height * dstWidth)
-    cropWidth = (height * dstWidth / dstHeight) & ~(size_t)1;
-  else if (width * dstHeight < height * dstWidth)
-    cropHeight = (width * dstHeight / dstWidth) & ~(size_t)1;
-  const size_t left = ((width - cropWidth) / 2) & ~(size_t)1;
-  const size_t top = ((height - cropHeight) / 2) & ~(size_t)1;
-  vImage_Buffer srcY = {(void *)(luma + top * width + left), cropHeight, cropWidth, width};
-  vImage_Buffer srcCbCr = {(void *)(chroma + (top / 2) * width + left), cropHeight / 2,
-                           cropWidth / 2, width};
-  vImage_Buffer dst = {CVPixelBufferGetBaseAddress(pixel), dstHeight, dstWidth,
-                       CVPixelBufferGetBytesPerRow(pixel)};
-  const uint8_t bgra[] = {3, 2, 1, 0};
-  vImage_Error err = kvImageNoError;
-  if (cropWidth == dstWidth && cropHeight == dstHeight) {
-    err = vImageConvert_420Yp8_CbCr8ToARGB8888(&srcY, &srcCbCr, &dst, &tables[key], bgra, 255,
-                                              kvImageNoFlags);
-  } else {
-    size_t rowBytes = cropWidth * 4;
-    size_t need = rowBytes * cropHeight;
-    uint8_t *scratch = malloc(need);
-    if (!scratch) {
-      CVPixelBufferUnlockBaseAddress(pixel, 0);
-      return false;
-    }
-    vImage_Buffer tmp = {scratch, cropHeight, cropWidth, rowBytes};
-    err = vImageConvert_420Yp8_CbCr8ToARGB8888(&srcY, &srcCbCr, &tmp, &tables[key], bgra, 255,
-                                              kvImageNoFlags);
-    if (err == kvImageNoError)
-      err = vImageScale_ARGB8888(&tmp, &dst, NULL, kvImageNoFlags);
-    free(scratch);
-  }
+static bool fill_nv12(CVPixelBufferRef pixel, uint8_t *bytes, size_t width, size_t height,
+                      uint16_t *cropW, uint16_t *cropH) {
+  if (CVPixelBufferGetPlaneCount(pixel) != 2 || CVPixelBufferLockBaseAddress(pixel, 0))
+    return false;
+  vImage_Buffer planes[2];
+  for (size_t p = 0; p < 2; ++p)
+    planes[p] = (vImage_Buffer){CVPixelBufferGetBaseAddressOfPlane(pixel, p),
+                                 CVPixelBufferGetHeightOfPlane(pixel, p),
+                                 CVPixelBufferGetWidthOfPlane(pixel, p),
+                                 CVPixelBufferGetBytesPerRowOfPlane(pixel, p)};
+  bool ok = scale_nv12(planes, bytes, width, height, cropW, cropH);
   CVPixelBufferUnlockBaseAddress(pixel, 0);
-  return err == kvImageNoError;
+  return ok;
 }
+
 static bool read_all(int fd, void *out, size_t length) {
   uint8_t *p = out;
   while (length) {
@@ -754,12 +708,40 @@ static bool read_all(int fd, void *out, size_t length) {
 
 struct FrameSize { uint32_t width, height; };
 
-static int start_stream(CFTypeRef stream);
-static int start_stream_at(CFTypeRef stream, uint64_t requiredSession, bool conditional);
-
 static bool supported_size(struct FrameSize size) {
   return size.width >= 2 && size.height >= 2 && !((size.width | size.height) & 1) &&
          (uint64_t)size.width * size.height <= 4096 * 3072;
+}
+
+// A video-data output may request packed BGRA independently of the viewfinder.
+// Convert the wire planes directly at native size. Reuse one pump-local scratch
+// buffer for resized outputs so they use the same crop as the NV12 path.
+struct NV12Scratch { uint8_t *bytes; size_t capacity; };
+
+static bool fill_bgra(CVPixelBufferRef pixel, uint8_t *bytes, size_t width, size_t height,
+                      struct NV12Scratch *scratch, uint16_t *cropW, uint16_t *cropH) {
+  size_t w = CVPixelBufferGetWidth(pixel), h = CVPixelBufferGetHeight(pixel);
+  vImage_Buffer planes[2] = {{bytes, height, width, width},
+                             {bytes + width * height, height / 2, width / 2, width}};
+  if (w != width || h != height) {
+    if (w > UINT32_MAX || h > UINT32_MAX || !supported_size((struct FrameSize){w, h}))
+      return false;
+    size_t length = w * h * 3 / 2;
+    if (length > scratch->capacity) {
+      uint8_t *grown = realloc(scratch->bytes, length);
+      if (!grown) return false;
+      scratch->bytes = grown;
+      scratch->capacity = length;
+    }
+    uint8_t *data = scratch->bytes;
+    planes[0] = (vImage_Buffer){data, h, w, w};
+    planes[1] = (vImage_Buffer){data + w * h, h / 2, w / 2, w};
+    if (!scale_nv12(planes, bytes, width, height, cropW, cropH)) return false;
+  }
+  if (CVPixelBufferLockBaseAddress(pixel, 0)) return false;
+  bool ok = nv12_to_bgra(planes, pixel, kvImage_YpCbCrToARGBMatrix_ITU_R_601_4, false);
+  CVPixelBufferUnlockBaseAddress(pixel, 0);
+  return ok;
 }
 
 // Fig supplies a handler and pool per enabled output. A video-data consumer
@@ -787,7 +769,7 @@ static NSArray *stream_outputs(NSDictionary *props, bool *hasStill, bool startin
     }
     *hasStill |= still;
     NSDictionary *output = @{@"BufferPool" : pool, @"PixelBufferHandler" : block,
-                             @"StillImage" : @(still)};
+                             @"StillImage" : @(still), @"Preview" : @(preview)};
     if (preview)
       [outputs insertObject:output atIndex:0];
     else
@@ -798,14 +780,11 @@ static NSArray *stream_outputs(NSDictionary *props, bool *hasStill, bool startin
 
 static void pump(CFTypeRef stream, int fd, uint64_t session, CFStringRef port) {
   NSArray *outputs = nil;
+  struct NV12Scratch scratch = {0};
   struct StreamState *state = CMBaseObjectGetDerivedStorage(stream);
   uint8_t *buf = NULL;
-  uint8_t *sharpened = NULL;  // the luma of an unsharpened frame after the guest's sharpening
-  size_t capacity = 0;
   int count = 0;
-  uint32_t frames = 0, noBuffer = 0;  // read, and left without a pixel buffer: for the app's counts
   bool active;
-  bool reshape = false;
   pthread_mutex_lock(&state->lock);
   state->pumpThread = pthread_self();
   state->hasPumpThread = true;
@@ -813,95 +792,59 @@ static void pump(CFTypeRef stream, int fd, uint64_t session, CFStringRef port) {
   pthread_mutex_unlock(&state->lock);
 
   struct FrameSize sizes[2];
+  if (active) {
+    const uint8_t enableMeta = CAMERA_CMD_ENABLE_SCENE_META;
+    ssize_t en;
+    do {
+      en = send(fd, &enableMeta, 1, MSG_DONTWAIT);
+    } while (en < 0 && errno == EINTR);
+  }
   if (active && read_all(fd, sizes, sizeof(sizes)) &&
       supported_size(sizes[0]) && supported_size(sizes[1])) {
-    capacity = MAX((size_t)sizes[0].width * sizes[0].height, (size_t)sizes[1].width * sizes[1].height);
+    pthread_mutex_lock(&state->lock);
+    struct SceneMeta sceneMeta = state->sceneMeta;
+    pthread_mutex_unlock(&state->lock);
+    size_t capacity = MAX((size_t)sizes[0].width * sizes[0].height,
+                          (size_t)sizes[1].width * sizes[1].height);
     buf = malloc(8 + capacity * 3 / 2);
     int64_t first = 0;
     CMTime base = kCMTimeInvalid;
     // The viewfinder and recorder both retain buffers from this continuous output.
-    // Give Live Photo and 60 fps preview enough headroom without unbounded growth.
-    NSDictionary *captureLimits = @{(id)kCVPixelBufferPoolAllocationThresholdKey : @24};
+    // Bound the backlog without limiting individual still requests.
+    NSDictionary *captureLimits = @{(id)kCVPixelBufferPoolAllocationThresholdKey : @6};
     // VT holds source buffers while MediaCodec starts and returns its parameter sets.
     // Allow up to 400 ms more at 30 fps, including the first replies after setup.
-    NSDictionary *startupLimits = @{(id)kCVPixelBufferPoolAllocationThresholdKey : @24};
+    NSDictionary *startupLimits = @{(id)kCVPixelBufferPoolAllocationThresholdKey : @18};
     int drainFrames = 0;
-    int discarded = 0;
     while (buf && active) {
-      // The kind byte: 0 a continuous frame, 1 a still; bit 7 says the camera left the frame
-      // unsharpened, for the guest to sharpen (CameraLink above 30 fps, sharpen.h).
       uint8_t tag = 0;
-      if (!read_all(fd, &tag, 1) || (tag & 0x7f) > 1) break;
-      const int kind = tag & 0x7f;
-      int frameWidth = sizes[kind].width, frameHeight = sizes[kind].height;
-      if (!read_all(fd, buf, 8 + (size_t)frameWidth * frameHeight * 3 / 2)) break;
-      frames++;
-      uint8_t *luma = buf + 8;
-      const uint8_t *chroma = luma + (size_t)frameWidth * frameHeight;
-      if ((tag & 0x80) && sharpen_amount() > 0) {
-        if (!sharpened) sharpened = malloc(capacity);
-        if (sharpened && cameraSharpenLuma(luma, sharpened, frameWidth, frameHeight, sharpen_amount()))
-          luma = sharpened;
+      if (!read_all(fd, &tag, 1)) break;
+      if (tag == CAMERA_FRAME_TAG_SCENE_META) {
+        struct SceneMeta nextMeta;
+        if (!read_all(fd, &nextMeta, sizeof(nextMeta))) break;
+        if (isfinite(nextMeta.normalizedSnr) && isfinite(nextMeta.exposureTimeSec)) {
+          sceneMeta = nextMeta;
+          pthread_mutex_lock(&state->lock);
+          state->sceneMeta = nextMeta;
+          pthread_mutex_unlock(&state->lock);
+        }
+        continue;
       }
+      if (tag > 1) break;
+      int frameWidth = sizes[tag].width, frameHeight = sizes[tag].height;
+      if (!read_all(fd, buf, 8 + (size_t)frameWidth * frameHeight * 3 / 2)) break;
       @autoreleasepool {
         NSArray *previous = nil;
-        bool discard = false;
-        bool rebuilt = false;
         pthread_mutex_lock(&state->lock);
         active = (state->session == session && state->control != 0);
         if (active && (!outputs || state->outputsChanged)) {
-          rebuilt = true;
           previous = outputs;
           outputs = [stream_outputs(state->properties, &state->hasStillOutput, false) retain];
           state->outputsChanged = false;
-          bool rateBoundary = state->rateBoundary;
-          uint32_t width = 0, height = 0;
-          output_shape(outputs, &width, &height);
-          uint64_t oldArea = (uint64_t)state->shapeWidth * state->shapeHeight;
-          uint64_t newArea = (uint64_t)width * height;
-          int requestedFps = stream_requested_fps_locked(state);
-          bool larger = newArea > oldArea;
-          bool smallerHighRate = newArea < oldArea && requestedFps > 30;
-          bool compatibleRate = requestedFps <= 30 || newArea < (uint64_t)3840 * 2160;
-          if (!width || !height) {
-            // Separate handler/pool updates can leave no usable output for a frame.
-            // Keep the pending transition and retry the restored properties next frame.
-            discard = true;
-            state->outputsChanged = true;
-          } else if (larger && !compatibleRate) {
-            // A size-first 1080p60 -> UHD30 transition must not upscale the old frame
-            // into the new pool. Keep the transition pending until the rate reaches 30.
-            state->rateBoundary = true;
-            discard = true;
-            state->outputsChanged = true;
-          } else if (!state->shapeWidth) {
-            // CameraOutputsTest starts the pump directly; production announces this at start.
-            state->shapeWidth = width;
-            state->shapeHeight = height;
-          } else if ((larger || smallerHighRate || rateBoundary) && compatibleRate) {
-            // Never reopen UHD at 60 fps while a rate-first transition is still waiting
-            // for its smaller pool. A compatible larger/smaller output, or a same-shape
-            // rate boundary, reopens with the new rate and shape. At 30 fps, smaller data
-            // outputs continue to share the current source. Fig sets its dictionaries
-            // separately: discard until the complete startup set is available.
-            bool startingStill = false;
-            NSArray *complete = stream_outputs(state->properties, &startingStill, true);
-            if (complete.count) {
-              reshape = true;
-            } else if (++discarded >= 5 && outputs.count > 0) {
-              // Avoid discarding forever if Fig leaves StillImage without a pool while preview is live.
-              discarded = 0;
-            } else {
-              discard = true;
-              state->outputsChanged = true;  // retry as the remaining properties arrive
-            }
-          }
         }
         pthread_mutex_unlock(&state->lock);
         [previous release];
-        if (!active || reshape) break;
-        if (discard) continue;
-        discarded = 0;
+        if (!active) break;
         int64_t ts;
         memcpy(&ts, buf, sizeof(ts));
         if (!first) {
@@ -909,12 +852,8 @@ static void pump(CFTypeRef stream, int fd, uint64_t session, CFStringRef port) {
           base = CMClockGetTime(CMClockGetHostTimeClock());
         }
         CMTime pts = CMTimeAdd(base, CMTimeMake(ts - first, 1000000000));
-        // The pump owns fd until it exits. state->control can be closed by stop_stream and
-        // its number reused before this send, so statistics never go through that copy.
-        if (frames % 60 == 0)
-          stream_send_stats(fd, frames, (uint32_t)count, noBuffer);
         NSDictionary *limits = captureLimits;
-        if (kind == 0) {
+        if (tag == 0) {
           if (cameraEncoderStarting()) {
             drainFrames = 3;
             limits = startupLimits;
@@ -925,57 +864,57 @@ static void pump(CFTypeRef stream, int fd, uint64_t session, CFStringRef port) {
         }
         for (NSDictionary *output in outputs) {
           BOOL still = [output[@"StillImage"] boolValue];
-          if (still != (kind == 1))
+          if (still != (tag == 1))
             continue;
           CVPixelBufferPoolRef pool = (CVPixelBufferPoolRef)output[@"BufferPool"];
           FrameHandler emit = output[@"PixelBufferHandler"];
           CVPixelBufferRef pixel = NULL;
           if (CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(
-                  NULL, pool, still ? NULL : (CFDictionaryRef)limits, &pixel)) {
-            if (!still) noBuffer++;
+                  NULL, pool, still ? NULL : (CFDictionaryRef)limits, &pixel))
             continue;  // a busy pool must not starve the other consumers
-          }
           OSType format = CVPixelBufferGetPixelFormatType(pixel);
-          if (rebuilt) {
-            char fourcc[5] = {(char)(format >> 24), (char)(format >> 16), (char)(format >> 8),
-                              (char)format, 0};
-            fprintf(stderr, "camera-provider output: still=%d fmt=%s %zux%zu\n",
-                    still, fourcc, CVPixelBufferGetWidth(pixel), CVPixelBufferGetHeight(pixel));
-          }
-          bool isFull = (format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange);
-          bool isVideo = (format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
-          bool isBgra = (format == kCVPixelFormatType_32BGRA);
-          bool use709 = frameWidth >= 1280;
-          bool filled = false;
-          if (isFull || isVideo)
-            filled = fill_nv12(pixel, luma, chroma, frameWidth, frameHeight);
-          else if (isBgra)
-            filled = fill_bgra(pixel, luma, chroma, frameWidth, frameHeight, use709, true);
+          uint16_t cropW = frameWidth, cropH = frameHeight;
+          bool nv12 = format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
+                      format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
+          bool filled = nv12 ? fill_nv12(pixel, buf + 8, frameWidth, frameHeight, &cropW, &cropH)
+                             : !still && format == kCVPixelFormatType_32BGRA &&
+                                   fill_bgra(pixel, buf + 8, frameWidth, frameHeight, &scratch, &cropW, &cropH);
           if (!filled) {
             CVPixelBufferRelease(pixel);
             continue;
           }
-          if (isFull || isVideo)
+          if ([output[@"Preview"] boolValue]) {
+            pthread_mutex_lock(&state->lock);
+            if (state->session == session) preview_crop(state, cropW, cropH);
+            pthread_mutex_unlock(&state->lock);
+          }
+          if (nv12)
             CVBufferSetAttachment(pixel, kCVImageBufferYCbCrMatrixKey,
-                                  use709 ? kCVImageBufferYCbCrMatrix_ITU_R_709_2
-                                         : kCVImageBufferYCbCrMatrix_ITU_R_601_4,
+                                  kCVImageBufferYCbCrMatrix_ITU_R_601_4,
                                   kCVAttachmentMode_ShouldPropagate);
-          CVBufferSetAttachment(pixel, kCVImageBufferColorPrimariesKey,
-                                kCVImageBufferColorPrimaries_ITU_R_709_2,
-                                kCVAttachmentMode_ShouldPropagate);
-          CVBufferSetAttachment(pixel, kCVImageBufferTransferFunctionKey,
-                                kCVImageBufferTransferFunction_ITU_R_709_2,
-                                kCVAttachmentMode_ShouldPropagate);
+          bool aeStable = (sceneMeta.flags & SCENE_META_AE_STABLE) != 0;
+          bool aeLimits = (sceneMeta.flags & SCENE_META_AE_LIMITS_REACHED) != 0;
+          bool darkScene = (sceneMeta.flags & SCENE_META_DARK_SCENE) != 0;
+          CFDictionaryRef ptsDict = CMTimeCopyAsDictionary(pts, kCFAllocatorDefault);
+          NSMutableDictionary *metadata = [NSMutableDictionary dictionaryWithDictionary:@{
+            @"PortType" : (NSString *)port,
+            @"LuxLevel" : @(sceneMeta.lux),
+            @"NormalizedSNR" : @(sceneMeta.normalizedSnr),
+            @"NormalizedSNRQsum" : @(sceneMeta.normalizedSnr),
+            @"SNR" : @(sceneMeta.normalizedSnr),
+            @"ExposureTime" : @((double)sceneMeta.exposureTimeSec),
+            @"AGC" : @(sceneMeta.agc),
+            @"AEStable" : @(aeStable),
+            @"AELimitsReached" : @(aeLimits),
+            @"AEAverage" : @(darkScene ? 40 : 128),
+            @"AETarget" : @128
+          }];
+          if (ptsDict) {
+            metadata[@"OriginalPresentationTimeStamp"] = (id)ptsDict;
+            CFRelease(ptsDict);
+          }
           CVBufferSetAttachment(pixel, CFSTR("MetadataDictionary"),
-                                (CFTypeRef) @{@"PortType" : (NSString *)port,
-                                              @"ExposureTime" : @(1.0 / 60.0),
-                                              @"ISOSpeedRating" : @100,
-                                              @"LuxLevel" : @300,
-                                              @"Brightness" : @3.0,
-                                              @"AEAverage" : @128,
-                                              @"FocusPosition" : @128,
-                                              @"SNR" : @30.0,
-                                              @"NormalizedSNR" : @30.0},
+                                (CFTypeRef)metadata,
                                 kCVAttachmentMode_ShouldPropagate);
           emit(pixel, pts);
           if (output == outputs.firstObject)
@@ -993,11 +932,10 @@ static void pump(CFTypeRef stream, int fd, uint64_t session, CFStringRef port) {
     }
   }
   [outputs release];
+  free(scratch.bytes);
   free(buf);
-  free(sharpened);
   close(fd);
   int staleControl = -1;
-  bool restart = false;
   pthread_mutex_lock(&state->lock);
   if (state->session == session) {
     if (state->control) {
@@ -1005,39 +943,19 @@ static void pump(CFTypeRef stream, int fd, uint64_t session, CFStringRef port) {
       state->control = 0;
     }
     state->hasStillOutput = false;
-    restart = reshape;
-    if (restart) state->restartPending = true;
   }
   state->hasPumpThread = false;
   state->pumping = false;
   pthread_cond_broadcast(&state->done);
   pthread_mutex_unlock(&state->lock);
-  if (staleControl >= 0) {
-    stream_send_stats(staleControl, frames, (uint32_t)count, noBuffer);
-    close(staleControl);
-  }
+  if (staleControl >= 0) close(staleControl);
   fprintf(stderr, "camera-provider stopped after %d frames\n", count);
-  if (restart) {
-    // The old connection is gone and this pump is no longer marked as running. A fresh
-    // connection announces the required shape and rate before Android opens its new Camera2
-    // session, so no old-size frame can be delivered into the replacement output pool.
-    // Restart only the session that asked for it. A stop or a newer start after the cleanup
-    // above cancels the pending resize instead of reopening a stopped or replaced camera.
-    int err = start_stream_at(stream, session, true);
-    if (err) fprintf(stderr, "camera-provider output resize restart failed: %d\n", err);
-  }
   CFRelease(stream);
 }
-static int start_stream_at(CFTypeRef stream, uint64_t requiredSession, bool conditional) {
+static int start_stream(CFTypeRef stream) {
   struct StreamState *state = CMBaseObjectGetDerivedStorage(stream);
   pthread_mutex_lock(&state->lock);
-  if (conditional && state->session != requiredSession) {
-    pthread_mutex_unlock(&state->lock);
-    return 0;  // stopped or superseded while the old pump was being retired
-  }
-  if (conditional) state->restartPending = true;
   if (state->control) {
-    state->restartPending = false;
     pthread_mutex_unlock(&state->lock);
     return 0;
   }
@@ -1049,27 +967,17 @@ static int start_stream_at(CFTypeRef stream, uint64_t requiredSession, bool cond
   while (state->pumping)
     pthread_cond_wait(&state->done, &state->lock);
   if (state->control) {
-    state->restartPending = false;
     pthread_mutex_unlock(&state->lock);
     return 0;
   }
   bool hasStillOutput;
-  NSArray *startingOutputs = stream_outputs(state->properties, &hasStillOutput, true);
-  if (!startingOutputs.count) {
+  if (!stream_outputs(state->properties, &hasStillOutput, true).count) {
     pthread_mutex_unlock(&state->lock);
     return -12780;
   }
-  uint32_t width = 0, height = 0;
-  output_shape(startingOutputs, &width, &height);
-  int requestedFps = stream_requested_fps_locked(state);
-  if (!width || !height ||
-      (requestedFps > 30 && (uint64_t)width * height >= (uint64_t)3840 * 2160)) {
-    pthread_mutex_unlock(&state->lock);
-    return -12780;  // conditional restarts stay pending for the next compatible snapshot
-  }
   CFStringRef port = state->port;
   const char *device = state->device;
-  uint64_t expectedSession = conditional ? requiredSession : state->session;
+  uint64_t expectedSession = state->session;
   pthread_mutex_unlock(&state->lock);
 
   int fd = open(device, O_RDWR | O_CLOEXEC);
@@ -1100,30 +1008,16 @@ static int start_stream_at(CFTypeRef stream, uint64_t requiredSession, bool cond
     close(fd);
     return alreadyRunning ? 0 : -12780;
   }
-  // Properties may have changed while open() was blocked. Re-read the complete set,
-  // dimensions and rate together under the publication lock instead of pairing an old
-  // shape with a newer rate.
-  startingOutputs = stream_outputs(state->properties, &hasStillOutput, true);
-  output_shape(startingOutputs, &width, &height);
-  requestedFps = stream_requested_fps_locked(state);
-  if (!startingOutputs.count || !width || !height ||
-      (requestedFps > 30 && (uint64_t)width * height >= (uint64_t)3840 * 2160)) {
-    pthread_mutex_unlock(&state->lock);
-    close(control);
-    close(fd);
-    return -12780;  // conditional restart remains pending for restored properties
-  }
   uint64_t session = ++state->session;
   state->hasStillOutput = hasStillOutput;
-  state->control = control + 1;
+  start_controls(state, control);
   state->pumping = true;
   state->hasPumpThread = false;
-  state->shapeWidth = width;
-  state->shapeHeight = height;
-  state->rateBoundary = false;  // the replacement handshake carries the pending rate
-  state->restartPending = false;
-  stream_send_fps_locked(state);
-  stream_send_shape_locked(state, width, height);
+  if (state->torchFd && state->torchLevel > 0.0f) {
+    (void)torch_send_request(state->torchFd - 1, TORCH_REQUEST_ON, state->torchLevel);
+    state->torchConfirmedOn = false;
+    state->torchOnDeadlineNs = torch_now_ns() + 500000000ULL;
+  }
   CFRetain(stream);
   pthread_mutex_unlock(&state->lock);
   dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0),
@@ -1133,12 +1027,8 @@ static int start_stream_at(CFTypeRef stream, uint64_t requiredSession, bool cond
   return 0;
 }
 
-static int start_stream(CFTypeRef stream) {
-  return start_stream_at(stream, 0, false);
-}
-
 static void stream_dispose(CFTypeRef o) {
-  stop_stream(o);
+  invalidate_stream(o);
   struct StreamState *state = CMBaseObjectGetDerivedStorage(o);
   [state->properties release];
   state->properties = nil;
@@ -1169,7 +1059,7 @@ static const struct Base stream_base = {.version = 1,
                                         .copy = stream_copy,
                                         .finalize = stream_dispose,
                                         .set = set,
-                                        .invalidate = stop_stream};
+                                        .invalidate = invalidate_stream};
 static const struct Table stream_table = {NULL, &stream_base, &stream_methods};
 static int device_copy(CFTypeRef o, CFStringRef k, CFAllocatorRef a,
                        CFTypeRef *out) {
@@ -1213,14 +1103,12 @@ int ISPCaptureDeviceCreate(CFAllocatorRef alloc, CFTypeRef deviceID,
     if (!kind && [name isEqualToString:@"Back Camera"]) kind = 5;
     const char *path = kind == 5 ? "/dev/idroid-camera-stream"
                      : kind == 6 ? "/dev/idroid-camera-ultrawide-stream"
-                     : kind == 7 ? "/dev/idroid-camera-front-stream"
-                     : kind == 9 ? "/dev/idroid-camera-telephoto-stream" : NULL;
+                     : kind == 7 ? "/dev/idroid-camera-front-stream" : NULL;
     if (!path) continue;
     BOOL front = kind == 7;
     NSString *port = device[@"iDroidPortType"];
     if (![port isKindOfClass:[NSString class]])
-      port = front ? @"PortTypeFront" : kind == 6 ? @"PortTypeBackSuperWide"
-           : kind == 9 ? @"PortTypeBackTelephoto" : @"PortTypeBack";
+      port = front ? @"PortTypeFront" : kind == 6 ? @"PortTypeBackSuperWide" : @"PortTypeBack";
     NSDictionary *formats = device[@"MultiStream"][@"FigCaptureStreamFormats"];
     // Prepared profiles have one physical stream format per wide-angle lens.
     NSDictionary *format = formats.count == 1 ? [formats allValues].firstObject : nil;
@@ -1234,15 +1122,13 @@ int ISPCaptureDeviceCreate(CFAllocatorRef alloc, CFTypeRef deviceID,
     state->lockInit = true;
     state->width = [format[@"SensorWidth"] intValue];
     state->height = [format[@"SensorHeight"] intValue];
-    state->maxFrameRate = [format[@"MaxFrameRate"] intValue];
-    if (state->maxFrameRate != 60) state->maxFrameRate = 30;
-    state->sensorID = [format[@"SensorID"] intValue];
     state->front = front;
-    state->hasAutoFocus = [device[@"hasAutoFocus"] boolValue];
     state->device = path;
     state->port = CFRetain((CFStringRef)port);
     state->unique = CFRetain((CFStringRef)name);
     state->properties = [device[@"iDroidLensProperties"] mutableCopy];
+    state->sceneMeta = (struct SceneMeta){
+        SCENE_META_AE_STABLE, 400, 32.0f, 1.0f / 100.0f, 256};
     [streams addObject:(id)stream];
     CFRelease(stream);
   }
@@ -1252,4 +1138,8 @@ int ISPCaptureDeviceCreate(CFAllocatorRef alloc, CFTypeRef deviceID,
     *(CFArrayRef *)CMBaseObjectGetDerivedStorage(*out) = CFArrayCreateCopy(alloc, (CFArrayRef)streams);
   fprintf(stderr, "camera-provider create %d\n", err);
   return err;
+}
+
+__attribute__((constructor)) static void registerCameraEncoder(void) {
+  registerVideoEncoder(kCMVideoCodecType_H264, nil);
 }

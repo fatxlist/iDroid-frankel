@@ -9,82 +9,125 @@ set -e
 cd "$(dirname "$0")/.."
 # The shell tools test needs no cross build: it runs here, on the host.
 sh tests/host/triagelogtest.sh
-# fwprep's preferences handling needs Go; skipped where it is not installed.
-sh tests/host/fwpreptest.sh
 
 # Keep these lists one test per line so concurrent PRs adding host tests do not
 # collide on a single line. PREBUILT_TESTS is sorted; HOST_TESTS preserves the
 # original execution order, and locktest stays last at run time because callers
-# check its final "done" line (and local mode execs it).
+# check its final "done" line.
 PREBUILT_TESTS="
+  bluetoothaudiotest
+  bluetoothtest
+  bsdlocktest
+  bsdproctest
   credtest
+  darwintest
+  deviceidtest
+  displaygeometrytest
+  displayreleasetest
   gpuperftest
   iokittest
-  jpegtest
+  isacompattest
   keventdeletetest
   keventservicetest
+  keygrabtest
   locktest
+  objectlisttest
   pathtest
-  scalertest
+  proclifecycle
   procsignaltest
+  procstatparsetest
+  rcpc2test
+  scalertest
+  scalertransfertest
   semtest
+  sysvsemtest
   stattest
+  surfaceexittest
   threadinfotest
   torchtest
-  tsdtest
+  vulkanadapttest
+  vulkanshimtest
   waittest
 "
 
 HOST_TESTS="
   machotest
   loaderheadertest
-  stacklayouttest
-  methodreplytest
-  knownfiletest
   pathtest
   credtest
+  darwintest
   proccredtest
   fdtest
+  proclifecycle
   procsignaltest
   waittest
   rlimittest
   socktest
   netiftest
   stattest
+  bsdproctest
+  procstatparsetest
   xattrtest
+  pkgspawntest
   bundletest
+  bluetoothtest
+  bluetoothaudiotest
+  audiolinktest
   torchtest
   wifitest
   fileporttest
   sensorstest
+  batterytest
+  cellulartest
   msgtest
   psettest
   memobjtest
+  memobjsparsetest
+  memobjsnapshotpintest
+  memobjsharedsnapshottest
+  identitytest
+  deviceidtest
   iokittest
-  jpegtest
   scalertest
   signtest
+  sigpendingtest
   semtest
+  sysvsemtest
   codesigntest
   vmforktest
+  knownfiletest
+  sigwaittest
   sysctltest
   framehinttest
-  framepacetest
   gpulocktest
+  frametracetest
+  framepacetest
+  swapimagestest
   peerwatchtest
+  objectlisttest
   keventidletest
+  signalkevtest
   keventdeletetest
   keventservicetest
+  vulkanadapttest
+  vulkanshimtest
   gpuperftest
   cputopotest
   iosurfacetest
-  kerneliotest
+  surfaceexittest
+  avcseektest
+  avctest
+  bsdlocktest
+  carplaytouchtest
+  videosurfacetest
   plainformtest
+  isacompattest
+  rcpc2test
   panelreadtest
   displaysockettest
   regiontest
-  acmtest
   akstest
+  acmtest
   commpagetest
   aiotest
   shareabletest
@@ -92,16 +135,33 @@ HOST_TESTS="
   tsdtest
   pacgatest
   shmtest
+  lockreusetest
   inocachetest
   procpathtest
   fchmodexttest
+  semopentest
   displayrefreshtest
+  displaygatetest
+  displayeventstest
+  displaygeometrytest
+  displayreleasetest
+  keygrabtest
+  scalertransfertest
+  clipboardrestoretest
   coalitionpolicytest
   systemeventtest
-  clipboardrestoretest
-  displaygatetest
-  qostest
+  diskimagetest
+  dirstatstest
+  methodreplytest
+  mmaptailtest
   workqueue_pending
+  sandboxtest
+  owncontainertest
+  keventactivetest
+  fseventsidtest
+  vmfixedclaimtest
+  qosnicetest
+  stacklayouttest
 "
 
 have_prebuilt_tests() {
@@ -127,7 +187,8 @@ push_host_tests() {
 }
 
 export ANDROID_SERIAL="${ANDROID_SERIAL:-emulator-5554}"
-NDK="${ANDROID_NDK:-$HOME/dev/env/android-sdk/ndk/29.0.14206865}"
+SDK="${ANDROID_HOME:-$HOME/dev/env/android-sdk}"
+NDK="${ANDROID_NDK:-$SDK/ndk/29.0.14206865}"
 CXX="$(ls -d "$NDK"/toolchains/llvm/prebuilt/*/bin 2>/dev/null | head -1)/clang++"
 TARGET="${IDROID_TARGET:-shell}"
 case "$TARGET" in
@@ -161,9 +222,9 @@ if [ -x "$CXX" ]; then
   # Compile each shared kernel source once in parallel, then build all host tests in parallel.
   # --gc-sections: each test calls into the kernel's own files and drops what it does not use.
   KFLAGS="--target=aarch64-linux-android33 -std=gnu++20 -O2 -fno-exceptions -fno-rtti -ffunction-sections -fdata-sections -pthread"
-  for k in bsd_aio bsd_fd bsd_fs bsd_lock bsd_net commpage counter cred darwin fairplay fileport hostlink \
-           iokit iosurface ipc kevent log memobj mig path proc rlimit scaler sem sensors shm signals \
-           torch vm wifi; do
+  for k in bsd_aio bsd_fd bsd_fs bsd_lock bsd_net bsd_proc cellular commpage counter cred darwin device_id diskimage fileport hostlink \
+           identity iokit iosurface ipc kevent log memobj mig path proc rlimit sandbox scaler sem sensors shm signals \
+           sysv_sem torch vm wifi; do
     # shellcheck disable=SC2086
     spawn "$CXX" $KFLAGS -c "kernel/$k.cpp" -o "$OBJ/$k.o"
   done
@@ -174,74 +235,129 @@ if [ -x "$CXX" ]; then
     spawn "$CXX" $KFLAGS -static -Wl,--gc-sections "$@" -o "build/host/$out"
   }
   link_test locktest       tests/host/locktest.cpp "$OBJ/commpage.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/bsd_lock.o" "$OBJ/proc.o" "$OBJ/darwin.o"
+  link_test bsdlocktest    tests/host/bsdlocktest.cpp "$OBJ/bsd_lock.o" "$OBJ/darwin.o"
+  link_test proclifecycle  -Wl,--wrap=waitid -Wl,--wrap=waitpid -Wl,--wrap=wait4 tests/host/proclifecycle.cpp "$OBJ/fileport.o" "$OBJ/kevent.o" "$OBJ/commpage.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/darwin.o" "$OBJ/log.o" "$OBJ/sysv_sem.o"
   link_test procsignaltest -Wl,--wrap=kill tests/host/procsignaltest.cpp "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/darwin.o" "$OBJ/log.o"
+  link_test lockreusetest  tests/host/lockreusetest.cpp "$OBJ/counter.o"
   link_test waittest       tests/host/waittest.cpp "$OBJ/shm.o" "$OBJ/counter.o"
   link_test rlimittest     tests/host/rlimittest.cpp "$OBJ/rlimit.o"
   link_test semtest        tests/host/semtest.cpp "$OBJ/sem.o" "$OBJ/shm.o"
+  link_test sysvsemtest    tests/host/sysvsemtest.cpp "$OBJ/sysv_sem.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/darwin.o"
+  link_test bsdproctest    tests/host/bsdproctest.cpp "$OBJ/bsd_proc.o"
+  link_test procstatparsetest tests/host/procstatparsetest.cpp
   link_test pathtest       tests/host/pathtest.cpp "$OBJ/path.o" "$OBJ/darwin.o"
   link_test credtest       tests/host/credtest.cpp "$OBJ/cred.o"
+  link_test darwintest     tests/host/darwintest.cpp "$OBJ/darwin.o"
+  link_test bluetoothtest  tests/host/bluetoothtest.cpp kernel/bluetooth.cpp
+  link_test bluetoothaudiotest -Wl,-z,separate-code tests/host/bluetoothaudiotest.cpp kernel/bluetooth_audio.cpp \
+    "$OBJ/fileport.o" "$OBJ/ipc.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/darwin.o" "$OBJ/log.o"
   link_test proccredtest   -Wl,--wrap=_ZN6idroid4cred7set_idsERNS0_3IdsENS0_5WhichEjjb \
                           -Wl,--wrap=_ZN6idroid3shm4Lock4lockEv \
                           tests/host/proccredtest.cpp "$OBJ/proc.o" "$OBJ/cred.o" "$OBJ/shm.o" "$OBJ/counter.o"
   link_test fdtest         tests/host/fdtest.cpp "$OBJ/bsd_fd.o" "$OBJ/darwin.o" "$OBJ/path.o"
-  link_test socktest       tests/host/socktest.cpp "$OBJ/bsd_net.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/darwin.o"
-  link_test netiftest      tests/host/netiftest.cpp kernel/bsd_if.cpp "$OBJ/darwin.o"
+  link_test socktest       -Wl,--wrap=unlink,--wrap=fopen,--wrap=sendmsg,--wrap=getifaddrs,--wrap=setsockopt tests/host/socktest.cpp "$OBJ/bsd_net.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/darwin.o"
+  link_test netiftest      tests/host/netiftest.cpp kernel/bsd_if.cpp "$OBJ/device_id.o" "$OBJ/darwin.o"
   link_test stattest       tests/host/stattest.cpp "$OBJ/darwin.o" "$OBJ/path.o"
   link_test xattrtest      tests/host/xattrtest.cpp "$OBJ/darwin.o" "$OBJ/path.o"
+  link_test pkgspawntest  tests/host/pkgspawntest.cpp
   link_test bundletest     tests/host/bundletest.cpp "$OBJ/darwin.o" "$OBJ/path.o" "$OBJ/log.o"
   link_test fileporttest   -Wl,-z,separate-code tests/host/fileporttest.cpp "$OBJ/fileport.o" "$OBJ/ipc.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/log.o"
+  link_test audiolinktest  tests/host/audiolinktest.cpp "$OBJ/hostlink.o"
   link_test torchtest      -Wl,-z,separate-code tests/host/torchtest.cpp "$OBJ/torch.o" "$OBJ/hostlink.o" "$OBJ/shm.o" "$OBJ/counter.o"
   link_test wifitest       -Wl,-z,separate-code tests/host/wifitest.cpp "$OBJ/wifi.o" "$OBJ/hostlink.o" "$OBJ/shm.o" "$OBJ/counter.o"
   link_test sensorstest    tests/host/sensorstest.cpp "$OBJ/sensors.o" "$OBJ/shm.o" "$OBJ/counter.o"
+  link_test batterytest    tests/host/batterytest.cpp kernel/battery.cpp "$OBJ/shm.o" "$OBJ/counter.o"
+  link_test cellulartest   tests/host/cellulartest.cpp "$OBJ/cellular.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/log.o"
   link_test machotest      tests/host/machotest.cpp
   link_test loaderheadertest tests/host/loaderheadertest.cpp
-  link_test stacklayouttest tests/host/stacklayouttest.cpp
-  link_test methodreplytest tests/host/methodreplytest.cpp
-  link_test knownfiletest tests/host/knownfiletest.cpp
   link_test msgtest        tests/host/msgtest.cpp "$OBJ/ipc.o" "$OBJ/shm.o" "$OBJ/counter.o"
   link_test psettest       tests/host/psettest.cpp "$OBJ/ipc.o" "$OBJ/shm.o" "$OBJ/counter.o"
-  link_test memobjtest     tests/host/memobjtest.cpp "$OBJ/memobj.o" "$OBJ/shm.o" "$OBJ/counter.o"
-  link_test iokittest      tests/host/iokittest.cpp "$OBJ/iokit.o" "$OBJ/fairplay.o" "$OBJ/path.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/log.o"
-  link_test jpegtest       tests/host/jpegtest.cpp kernel/jpeg.cpp
+  link_test memobjtest     -DIDROID_MEMOBJ_REAL_VM -Wl,--wrap=mmap,--wrap=fallocate tests/host/memobjtest.cpp "$OBJ/memobj.o" "$OBJ/vm.o" "$OBJ/shm.o" "$OBJ/counter.o"
+  link_test memobjsparsetest tests/host/memobjsparsetest.cpp "$OBJ/shm.o" "$OBJ/counter.o"
+  link_test memobjsnapshotpintest tests/host/memobjsnapshotpintest.cpp "$OBJ/shm.o" "$OBJ/counter.o"
+  link_test memobjsharedsnapshottest tests/host/memobjsharedsnapshottest.cpp "$OBJ/shm.o" "$OBJ/counter.o"
+  link_test identitytest   tests/host/identitytest.cpp "$OBJ/identity.o" "$OBJ/path.o" "$OBJ/darwin.o"
+  link_test deviceidtest   tests/host/deviceidtest.cpp "$OBJ/device_id.o" "$OBJ/path.o" "$OBJ/darwin.o"
+  link_test iokittest      tests/host/iokittest.cpp "$OBJ/iokit.o" "$OBJ/device_id.o" "$OBJ/path.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/log.o"
   link_test scalertest     tests/host/scalertest.cpp "$OBJ/scaler.o" "$OBJ/log.o"
   link_test signtest       tests/host/signtest.cpp
+  link_test sigpendingtest tests/host/sigpendingtest.cpp
   link_test codesigntest   tests/host/codesigntest.cpp
-  link_test sysctltest     tests/host/sysctltest.cpp
+  link_test knownfiletest tests/host/knownfiletest.cpp
+  link_test sigwaittest    tests/host/sigwaittest.cpp
+  link_test sysctltest     tests/host/sysctltest.cpp kernel/entry.S
   link_test framehinttest  tests/host/framehinttest.cpp -ldl
-  link_test framepacetest  tests/host/framepacetest.cpp
   link_test gpulocktest    tests/host/gpulocktest.cpp kernel/gpu.cpp
+  link_test frametracetest tests/host/frametracetest.cpp
+  link_test framepacetest  tests/host/framepacetest.cpp
+  link_test swapimagestest tests/host/swapimagestest.cpp
   link_test peerwatchtest  tests/host/peerwatchtest.cpp
+  link_test objectlisttest tests/host/objectlisttest.cpp
   link_test tsdtest        tests/host/tsdtest.cpp
   link_test pacgatest      tests/host/pacgatest.cpp kernel/pacga.cpp
   link_test keventidletest tests/host/keventidletest.cpp "$OBJ/kevent.o" "$OBJ/commpage.o" "$OBJ/counter.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/log.o"
+  link_test signalkevtest tests/host/signalkevtest.cpp "$OBJ/kevent.o" "$OBJ/commpage.o" "$OBJ/counter.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/log.o"
   link_test keventdeletetest tests/host/keventdeletetest.cpp
   link_test keventservicetest tests/host/keventservicetest.cpp "$OBJ/kevent.o"
+  spawn "$(dirname "$CXX")/clang" --target=aarch64-linux-android33 -std=gnu11 -O2 -static \
+    tests/host/vulkanadapttest.c -o build/host/vulkanadapttest
+  spawn "$(dirname "$CXX")/clang" --target=aarch64-linux-android33 -std=gnu11 -O2 -static \
+    tests/host/vulkanshimtest.c -o build/host/vulkanshimtest
   link_test gpuperftest    tests/host/gpuperftest.cpp
   link_test cputopotest    tests/host/cputopotest.cpp
   link_test iosurfacetest  tests/host/iosurfacetest.cpp "$OBJ/iosurface.o"
-  link_test kerneliotest   tests/host/kerneliotest.cpp
+  link_test surfaceexittest -Wl,--wrap=waitid -Wl,--wrap=waitpid -Wl,--wrap=wait4 tests/host/surfaceexittest.cpp "$OBJ/iosurface.o" "$OBJ/fileport.o" "$OBJ/kevent.o" "$OBJ/commpage.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/darwin.o" "$OBJ/log.o" "$OBJ/sysv_sem.o"
+  link_test avcseektest     tests/host/avcseektest.cpp
+  link_test avctest         tests/host/avctest.cpp
+  link_test carplaytouchtest tests/host/carplaytouchtest.cpp
+  link_test videosurfacetest tests/host/videosurfacetest.cpp kernel/bsd.cpp "$OBJ/log.o"
   link_test plainformtest  tests/host/plainformtest.cpp
+  link_test isacompattest  -Wl,--wrap=getauxval tests/host/isacompattest.cpp kernel/isa_compat.cpp kernel/entry.S kernel/pacga.cpp
+  link_test rcpc2test      -Wl,--wrap=getauxval tests/host/rcpc2test.cpp kernel/isa_compat.cpp kernel/entry.S kernel/pacga.cpp
   link_test panelreadtest  tests/host/panelreadtest.cpp
   link_test displaysockettest tests/host/displaysockettest.cpp
   link_test regiontest     tests/host/regiontest.cpp
-  link_test acmtest        tests/host/acmtest.cpp
   link_test akstest        tests/host/akstest.cpp
+  link_test acmtest        tests/host/acmtest.cpp
   link_test commpagetest   tests/host/commpagetest.cpp "$OBJ/commpage.o" "$OBJ/counter.o"
   link_test aiotest        tests/host/aiotest.cpp "$OBJ/bsd_aio.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/darwin.o"
   link_test shareabletest  tests/host/shareabletest.cpp "$OBJ/vm.o" "$OBJ/shm.o" "$OBJ/counter.o"
   link_test vmforktest     tests/host/vmforktest.cpp "$OBJ/vm.o" "$OBJ/shm.o" "$OBJ/counter.o"
+  link_test vmfixedclaimtest tests/host/vmfixedclaimtest.cpp "$OBJ/vm.o" "$OBJ/shm.o" "$OBJ/counter.o"
   link_test threadinfotest tests/host/threadinfotest.cpp "$OBJ/mig.o" "$OBJ/signals.o"
   link_test shmtest        tests/host/shmtest.cpp "$OBJ/shm.o" "$OBJ/counter.o"
-  link_test inocachetest   tests/host/inocachetest.cpp "$OBJ/bsd_fs.o" "$OBJ/path.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/counter.o"
+  link_test inocachetest   -Wl,--wrap=setxattr -Wl,--wrap=getxattr tests/host/inocachetest.cpp "$OBJ/bsd_fs.o" "$OBJ/path.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/counter.o"
   link_test procpathtest   tests/host/procpathtest.cpp "$OBJ/proc.o" "$OBJ/path.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/commpage.o"
   link_test fchmodexttest  tests/host/fchmodexttest.cpp "$OBJ/bsd_fs.o" "$OBJ/path.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/proc.o" "$OBJ/cred.o" "$OBJ/commpage.o"
+  link_test semopentest    tests/host/semopentest.cpp "$OBJ/bsd_fs.o" "$OBJ/path.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/proc.o" "$OBJ/cred.o" "$OBJ/commpage.o"
   link_test displayrefreshtest tests/host/displayrefreshtest.cpp
+  link_test displaygatetest tests/host/displaygatetest.cpp
+  link_test displayeventstest tests/host/displayeventstest.cpp
+  # The app's display code, included whole; section GC drops its JNI entry points, and the
+  # release test counts worker starts through a wrapped pthread_create.
+  spawn "$(dirname "$CXX")/clang" --target=aarch64-linux-android33 -std=gnu11 -O2 -static \
+    -ffunction-sections -fdata-sections -Wl,--gc-sections \
+    tests/host/displaygeometrytest.c -o build/host/displaygeometrytest
+  spawn "$(dirname "$CXX")/clang" --target=aarch64-linux-android33 -std=gnu11 -O2 -static \
+    -ffunction-sections -fdata-sections -Wl,--gc-sections,--wrap=pthread_create \
+    tests/host/displayreleasetest.c -o build/host/displayreleasetest
+  spawn "$(dirname "$CXX")/clang" --target=aarch64-linux-android33 -std=gnu11 -O2 -static \
+    tests/host/keygrabtest.c -o build/host/keygrabtest
+  link_test scalertransfertest tests/host/scalertransfertest.cpp "$OBJ/scaler.o"
+  link_test clipboardrestoretest tests/host/clipboardrestoretest.cpp
   link_test coalitionpolicytest tests/host/coalitionpolicytest.cpp "$OBJ/proc.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/commpage.o"
   link_test systemeventtest tests/host/systemeventtest.cpp
-  link_test clipboardrestoretest tests/host/clipboardrestoretest.cpp
-  link_test displaygatetest tests/host/displaygatetest.cpp
-  link_test qostest        tests/host/qostest.cpp
+  link_test diskimagetest  -Wl,--wrap=opendir tests/host/diskimagetest.cpp "$OBJ/diskimage.o" "$OBJ/bsd_fs.o" "$OBJ/sandbox.o" "$OBJ/identity.o" "$OBJ/path.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/proc.o" "$OBJ/cred.o" "$OBJ/commpage.o"
+  link_test dirstatstest   tests/host/dirstatstest.cpp "$OBJ/bsd_fs.o" "$OBJ/sandbox.o" "$OBJ/identity.o" "$OBJ/path.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/proc.o" "$OBJ/cred.o" "$OBJ/commpage.o"
+  link_test methodreplytest tests/host/methodreplytest.cpp
+  link_test mmaptailtest tests/host/mmaptailtest.cpp
   link_test workqueue_pending tests/host/workqueue_pending.cpp
+  link_test sandboxtest    tests/host/sandboxtest.cpp
+  link_test owncontainertest tests/host/owncontainertest.cpp "$OBJ/bsd_fs.o" "$OBJ/sandbox.o" "$OBJ/path.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/proc.o" "$OBJ/cred.o" "$OBJ/commpage.o"
+  link_test keventactivetest tests/host/keventactivetest.cpp
+  link_test fseventsidtest tests/host/fseventsidtest.cpp
+  link_test qosnicetest    tests/host/qosnicetest.cpp
+  link_test stacklayouttest tests/host/stacklayouttest.cpp
   wait_pool
   rm -rf "$OBJ"
 elif [ "$1" = build ] || [ "$TARGET" != local ]; then
@@ -271,12 +387,18 @@ fi
 # socktest needs nothing of Android either.
 if [ "$TARGET" = local ] && [ ! -x build/host/socktest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
-    tests/host/socktest.cpp kernel/bsd_net.cpp kernel/shm.cpp kernel/counter.cpp kernel/darwin.cpp -o build/host/socktest
+    -Wl,--wrap=unlink,--wrap=fopen,--wrap=sendmsg,--wrap=getifaddrs,--wrap=setsockopt tests/host/socktest.cpp kernel/bsd_net.cpp kernel/shm.cpp kernel/counter.cpp kernel/darwin.cpp -o build/host/socktest
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/memobjsparsetest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
+    -ffunction-sections -fdata-sections -Wl,--gc-sections \
+    tests/host/memobjsparsetest.cpp kernel/shm.cpp kernel/counter.cpp -o build/host/memobjsparsetest
 fi
 # The route serializer uses the arm64 trap headers; run it with the native host tests.
 if [ "$TARGET" = local ] && [ ! -x build/host/netiftest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
-    tests/host/netiftest.cpp kernel/bsd_if.cpp kernel/darwin.cpp -o build/host/netiftest
+    -ffunction-sections -fdata-sections -Wl,--gc-sections \
+    tests/host/netiftest.cpp kernel/bsd_if.cpp kernel/device_id.cpp kernel/darwin.cpp -o build/host/netiftest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/fileporttest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
@@ -288,21 +410,6 @@ if [ "$TARGET" = local ] && [ ! -x build/host/loaderheadertest ]; then
     -ffunction-sections -fdata-sections -Wl,--gc-sections \
     tests/host/loaderheadertest.cpp -o build/host/loaderheadertest
 fi
-if [ "$TARGET" = local ] && [ ! -x build/host/stacklayouttest ]; then
-  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
-    -ffunction-sections -fdata-sections -Wl,--gc-sections \
-    tests/host/stacklayouttest.cpp -o build/host/stacklayouttest
-fi
-if [ "$TARGET" = local ] && [ ! -x build/host/methodreplytest ]; then
-  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
-    -ffunction-sections -fdata-sections -Wl,--gc-sections \
-    tests/host/methodreplytest.cpp -o build/host/methodreplytest
-fi
-if [ "$TARGET" = local ] && [ ! -x build/host/knownfiletest ]; then
-  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
-    -ffunction-sections -fdata-sections -Wl,--gc-sections \
-    tests/host/knownfiletest.cpp -o build/host/knownfiletest
-fi
 if [ "$TARGET" = local ] && [ ! -x build/host/machotest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
     tests/host/machotest.cpp -o build/host/machotest
@@ -310,6 +417,10 @@ fi
 if [ "$TARGET" = local ] && [ ! -x build/host/xattrtest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
     tests/host/xattrtest.cpp kernel/darwin.cpp kernel/path.cpp -o build/host/xattrtest
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/pkgspawntest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
+    tests/host/pkgspawntest.cpp -o build/host/pkgspawntest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/bundletest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
@@ -335,31 +446,80 @@ if [ "$TARGET" = local ] && [ ! -x build/host/sensorstest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
     tests/host/sensorstest.cpp kernel/sensors.cpp kernel/shm.cpp kernel/counter.cpp -o build/host/sensorstest
 fi
+if [ "$TARGET" = local ] && [ ! -x build/host/batterytest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
+    tests/host/batterytest.cpp kernel/battery.cpp kernel/shm.cpp kernel/counter.cpp -o build/host/batterytest
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/cellulartest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
+    tests/host/cellulartest.cpp kernel/cellular.cpp kernel/shm.cpp kernel/counter.cpp kernel/log.cpp -o build/host/cellulartest
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/memobjsnapshotpintest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
+    -ffunction-sections -fdata-sections -Wl,--gc-sections \
+    tests/host/memobjsnapshotpintest.cpp kernel/shm.cpp kernel/counter.cpp -o build/host/memobjsnapshotpintest
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/memobjsharedsnapshottest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
+    -ffunction-sections -fdata-sections -Wl,--gc-sections \
+    tests/host/memobjsharedsnapshottest.cpp kernel/shm.cpp kernel/counter.cpp -o build/host/memobjsharedsnapshottest
+fi
 if [ "$TARGET" = local ] && [ ! -x build/host/memobjtest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
     -ffunction-sections -fdata-sections -Wl,--gc-sections \
-    tests/host/memobjtest.cpp kernel/memobj.cpp kernel/shm.cpp kernel/counter.cpp -o build/host/memobjtest
+    -DIDROID_MEMOBJ_REAL_VM -Wl,--wrap=mmap,--wrap=fallocate tests/host/memobjtest.cpp kernel/memobj.cpp kernel/vm.cpp kernel/shm.cpp kernel/counter.cpp -o build/host/memobjtest
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/identitytest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
+    -ffunction-sections -fdata-sections -Wl,--gc-sections \
+    tests/host/identitytest.cpp kernel/identity.cpp kernel/path.cpp kernel/darwin.cpp -o build/host/identitytest
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/deviceidtest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
+    -ffunction-sections -fdata-sections -Wl,--gc-sections \
+    tests/host/deviceidtest.cpp kernel/device_id.cpp kernel/path.cpp kernel/darwin.cpp -o build/host/deviceidtest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/signtest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
     tests/host/signtest.cpp -o build/host/signtest
 fi
+if [ "$TARGET" = local ] && [ ! -x build/host/sigpendingtest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
+    tests/host/sigpendingtest.cpp -o build/host/sigpendingtest
+fi
 if [ "$TARGET" = local ] && [ ! -x build/host/codesigntest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
     tests/host/codesigntest.cpp -o build/host/codesigntest
 fi
+if [ "$TARGET" = local ] && [ ! -x build/host/knownfiletest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
+    -ffunction-sections -fdata-sections -Wl,--gc-sections \
+    tests/host/knownfiletest.cpp -o build/host/knownfiletest
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/sigwaittest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
+    tests/host/sigwaittest.cpp -o build/host/sigwaittest
+fi
 if [ "$TARGET" = local ] && [ ! -x build/host/sysctltest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
     -ffunction-sections -fdata-sections -Wl,--gc-sections \
-    tests/host/sysctltest.cpp -o build/host/sysctltest
+    tests/host/sysctltest.cpp kernel/entry.S -o build/host/sysctltest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/framehinttest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
     tests/host/framehinttest.cpp -o build/host/framehinttest
 fi
+if [ "$TARGET" = local ] && [ ! -x build/host/frametracetest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
+    tests/host/frametracetest.cpp -o build/host/frametracetest
+fi
 if [ "$TARGET" = local ] && [ ! -x build/host/framepacetest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
     tests/host/framepacetest.cpp -o build/host/framepacetest
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/swapimagestest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
+    tests/host/swapimagestest.cpp -o build/host/swapimagestest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/peerwatchtest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
@@ -376,6 +536,12 @@ if [ "$TARGET" = local ] && [ ! -x build/host/keventidletest ]; then
     tests/host/keventidletest.cpp kernel/kevent.cpp kernel/commpage.cpp kernel/counter.cpp kernel/darwin.cpp kernel/shm.cpp kernel/log.cpp \
     -o build/host/keventidletest
 fi
+if [ "$TARGET" = local ] && [ ! -x build/host/signalkevtest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
+    -ffunction-sections -fdata-sections -Wl,--gc-sections \
+    tests/host/signalkevtest.cpp kernel/kevent.cpp kernel/commpage.cpp kernel/counter.cpp kernel/darwin.cpp kernel/shm.cpp kernel/log.cpp \
+    -o build/host/signalkevtest
+fi
 if [ "$TARGET" = local ] && [ ! -x build/host/gpuperftest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
     tests/host/gpuperftest.cpp -o build/host/gpuperftest
@@ -388,9 +554,23 @@ if [ "$TARGET" = local ] && [ ! -x build/host/iosurfacetest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
     tests/host/iosurfacetest.cpp kernel/iosurface.cpp -o build/host/iosurfacetest
 fi
-if [ "$TARGET" = local ] && [ ! -x build/host/kerneliotest ]; then
+if [ "$TARGET" = local ] && [ ! -x build/host/avcseektest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
+    -ffunction-sections -fdata-sections -Wl,--gc-sections \
+    tests/host/avcseektest.cpp -o build/host/avcseektest
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/avctest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
-    tests/host/kerneliotest.cpp -o build/host/kerneliotest
+    tests/host/avctest.cpp -o build/host/avctest
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/carplaytouchtest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
+    tests/host/carplaytouchtest.cpp -o build/host/carplaytouchtest
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/videosurfacetest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
+    -ffunction-sections -fdata-sections -Wl,--gc-sections \
+    tests/host/videosurfacetest.cpp kernel/bsd.cpp kernel/log.cpp -o build/host/videosurfacetest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/plainformtest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
@@ -408,13 +588,18 @@ if [ "$TARGET" = local ] && [ ! -x build/host/regiontest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
     tests/host/regiontest.cpp -o build/host/regiontest
 fi
+if [ "$TARGET" = local ] && [ ! -x build/host/akstest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
+    tests/host/akstest.cpp -o build/host/akstest
+fi
 if [ "$TARGET" = local ] && [ ! -x build/host/acmtest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
     tests/host/acmtest.cpp -o build/host/acmtest
 fi
-if [ "$TARGET" = local ] && [ ! -x build/host/akstest ]; then
-  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
-    tests/host/akstest.cpp -o build/host/akstest
+if [ "$TARGET" = local ] && [ ! -x build/host/audiolinktest ]; then
+    "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
+      -ffunction-sections -fdata-sections -Wl,--gc-sections \
+      tests/host/audiolinktest.cpp kernel/hostlink.cpp -o build/host/audiolinktest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/wifitest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
@@ -440,9 +625,18 @@ if [ "$TARGET" = local ] && [ ! -x build/host/vmforktest ]; then
     -ffunction-sections -fdata-sections -Wl,--gc-sections \
     tests/host/vmforktest.cpp kernel/vm.cpp kernel/shm.cpp kernel/counter.cpp -o build/host/vmforktest
 fi
+if [ "$TARGET" = local ] && [ ! -x build/host/vmfixedclaimtest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
+    -ffunction-sections -fdata-sections -Wl,--gc-sections \
+    tests/host/vmfixedclaimtest.cpp kernel/vm.cpp kernel/shm.cpp kernel/counter.cpp -o build/host/vmfixedclaimtest
+fi
 if [ "$TARGET" = local ] && [ ! -x build/host/shmtest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
     tests/host/shmtest.cpp kernel/shm.cpp kernel/counter.cpp -o build/host/shmtest
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/lockreusetest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
+    tests/host/lockreusetest.cpp kernel/counter.cpp -o build/host/lockreusetest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/keventdeletetest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -static -pthread \
@@ -459,7 +653,7 @@ if [ "$TARGET" = local ] && [ ! -x build/host/inocachetest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
     -ffunction-sections -fdata-sections -Wl,--gc-sections \
     tests/host/inocachetest.cpp kernel/bsd_fs.cpp kernel/path.cpp kernel/darwin.cpp kernel/shm.cpp kernel/counter.cpp \
-    -o build/host/inocachetest
+    -Wl,--wrap=setxattr -Wl,--wrap=getxattr -o build/host/inocachetest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/procpathtest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
@@ -474,9 +668,28 @@ if [ "$TARGET" = local ] && [ ! -x build/host/fchmodexttest ]; then
     kernel/shm.cpp kernel/counter.cpp kernel/proc.cpp kernel/cred.cpp kernel/commpage.cpp \
     -o build/host/fchmodexttest
 fi
+if [ "$TARGET" = local ] && [ ! -x build/host/semopentest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
+    -ffunction-sections -fdata-sections -Wl,--gc-sections \
+    tests/host/semopentest.cpp kernel/bsd_fs.cpp kernel/path.cpp kernel/darwin.cpp \
+    kernel/shm.cpp kernel/counter.cpp kernel/proc.cpp kernel/cred.cpp kernel/commpage.cpp \
+    -o build/host/semopentest
+fi
 if [ "$TARGET" = local ] && [ ! -x build/host/displayrefreshtest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
     tests/host/displayrefreshtest.cpp -o build/host/displayrefreshtest
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/displaygatetest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
+    tests/host/displaygatetest.cpp -o build/host/displaygatetest
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/displayeventstest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
+    tests/host/displayeventstest.cpp -o build/host/displayeventstest
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/clipboardrestoretest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
+    tests/host/clipboardrestoretest.cpp -o build/host/clipboardrestoretest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/coalitionpolicytest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
@@ -489,38 +702,89 @@ if [ "$TARGET" = local ] && [ ! -x build/host/systemeventtest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
     tests/host/systemeventtest.cpp -o build/host/systemeventtest
 fi
-if [ "$TARGET" = local ] && [ ! -x build/host/clipboardrestoretest ]; then
-  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
-    tests/host/clipboardrestoretest.cpp -o build/host/clipboardrestoretest
-fi
-if [ "$TARGET" = local ] && [ ! -x build/host/displaygatetest ]; then
+if [ "$TARGET" = local ] && [ ! -x build/host/diskimagetest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
-    tests/host/displaygatetest.cpp -o build/host/displaygatetest
+    -ffunction-sections -fdata-sections -Wl,--gc-sections \
+    -Wl,--wrap=opendir tests/host/diskimagetest.cpp kernel/diskimage.cpp kernel/bsd_fs.cpp kernel/sandbox.cpp kernel/identity.cpp kernel/path.cpp kernel/darwin.cpp \
+    kernel/shm.cpp kernel/counter.cpp kernel/proc.cpp kernel/cred.cpp kernel/commpage.cpp \
+    -o build/host/diskimagetest
 fi
-if [ "$TARGET" = local ] && [ ! -x build/host/qostest ]; then
+if [ "$TARGET" = local ] && [ ! -x build/host/dirstatstest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
-    tests/host/qostest.cpp -o build/host/qostest
+    -ffunction-sections -fdata-sections -Wl,--gc-sections \
+    tests/host/dirstatstest.cpp kernel/bsd_fs.cpp kernel/sandbox.cpp kernel/identity.cpp kernel/path.cpp kernel/darwin.cpp \
+    kernel/shm.cpp kernel/counter.cpp kernel/proc.cpp kernel/cred.cpp kernel/commpage.cpp \
+    -o build/host/dirstatstest
+fi
+# Portable method-reply layout regression; honor prebuilt host binaries.
+if [ "$TARGET" = local ] && [ ! -x build/host/methodreplytest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
+    tests/host/methodreplytest.cpp -o build/host/methodreplytest
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/mmaptailtest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
+    tests/host/mmaptailtest.cpp -o build/host/mmaptailtest
 fi
 # Portable pending-order regression; no firmware or full kernel needed.
 if [ "$TARGET" = local ] && [ ! -x build/host/workqueue_pending ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
     tests/host/workqueue_pending.cpp -o build/host/workqueue_pending
 fi
+if [ "$TARGET" = local ] && [ ! -x build/host/sandboxtest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
+    tests/host/sandboxtest.cpp -o build/host/sandboxtest
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/owncontainertest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
+    -ffunction-sections -fdata-sections -Wl,--gc-sections \
+    tests/host/owncontainertest.cpp kernel/bsd_fs.cpp kernel/sandbox.cpp kernel/path.cpp kernel/darwin.cpp \
+    kernel/shm.cpp kernel/counter.cpp kernel/proc.cpp kernel/cred.cpp kernel/commpage.cpp \
+    -o build/host/owncontainertest
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/keventactivetest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -static -pthread \
+    -ffunction-sections -fdata-sections -Wl,--gc-sections \
+    tests/host/keventactivetest.cpp -o build/host/keventactivetest
+fi
+# fseventsidtest needs nothing of the kernel beyond its own header.
+if [ "$TARGET" = local ] && [ ! -x build/host/fseventsidtest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
+    tests/host/fseventsidtest.cpp -o build/host/fseventsidtest
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/qosnicetest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
+    tests/host/qosnicetest.cpp -o build/host/qosnicetest
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/stacklayouttest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
+    -ffunction-sections -fdata-sections -Wl,--gc-sections \
+    tests/host/stacklayouttest.cpp -o build/host/stacklayouttest
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/procstatparsetest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
+    tests/host/procstatparsetest.cpp -o build/host/procstatparsetest
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/bsdlocktest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
+    -ffunction-sections -fdata-sections -Wl,--gc-sections \
+    tests/host/bsdlocktest.cpp kernel/bsd_lock.cpp kernel/darwin.cpp -o build/host/bsdlocktest
+fi
 # Exercise the native Linux workqueue and its guest upcall, with no firmware.
-if [ "$TARGET" = local ] && [ ! -x build/host/workqtest ]; then
+build_workqtest() {
   WQOBJ="$OBJ/workq"
   mkdir -p "$WQOBJ"
-  wq_objs=""
   for src in tests/host/workqtest.cpp kernel/entry.S kernel/*.cpp; do
     [ "$src" = kernel/main.cpp ] && continue
     o="$WQOBJ/$(basename "$src").o"
-    wq_objs="$wq_objs $o"
+    set -- "$@" "$o"
     spawn "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -fno-stack-protector -c "$src" -o "$o"
   done
   wait_pool
-  # shellcheck disable=SC2086
-  "${CXX_HOST:-c++}" -static $wq_objs -o build/host/workqtest
+  "${CXX_HOST:-c++}" -static "$@" -o build/host/workqtest
   rm -rf "$WQOBJ"
+}
+if [ "$TARGET" = local ] && [ ! -x build/host/workqtest ]; then
+  build_workqtest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/tsdtest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -static -pthread \
@@ -540,9 +804,25 @@ if [ "$TARGET" = local ]; then
     "build/host/$t"
   done
   build/host/workqtest
-  exec build/host/locktest
+  set -- build/host/locktest
+else
+  push_host_tests
+  for t in $HOST_TESTS; do
+    adb shell "/data/local/tmp/idroid/$t"
+  done
+  set -- adb shell /data/local/tmp/idroid/locktest
 fi
-push_host_tests
-for t in $HOST_TESTS locktest; do
-  adb shell "/data/local/tmp/idroid/$t"
-done
+
+# Earlier tests also print "done". Check only locktest's stdout and keep its exit status.
+lock_log=$(mktemp)
+trap 'rm -rf "$OBJ" "$lock_log"' EXIT
+status=0
+"$@" >"$lock_log" || status=$?
+cat "$lock_log"
+[ "$status" -eq 0 ] || exit "$status"
+cr=$(printf '\r')
+if LC_ALL=C grep -Fxq -e done -e "done$cr" "$lock_log"; then
+  exit 0
+fi
+echo "test-host.sh: locktest did not print done" >&2
+exit 1

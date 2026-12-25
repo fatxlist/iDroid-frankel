@@ -80,14 +80,14 @@ void test_order() {
   std::atomic<uint64_t> steps{0};
   quiescent::Pace pace{0};
   quiescent::Claim a, b;
-  const bool first = quiescent::claim(steps, pace, 4, kHz, &a, kHz / quiescent::kStepHz);
+  const bool first = quiescent::claim(steps, pace, 4, kHz, &a);
   // The first thread stops here, before its step can be seen, and goes on at 8.
   check(first && !quiescent::claim(steps, pace, 8, kHz, &b), "nobody steps while a step is being made");
   quiescent::publish(steps, pace, a, [] { return 8; });
   check(steps == 1 && !quiescent::claim(steps, pace, 10, kHz, &b), "a late step puts off the next one");
   check(quiescent::claim(steps, pace, 12, kHz, &b), "which is due 4 ms after it could be seen");
   // This one dies with its step: somebody takes it over after a second, and it is made once.
-  check(!quiescent::claim(steps, pace, 500, kHz, &a, kHz / quiescent::kStepHz) && quiescent::claim(steps, pace, 1014, kHz, &a),
+  check(!quiescent::claim(steps, pace, 500, kHz, &a) && quiescent::claim(steps, pace, 1014, kHz, &a),
         "a step left behind is taken over after a second");
   quiescent::publish(steps, pace, a, [] { return 1014; });
   quiescent::publish(steps, pace, b, [] { return 1016; });

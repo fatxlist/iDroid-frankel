@@ -17,10 +17,6 @@
 #include "log.h"
 #include "signals.h"
 
-#if defined(__ARM_NEON)
-#include <arm_neon.h>
-#endif
-
 namespace idroid::scaler {
 namespace {
 
@@ -405,69 +401,6 @@ void copy_yuv8_rows(void* ctx, int first, int last) {
   const Plane& dst = c.d->pl[plane];
   const Walk& w = c.walk[plane];
   constexpr int n = plane + 1;  // one luma code or a Cb, Cr pair
-  const int max_x = src.w - 1, max_y = src.h - 1;
-  if (w.dxy == 0 && w.dyx == 0) {
-    // Axis-aligned scale/downscale: hoist row indices and weights out of the inner loop.
-    for (int row = first; row < last; ++row) {
-      uint8_t* line = dst.p + uint64_t(c.y0 + row) * dst.stride;
-      const int32_t py = int32_t(w.y0 + w.dyy * row);
-      const int y0 = std::clamp(py >> 16, 0, max_y);
-      const int y1 = std::clamp((py >> 16) + 1, 0, max_y);
-      const uint32_t ay = (uint32_t(py) >> 8) & 0xff;
-      const uint32_t inv_ay = 256 - ay;
-      const uint8_t* r0 = src.p + uint64_t(y0) * src.stride;
-      const uint8_t* r1 = src.p + uint64_t(y1) * src.stride;
-      int64_t px = w.x0;
-      for (int x = c.x0; x < c.x1; ++x, px += w.dxx) {
-        const int32_t fpx = int32_t(px);
-        const int x0 = std::clamp(fpx >> 16, 0, max_x);
-        const int x1 = std::clamp((fpx >> 16) + 1, 0, max_x);
-        const uint32_t ax = (uint32_t(fpx) >> 8) & 0xff;
-        const uint32_t inv_ax = 256 - ax;
-        const uint8_t* q00 = r0 + x0 * n;
-        const uint8_t* q01 = r0 + x1 * n;
-        const uint8_t* q10 = r1 + x0 * n;
-        const uint8_t* q11 = r1 + x1 * n;
-        for (int i = 0; i < n; ++i) {
-          const uint32_t top = (q00[i] * inv_ax + q01[i] * ax) >> 8;
-          const uint32_t bot = (q10[i] * inv_ax + q11[i] * ax) >> 8;
-          line[n * x + i] = uint8_t((top * inv_ay + bot * ay) >> 8);
-        }
-      }
-    }
-    return;
-  }
-  if (w.dxx == 0 && w.dyy == 0) {
-    // Quarter-turn scale/downscale: source x is constant across an entire output row.
-    for (int row = first; row < last; ++row) {
-      uint8_t* line = dst.p + uint64_t(c.y0 + row) * dst.stride;
-      const int32_t px = int32_t(w.x0 + w.dyx * row);
-      const int x0 = std::clamp(px >> 16, 0, max_x);
-      const int x1 = std::clamp((px >> 16) + 1, 0, max_x);
-      const uint32_t ax = (uint32_t(px) >> 8) & 0xff;
-      const uint32_t inv_ax = 256 - ax;
-      int64_t py = w.y0;
-      for (int x = c.x0; x < c.x1; ++x, py += w.dxy) {
-        const int32_t fpy = int32_t(py);
-        const int y0 = std::clamp(fpy >> 16, 0, max_y);
-        const int y1 = std::clamp((fpy >> 16) + 1, 0, max_y);
-        const uint32_t ay = (uint32_t(fpy) >> 8) & 0xff;
-        const uint32_t inv_ay = 256 - ay;
-        const uint8_t* r0 = src.p + uint64_t(y0) * src.stride;
-        const uint8_t* r1 = src.p + uint64_t(y1) * src.stride;
-        const uint8_t* q00 = r0 + x0 * n;
-        const uint8_t* q01 = r0 + x1 * n;
-        const uint8_t* q10 = r1 + x0 * n;
-        const uint8_t* q11 = r1 + x1 * n;
-        for (int i = 0; i < n; ++i) {
-          const uint32_t top = (q00[i] * inv_ax + q01[i] * ax) >> 8;
-          const uint32_t bot = (q10[i] * inv_ax + q11[i] * ax) >> 8;
-          line[n * x + i] = uint8_t((top * inv_ay + bot * ay) >> 8);
-        }
-      }
-    }
-    return;
-  }
   static constexpr int at[2] = {0, 1};
   for (int row = first; row < last; ++row) {
     uint8_t* line = dst.p + uint64_t(c.y0 + row) * dst.stride;
@@ -476,40 +409,6 @@ void copy_yuv8_rows(void* ctx, int first, int last) {
       uint32_t in[n];
       sample(src, int32_t(px), int32_t(py), at, n, false, in);
       for (int i = 0; i < n; ++i) line[n * x + i] = code8(in[i]);
-    }
-  }
-}
-
-template <int channels>
-void turn_copy_yuv8_rows(void* ctx, int first, int last) {
-  const PlaneCopy& c = *static_cast<const PlaneCopy*>(ctx);
-  const Plane& src = c.s->pl[c.plane];
-  const Plane& dst = c.d->pl[c.plane];
-  const Walk& w = c.walk[c.plane];
-  const int sx0 = int(w.x0 >> 16);
-  const int sy0 = int(w.y0 >> 16);
-  const int dx = w.dyx > 0 ? 1 : -1;
-  const int dy = w.dxy > 0 ? 1 : -1;
-  const int width = c.x1 - c.x0;
-  constexpr int kTile = 16;
-  for (int r0 = first; r0 < last; r0 += kTile) {
-    const int r1 = std::min(last, r0 + kTile);
-    for (int x0 = 0; x0 < width; x0 += kTile) {
-      const int x1 = std::min(width, x0 + kTile);
-      for (int r = r0; r < r1; ++r) {
-        const int sx = sx0 + r * dx;
-        uint8_t* dstrow = dst.p + uint64_t(c.y0 + r) * dst.stride + (c.x0 + x0) * channels;
-        for (int x = x0; x < x1; ++x, dstrow += channels) {
-          const int sy = sy0 + x * dy;
-          const uint8_t* sp = src.p + uint64_t(sy) * src.stride + sx * channels;
-          if constexpr (channels == 1) {
-            dstrow[0] = sp[0];
-          } else {
-            dstrow[0] = sp[0];
-            dstrow[1] = sp[1];
-          }
-        }
-      }
     }
   }
 }
@@ -533,154 +432,6 @@ struct YuvEnlargement {
   const PlaneCopy& plane;
   std::vector<Tap> x, y;
 };
-
-template <int channels>
-void downscale_yuv8_rows(void* ctx, int first, int last) {
-  const auto& job = *static_cast<const YuvEnlargement*>(ctx);
-  const PlaneCopy& c = job.plane;
-  const Plane& src = c.s->pl[c.plane];
-  const Plane& dst = c.d->pl[c.plane];
-  const Walk& w = c.walk[c.plane];
-  const int max_y = src.h - 1;
-  const int width = int(job.x.size());
-  for (int row = first; row < last; ++row) {
-    uint8_t* line = dst.p + uint64_t(c.y0 + row) * dst.stride + c.x0 * channels;
-    const int32_t py = int32_t(w.y0 + w.dyy * row);
-    const int y0 = std::clamp(py >> 16, 0, max_y);
-    const int y1 = std::clamp((py >> 16) + 1, 0, max_y);
-    const uint32_t ay = (uint32_t(py) >> 8) & 0xff;
-    const uint32_t inv_ay = 256 - ay;
-    const uint8_t* r0 = src.p + uint64_t(y0) * src.stride;
-    const uint8_t* r1 = src.p + uint64_t(y1) * src.stride;
-    int x = 0;
-#if defined(__ARM_NEON)
-    const uint16x8_t v_ay = vdupq_n_u16(uint16_t(ay));
-    const uint16x8_t v_inv_ay = vdupq_n_u16(uint16_t(inv_ay));
-    if constexpr (channels == 1) {
-      for (; x + 8 <= width; x += 8) {
-        uint16_t q00[8], q01[8], q10[8], q11[8], ax[8], inv_ax[8];
-        for (int k = 0; k < 8; ++k) {
-          const Tap& t = job.x[x + k];
-          q00[k] = r0[t.lo];
-          q01[k] = r0[t.hi];
-          q10[k] = r1[t.lo];
-          q11[k] = r1[t.hi];
-          ax[k] = uint16_t(t.weight);
-          inv_ax[k] = uint16_t(256 - t.weight);
-        }
-        const uint16x8_t v_ax = vld1q_u16(ax);
-        const uint16x8_t v_inv = vld1q_u16(inv_ax);
-        const uint16x8_t top = vshrq_n_u16(
-            vmlaq_u16(vmulq_u16(vld1q_u16(q00), v_inv), vld1q_u16(q01), v_ax), 8);
-        const uint16x8_t bot = vshrq_n_u16(
-            vmlaq_u16(vmulq_u16(vld1q_u16(q10), v_inv), vld1q_u16(q11), v_ax), 8);
-        const uint16x8_t res = vshrq_n_u16(vmlaq_u16(vmulq_u16(top, v_inv_ay), bot, v_ay), 8);
-        vst1_u8(line + x, vmovn_u16(res));
-      }
-    } else {
-      for (; x + 4 <= width; x += 4) {
-        uint16_t q00[8], q01[8], q10[8], q11[8], ax[8], inv_ax[8];
-        for (int k = 0; k < 4; ++k) {
-          const Tap& t = job.x[x + k];
-          const int lo = t.lo * 2, hi = t.hi * 2;
-          q00[k * 2] = r0[lo];
-          q00[k * 2 + 1] = r0[lo + 1];
-          q01[k * 2] = r0[hi];
-          q01[k * 2 + 1] = r0[hi + 1];
-          q10[k * 2] = r1[lo];
-          q10[k * 2 + 1] = r1[lo + 1];
-          q11[k * 2] = r1[hi];
-          q11[k * 2 + 1] = r1[hi + 1];
-          ax[k * 2] = ax[k * 2 + 1] = uint16_t(t.weight);
-          inv_ax[k * 2] = inv_ax[k * 2 + 1] = uint16_t(256 - t.weight);
-        }
-        const uint16x8_t v_ax = vld1q_u16(ax);
-        const uint16x8_t v_inv = vld1q_u16(inv_ax);
-        const uint16x8_t top = vshrq_n_u16(
-            vmlaq_u16(vmulq_u16(vld1q_u16(q00), v_inv), vld1q_u16(q01), v_ax), 8);
-        const uint16x8_t bot = vshrq_n_u16(
-            vmlaq_u16(vmulq_u16(vld1q_u16(q10), v_inv), vld1q_u16(q11), v_ax), 8);
-        const uint16x8_t res = vshrq_n_u16(vmlaq_u16(vmulq_u16(top, v_inv_ay), bot, v_ay), 8);
-        vst1_u8(line + x * 2, vmovn_u16(res));
-      }
-    }
-#endif
-    for (; x < width; ++x) {
-      const Tap& t = job.x[x];
-      const uint32_t ax = t.weight, inv_ax = 256 - ax;
-      const uint8_t* q00 = r0 + t.lo * channels;
-      const uint8_t* q01 = r0 + t.hi * channels;
-      const uint8_t* q10 = r1 + t.lo * channels;
-      const uint8_t* q11 = r1 + t.hi * channels;
-      for (int i = 0; i < channels; ++i) {
-        const uint32_t top = (q00[i] * inv_ax + q01[i] * ax) >> 8;
-        const uint32_t bot = (q10[i] * inv_ax + q11[i] * ax) >> 8;
-        line[x * channels + i] = uint8_t((top * inv_ay + bot * ay) >> 8);
-      }
-    }
-  }
-}
-
-template <int channels>
-void turn_downscale_yuv8_rows(void* ctx, int first, int last) {
-  const auto& job = *static_cast<const YuvEnlargement*>(ctx);
-  const PlaneCopy& c = job.plane;
-  const Plane& src = c.s->pl[c.plane];
-  const Plane& dst = c.d->pl[c.plane];
-  const int width = int(job.y.size());
-  constexpr int kTile = 16;
-  for (int r0 = first; r0 < last; r0 += kTile) {
-    const int r1 = std::min(last, r0 + kTile);
-    for (int x0 = 0; x0 < width; x0 += kTile) {
-      const int x1 = std::min(width, x0 + kTile);
-      for (int r = r0; r < r1; ++r) {
-        const Tap& xt = job.x[r];
-        const uint32_t ax = xt.weight, inv_ax = 256 - ax;
-        const int xo0 = xt.lo * channels, xo1 = xt.hi * channels;
-        uint8_t* dstrow = dst.p + uint64_t(c.y0 + r) * dst.stride + (c.x0 + x0) * channels;
-        int x = x0;
-#if defined(__ARM_NEON)
-        const uint16x8_t v_ax = vdupq_n_u16(uint16_t(ax));
-        const uint16x8_t v_inv_ax = vdupq_n_u16(uint16_t(inv_ax));
-        if constexpr (channels == 1) {
-          for (; x + 8 <= x1; x += 8, dstrow += 8) {
-            uint16_t q00[8], q01[8], q10[8], q11[8], ay[8], inv_ay[8];
-            for (int k = 0; k < 8; ++k) {
-              const Tap& yt = job.y[x + k];
-              const uint8_t* sr0 = src.p + uint64_t(yt.lo) * src.stride;
-              const uint8_t* sr1 = src.p + uint64_t(yt.hi) * src.stride;
-              q00[k] = sr0[xo0];
-              q01[k] = sr0[xo1];
-              q10[k] = sr1[xo0];
-              q11[k] = sr1[xo1];
-              ay[k] = uint16_t(yt.weight);
-              inv_ay[k] = uint16_t(256 - yt.weight);
-            }
-            const uint16x8_t top = vshrq_n_u16(
-                vmlaq_u16(vmulq_u16(vld1q_u16(q00), v_inv_ax), vld1q_u16(q01), v_ax), 8);
-            const uint16x8_t bot = vshrq_n_u16(
-                vmlaq_u16(vmulq_u16(vld1q_u16(q10), v_inv_ax), vld1q_u16(q11), v_ax), 8);
-            const uint16x8_t res = vshrq_n_u16(
-                vmlaq_u16(vmulq_u16(top, vld1q_u16(inv_ay)), bot, vld1q_u16(ay)), 8);
-            vst1_u8(dstrow, vmovn_u16(res));
-          }
-        }
-#endif
-        for (; x < x1; ++x, dstrow += channels) {
-          const Tap& yt = job.y[x];
-          const uint32_t ay = yt.weight, inv_ay = 256 - ay;
-          const uint8_t* sr0 = src.p + uint64_t(yt.lo) * src.stride;
-          const uint8_t* sr1 = src.p + uint64_t(yt.hi) * src.stride;
-          for (int i = 0; i < channels; ++i) {
-            const uint32_t top = (sr0[xo0 + i] * inv_ax + sr0[xo1 + i] * ax) >> 8;
-            const uint32_t bot = (sr1[xo0 + i] * inv_ax + sr1[xo1 + i] * ax) >> 8;
-            dstrow[i] = uint8_t((top * inv_ay + bot * ay) >> 8);
-          }
-        }
-      }
-    }
-  }
-}
 
 template <int channels, bool turn>
 void enlarge_yuv8_rows(void* ctx, int first, int last) {
@@ -752,34 +503,10 @@ bool try_copy_or_enlarge_yuv8(const PlaneCopy& c, int rows, bool turn) {
              src.p + ((w.y0 >> 16) + y) * src.stride + (w.x0 >> 16) * src.bpe, width * src.bpe);
     return true;
   }
-  if (turn && w.dxx == 0 && w.dyy == 0 && std::abs(w.dxy) == one && std::abs(w.dyx) == one &&
-      !((w.x0 | w.y0) & (one - 1))) {
-    const int sx0 = int(w.x0 >> 16), sy0 = int(w.y0 >> 16);
-    const int sx1 = sx0 + (rows - 1) * (w.dyx > 0 ? 1 : -1);
-    const int sy1 = sy0 + (width - 1) * (w.dxy > 0 ? 1 : -1);
-    if (sx0 >= 0 && sx0 < src.w && sx1 >= 0 && sx1 < src.w &&
-        sy0 >= 0 && sy0 < src.h && sy1 >= 0 && sy1 < src.h) {
-      Pool::run(rows, c.plane ? turn_copy_yuv8_rows<2> : turn_copy_yuv8_rows<1>,
-                const_cast<PlaneCopy*>(&c));
-      return true;
-    }
-  }
   // Cache filtered rows for enlargement along the source vertical axis.
   // A quarter turn advances along that axis across a destination row.
   const int64_t step = turn ? w.dxy : w.dyy;
-  if (std::abs(step) >= one) {
-    if (!turn && w.dxy == 0 && w.dyx == 0) {
-      YuvEnlargement job{c, taps(w.x0, w.dxx, width, src.w), {}};
-      Pool::run(rows, c.plane ? downscale_yuv8_rows<2> : downscale_yuv8_rows<1>, &job);
-      return true;
-    }
-    if (turn && w.dxx == 0 && w.dyy == 0) {
-      YuvEnlargement job{c, taps(w.x0, w.dyx, rows, src.w), taps(w.y0, w.dxy, width, src.h)};
-      Pool::run(rows, c.plane ? turn_downscale_yuv8_rows<2> : turn_downscale_yuv8_rows<1>, &job);
-      return true;
-    }
-    return false;
-  }
+  if (std::abs(step) >= one) return false;
   YuvEnlargement job{c, taps(w.x0, turn ? w.dyx : w.dxx, turn ? rows : width, src.w),
                      taps(w.y0, step, turn ? width : rows, src.h)};
   auto fn = turn ? (c.plane ? enlarge_yuv8_rows<2, true> : enlarge_yuv8_rows<1, true>)
@@ -935,8 +662,12 @@ uint64_t now_us() {
   return uint64_t(ts.tv_sec) * 1000000 + uint64_t(ts.tv_nsec) / 1000;
 }
 
-int32_t transfer(std::string_view in) {
-  if (in.size() < kRequestSize) return kIOReturnBadArgument;
+int32_t transfer(const std::string& in) {
+  if (in.size() < kRequestSize) {
+    ILOG(kMissing, "scaler: refused pid %d reason request-size bytes %zu -> %#x", getpid(), in.size(),
+         static_cast<uint32_t>(kIOReturnBadArgument));
+    return kIOReturnBadArgument;
+  }
   auto u32 = [&](size_t o) {
     uint32_t v;
     memcpy(&v, in.data() + o, 4);
@@ -948,22 +679,36 @@ int32_t transfer(std::string_view in) {
     return v;
   };
   Held s, d;
-  if (!s.take(u32(kSrcId)) || !d.take(u32(kDstId))) return kIOReturnNotFound;
+  if (!s.take(u32(kSrcId)) || !d.take(u32(kDstId))) {
+    ILOG(kMissing, "scaler: refused pid %d reason surface src %u held %u dst %u held %u -> %#x", getpid(),
+         u32(kSrcId), unsigned(s.held), u32(kDstId), unsigned(d.held), static_cast<uint32_t>(kIOReturnNotFound));
+    return kIOReturnNotFound;
+  }
   const uint32_t transform = u64(kOptions) & 0x1f;
   if (!knows(s.p) || !knows(d.p) || (transform & ~(kMirrorX | kMirrorY | kTurn))) {
     // Not done: a caller that can falls back to its own copy.
-    ILOG(kMissing, "scaler: transfer %u (%s) -> %u (%s) transform %#x: unsupported", s.id, code(s.p.pixel_format).s,
-         d.id, code(d.p.pixel_format).s, transform);
+    ILOG(kMissing, "scaler: transfer %u (%s) -> %u (%s) transform %#x: unsupported pid %d src-known %u dst-known %u -> %#x",
+         s.id, code(s.p.pixel_format).s, d.id, code(d.p.pixel_format).s, transform, getpid(), unsigned(knows(s.p)),
+         unsigned(knows(d.p)), static_cast<uint32_t>(kIOReturnUnsupported));
     return kIOReturnUnsupported;
   }
   Rect from{float(u64(kSrcRect)) / 65536, float(u64(kSrcRect + 8)) / 65536, float(u64(kSrcRect + 16)) / 65536,
             float(u64(kSrcRect + 24)) / 65536};
   if (from.w <= 0 || from.h <= 0) from = {0, 0, float(s.p.width), float(s.p.height)};
-  if (from.x < 0 || from.y < 0 || from.x + from.w > s.p.width + .5f || from.y + from.h > s.p.height + .5f)
+  if (from.x < 0 || from.y < 0 || from.x + from.w > s.p.width + .5f || from.y + from.h > s.p.height + .5f) {
+    ILOG(kMissing, "scaler: refused pid %d reason source-rect surface %u %llux%llu %s [%g %g %g %g] -> %#x",
+         getpid(), s.id, static_cast<unsigned long long>(s.p.width), static_cast<unsigned long long>(s.p.height),
+         code(s.p.pixel_format).s, from.x, from.y, from.w, from.h, static_cast<uint32_t>(kIOReturnBadArgument));
     return kIOReturnBadArgument;
+  }
   Box to{u32(kDstRect), u32(kDstRect + 4), u32(kDstRect + 8), u32(kDstRect + 12)};
   if (!to.w || !to.h) to = {0, 0, uint32_t(d.p.width), uint32_t(d.p.height)};
-  if (to.x >= d.p.width || to.y >= d.p.height) return kIOReturnBadArgument;
+  if (to.x >= d.p.width || to.y >= d.p.height) {
+    ILOG(kMissing, "scaler: refused pid %d reason destination-rect surface %u %llux%llu %s [%u %u %u %u] -> %#x",
+         getpid(), d.id, static_cast<unsigned long long>(d.p.width), static_cast<unsigned long long>(d.p.height),
+         code(d.p.pixel_format).s, to.x, to.y, to.w, to.h, static_cast<uint32_t>(kIOReturnBadArgument));
+    return kIOReturnBadArgument;
+  }
   to.w = std::min<uint32_t>(to.w, uint32_t(d.p.width) - to.x);
   to.h = std::min<uint32_t>(to.h, uint32_t(d.p.height) - to.y);
 
@@ -980,7 +725,7 @@ int32_t transfer(std::string_view in) {
 
 }  // namespace
 
-int32_t method(uint32_t selector, std::string_view in) {
+int32_t method(uint32_t selector, const std::string& in) {
   switch (selector) {
     case 1:  // transfer
       return transfer(in);

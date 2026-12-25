@@ -23,15 +23,10 @@ struct Info {
   int total = 1;
   int p_cpus = 1;
   int e_cpus = 0;
-  int prime_cpus = 0;
-  int mid_p_cpus = 0;
   bool heterogeneous = false;
   cpu_set_t all_mask;
   cpu_set_t p_mask;
   cpu_set_t e_mask;
-  cpu_set_t prime_mask;
-  cpu_set_t mid_p_mask;
-  cpu_set_t no_prime_mask;
 };
 
 struct Policy {
@@ -123,19 +118,11 @@ inline Info classify(int ncpu, const Policy* policies, int npol, const cpu_set_t
   out.total = ncpu;
   out.p_cpus = ncpu;
   out.e_cpus = 0;
-  out.prime_cpus = 0;
-  out.mid_p_cpus = 0;
   out.heterogeneous = false;
   CPU_ZERO(&out.all_mask);
   CPU_ZERO(&out.p_mask);
   CPU_ZERO(&out.e_mask);
-  CPU_ZERO(&out.prime_mask);
-  CPU_ZERO(&out.mid_p_mask);
-  CPU_ZERO(&out.no_prime_mask);
-  for (int i = 0; i < ncpu; ++i) {
-    CPU_SET(i, &out.all_mask);
-    CPU_SET(i, &out.no_prime_mask);
-  }
+  for (int i = 0; i < ncpu; ++i) CPU_SET(i, &out.all_mask);
 
   if (!policies || npol <= 0) return out;
 
@@ -209,49 +196,9 @@ inline Info classify(int ncpu, const Policy* policies, int npol, const cpu_set_t
     out.p_cpus = pc;
     out.e_cpus = ec;
     out.heterogeneous = true;
-    // Detect a 3-tier topology (E / mid-P / prime) so background daemons can be kept off
-    // the prime core even when e_cpus < 3 (e.g. Tensor G5: 2xA520 + 5xA725 + 1xX4).
-    long mid_khz = 0;
-    for (int i = 0; i < npol; ++i) {
-      if (policies[i].max_khz <= 0 || !has_in_range_cpu(policies[i].mask)) continue;
-      bool is_e = static_cast<uint64_t>(policies[i].max_khz - min_khz) * 20 <=
-                  static_cast<uint64_t>(min_khz);
-      bool is_top = static_cast<uint64_t>(max_khz - policies[i].max_khz) * 20 <=
-                    static_cast<uint64_t>(max_khz);
-      if (!is_e && !is_top && (mid_khz == 0 || policies[i].max_khz < mid_khz)) {
-        mid_khz = policies[i].max_khz;
-      }
-    }
-    if (mid_khz > 0 &&
-        static_cast<uint64_t>(max_khz - mid_khz) * 20 > static_cast<uint64_t>(mid_khz)) {
-      CPU_ZERO(&out.prime_mask);
-      CPU_ZERO(&out.mid_p_mask);
-      CPU_ZERO(&out.no_prime_mask);
-      for (int i = 0; i < npol; ++i) {
-        if (policies[i].max_khz <= 0 || !has_in_range_cpu(policies[i].mask)) continue;
-        bool is_e = static_cast<uint64_t>(policies[i].max_khz - min_khz) * 20 <=
-                    static_cast<uint64_t>(min_khz);
-        bool is_top = static_cast<uint64_t>(max_khz - policies[i].max_khz) * 20 <=
-                      static_cast<uint64_t>(max_khz);
-        for (int c = 0; c < ncpu; ++c) {
-          if (!CPU_ISSET(c, &policies[i].mask)) continue;
-          if (is_top) {
-            CPU_SET(c, &out.prime_mask);
-          } else {
-            CPU_SET(c, &out.no_prime_mask);
-            if (!is_e) CPU_SET(c, &out.mid_p_mask);
-          }
-        }
-      }
-      out.prime_cpus = CPU_COUNT(&out.prime_mask);
-      out.mid_p_cpus = CPU_COUNT(&out.mid_p_mask);
-    }
   } else {
     CPU_ZERO(&out.p_mask);
     CPU_ZERO(&out.e_mask);
-    CPU_ZERO(&out.prime_mask);
-    CPU_ZERO(&out.mid_p_mask);
-    out.no_prime_mask = out.all_mask;
   }
   return out;
 }
@@ -385,6 +332,32 @@ inline void fill_cpu_to_cluster(const Info& t, uint8_t* table, size_t len) {
   for (size_t c = 0; c < limit && c < static_cast<size_t>(CPU_SETSIZE); ++c) {
     table[c] = CPU_ISSET(static_cast<int>(c), &t.p_mask) ? 1 : 0;
   }
+}
+
+// What TPIDR_EL0 holds for a thread on `cpu`: the CPU's number in bits 0-11 and its cluster,
+// as in the commpage's map, from bit 12 (XNU osfmk/arm64/machine_machdep.h MACHDEP_TPIDR_*).
+inline uint64_t cpu_register(const Info& t, uint32_t cpu) {
+  uint8_t cluster[256];
+  fill_cpu_to_cluster(t, cluster, sizeof cluster);
+  return cpu | (cpu < sizeof cluster ? static_cast<uint64_t>(cluster[cpu]) << 12 : 0);
+}
+
+// The CPU the process's `n`th thread is told it runs on. Which one a thread is really on
+// cannot be read cheaply enough (every contended malloc asks): it takes a system call, and
+// rseq, which would keep it in memory, is not among the calls Android lets an app make. The
+// guest only spreads its threads by it, and a thread may be moved right after it asked, so a
+// number of its own serves a thread as well. The clusters alternate, also when one has fewer
+// CPUs and so gives its numbers out more often: malloc goes by the cluster, and threads that
+// run together and are all told the same one share its locks.
+inline uint32_t thread_cpu(const Info& t, uint32_t n) {
+  if (t.total < 1) return 0;
+  if (!t.heterogeneous) return n % static_cast<uint32_t>(t.total);
+  const bool on_p = n % 2 == 0;
+  uint32_t nth = n / 2 % static_cast<uint32_t>(on_p ? t.p_cpus : t.e_cpus);
+  for (int c = 0; c < t.total; ++c) {
+    if (CPU_ISSET(c, on_p ? &t.p_mask : &t.e_mask) && nth-- == 0) return static_cast<uint32_t>(c);
+  }
+  return 0;
 }
 
 }  // namespace idroid::cpu_topo

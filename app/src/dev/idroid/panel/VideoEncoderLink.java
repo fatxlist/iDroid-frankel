@@ -9,276 +9,255 @@ import android.media.MediaFormat;
 import android.net.LocalSocket;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.SystemClock;
 import android.util.Log;
 
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
+import java.io.EOFException;
 import java.io.IOException;
 import java.nio.ByteBuffer;
-import java.nio.ByteOrder;
+import java.util.ArrayDeque;
 import java.util.Arrays;
+import java.util.Locale;
 import java.util.concurrent.Semaphore;
 
-/** Camera socket mode 8. One NV12 frame in, one AVC access unit out, all integers big-endian. */
+/**
+ * Camera socket modes 8 (AVC, camera recordings), 9 (HEVC, AirPlay mirroring),
+ * and 11 (AVC, real-time low-latency CarPlay / AirPlay screen display).
+ * One NV12 frame in, one access unit out, all integers big-endian.
+ */
 final class VideoEncoderLink {
+    static final int MODE_CAMERA_AVC = 8;
+    static final int MODE_SCREEN_HEVC = 9;
+    static final int MODE_CARPLAY_AVC = 11;
     private static final String TAG = "iDroidEncoder";
-    private static final String MIME = MediaFormat.MIMETYPE_VIDEO_AVC;
     private static final int NV12 = MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar;
-    private static final int HANDSHAKE_MAGIC = 0x49454e43; // "IENC"
-    private static final int HANDSHAKE_VERSION = 2;
-    private static final int CODEC_AVC = 1;
-    private static final int PROBE_FLAG = 2;
-    private static final int LEGACY_FRAME_RATE = 30;
+    private static final int CARPLAY_FPS = 30;
     private final MediaCodec codec;
     private final MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
-    private final Config config;
-    private final int width, height, fps, stride, slice;
+    private final int width, height, stride, slice;
     private final byte[] pixels;
     private byte[] encoded = new byte[65536];
     private final Semaphore queued = new Semaphore(0);
+    private final ArrayDeque<Long> submittedPts = new ArrayDeque<>();
+    private final boolean screen;
+    private final boolean carplay;
+    private final boolean cbr;
+    private final int rate;
+    private final int targetBits;
+    private final int minBits, maxBits;
 
-    /** Handshake from the guest's VideoToolbox encoder plugin. */
-    private static final class Config {
-        int width, height, fps, bitrate, keyIntervalMs, codec, profile, level, entropy;
-        int primaries, transfer, matrix, range, flags;
+    static void serve(LocalSocket socket, boolean screen) throws IOException {
+        serve(socket, screen ? MODE_SCREEN_HEVC : MODE_CAMERA_AVC);
     }
 
-    static void serve(LocalSocket socket) throws IOException {
+    static void serve(LocalSocket socket, int mode) throws IOException {
         if (Build.VERSION.SDK_INT < 29) return;
+        boolean screen = (mode == MODE_SCREEN_HEVC);
+        boolean carplay = (mode == MODE_CARPLAY_AVC);
         DataInputStream in = new DataInputStream(new LocalSocketInput(socket.getInputStream()));
         DataOutputStream out = new DataOutputStream(socket.getOutputStream());
-        Config config = readConfig(in);
-        if (config == null) return;
-        MediaFormat format = mediaFormat(config);
-        if ((config.flags & PROBE_FLAG) != 0) {
-            out.writeBoolean(hasHardwareCodec(format));
+        if (screen) {
+            // iOS opens its encoder before it has settled the rates, and sends them with the first
+            // frame, if that session gets one. Without an encoder here it is told so at once.
+            if (!hasHardware(MediaFormat.MIMETYPE_VIDEO_HEVC)) return;
+            out.writeInt(1);
+            socket.setSoTimeout(0);
+        }
+        int w;
+        try { w = in.readInt(); }
+        catch (EOFException e) { return; }  // a session that had no frame
+        int h = in.readInt();
+        if (w <= 0 || h <= 0 || w > 4096 || h > 4096 || ((w | h) & 1) != 0) return;
+        int rate = screen ? in.readInt() : (carplay ? CARPLAY_FPS : 30);
+        int bits = screen ? in.readInt() : (carplay ? AvcProtocol.carPlayBitrate(w, h) : w * h * 9);
+        if (rate <= 0 || rate > 240 || bits <= 0) return;
+        String mime = screen ? MediaFormat.MIMETYPE_VIDEO_HEVC : MediaFormat.MIMETYPE_VIDEO_AVC;
+        MediaCodecInfo[] infos;
+        try {
+            infos = new MediaCodecList(MediaCodecList.REGULAR_CODECS).getCodecInfos();
+        } catch (RuntimeException e) {
+            Log.w(TAG, "Hardware " + mime + " unavailable", e);
             return;
         }
         MediaCodec codec = null;
-        try {
-            for (MediaCodecInfo entry : new MediaCodecList(MediaCodecList.REGULAR_CODECS).getCodecInfos()) {
-                if (!entry.isEncoder() || entry.isAlias() || !entry.isHardwareAccelerated() || entry.isSoftwareOnly())
-                    continue;
-                if (!Arrays.asList(entry.getSupportedTypes()).contains(MIME)) continue;
-                MediaCodecInfo.CodecCapabilities caps = entry.getCapabilitiesForType(MIME);
-                if (!hasNv12(caps)) continue;
-                int profile = avcProfile(config.profile);
-                if (profile != 0 && !supportsProfile(caps, profile)) continue;
-                MediaFormat candidate = new MediaFormat(format);
-                int bitrateMode = bitrateMode(caps);
-                if (bitrateMode != 0) candidate.setInteger(MediaFormat.KEY_BITRATE_MODE, bitrateMode);
-                MediaFormat chosen = candidate;
-                if (!caps.isFormatSupported(chosen)) {
-                    // Drop only optional bitrate-mode tuning. The requested profile remains
-                    // in the base format, so an unsupported configuration is never accepted.
-                    chosen = new MediaFormat(format);
-                    if (!caps.isFormatSupported(chosen)) continue;
-                }
+        int minBits = 0, maxBits = 0, chosenBits = bits;
+        boolean chosenCbr = false;
+        // Prefer encoders that support the originally requested bitrate in their existing order,
+        // then retry candidates that require clamping into their advertised bitrate range.
+        for (boolean allowClamp : new boolean[] {false, true}) {
+            if (codec != null) break;
+            for (MediaCodecInfo entry : infos) {
                 try {
+                    if (!isHardware(entry, mime)) continue;
+                    MediaCodecInfo.CodecCapabilities caps = entry.getCapabilitiesForType(mime);
+                    MediaCodecInfo.VideoCapabilities video = caps.getVideoCapabilities();
+                    MediaCodecInfo.EncoderCapabilities enc = caps.getEncoderCapabilities();
+                    int cMin = 0, cMax = 0;
+                    if (video != null && video.getBitrateRange() != null) {
+                        android.util.Range<Integer> range = video.getBitrateRange();
+                        cMin = range.getLower();
+                        cMax = range.getUpper();
+                    }
+                    int candidateBits = AvcProtocol.clampBitrate(bits, cMin, cMax);
+                    if (!allowClamp && candidateBits != bits) continue;
+                    if (allowClamp && candidateBits == bits) continue;
+                    MediaFormat format = makeFormat(mime, w, h, rate, candidateBits, screen, carplay);
+                    if (!caps.isFormatSupported(format)) continue;
+                    // Real-time screen streams (AirPlay HEVC and CarPlay AVC) use CBR when supported
+                    // so rapid map pans or UI animations do not burst past the wireless link budget.
+                    boolean useCbr = (screen || carplay) && enc != null && enc.isBitrateModeSupported(
+                            MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR);
+                    if (useCbr)
+                        format.setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR);
+                    if (carplay) format.setInteger(MediaFormat.KEY_OPERATING_RATE, rate);
                     codec = MediaCodec.createByCodecName(entry.getName());
-                    codec.configure(chosen, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+                    codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
                     codec.start();
-                } catch (RuntimeException e) {
-                    Log.w(TAG, "Cannot configure " + entry.getName(), e);
-                    if (codec != null) codec.release();
-                    codec = null;
-                    continue;
+                    minBits = cMin;
+                    maxBits = cMax;
+                    chosenBits = candidateBits;
+                    chosenCbr = useCbr;
+                    break;
+                } catch (IOException | RuntimeException e) {
+                    Log.w(TAG, "Hardware " + entry.getName() + " unavailable", e);
+                    if (codec != null) {
+                        codec.release();
+                        codec = null;
+                    }
                 }
-                new VideoEncoderLink(codec, config).record(socket, in, out);
-                return;
             }
+        }
+        if (codec == null) return;
+        try {
+            new VideoEncoderLink(codec, w, h, rate, chosenBits, screen, carplay, chosenCbr, minBits, maxBits)
+                    .record(socket, in, out);
         } catch (RuntimeException e) {
-            Log.w(TAG, "Hardware AVC unavailable", e);
+            Log.w(TAG, "Hardware " + mime + " failed", e);
         } finally {
-            if (codec != null) codec.release();
-            // EOF is a bounded release acknowledgement for a guest replacing its admitted
-            // codec: record() has joined its writer, and the codec is released before this.
-            try { socket.shutdownOutput(); } catch (IOException ignored) {}
+            codec.release();
         }
     }
 
-    private static Config readConfig(DataInputStream in) throws IOException {
-        int first = in.readInt();
-        Config config = new Config();
-        if (first == HANDSHAKE_MAGIC) {
-            int version = in.readInt();
-            if (version != 1 && version != HANDSHAKE_VERSION)
-                throw new IOException("Unsupported AVC handshake version " + version);
-            config.width = in.readInt();
-            config.height = in.readInt();
-            config.fps = in.readInt();
-            config.bitrate = in.readInt();
-            int keyInterval = in.readInt();
-            config.keyIntervalMs = version == 2 ? keyInterval : keyInterval * 1000;
-            config.codec = in.readInt();
-            config.profile = in.readInt();
-            config.level = in.readInt();
-            config.entropy = in.readInt();
-            config.primaries = in.readInt();
-            config.transfer = in.readInt();
-            config.matrix = in.readInt();
-            config.range = in.readInt();
-            config.flags = in.readInt();
-        } else {
-            // An older provider sends just width and height.
-            config.width = first;
-            config.height = in.readInt();
-            config.fps = LEGACY_FRAME_RATE;
-            config.bitrate = config.width * config.height * 9;
-            config.keyIntervalMs = 1000;
-            config.codec = CODEC_AVC;
-        }
-        if (config.width <= 0 || config.height <= 0 || config.width > 4096 || config.height > 4096
-                || ((config.width | config.height) & 1) != 0) return null;
-        if (config.codec != CODEC_AVC) return null;
-        if (config.fps < 1 || config.fps > 240) config.fps = LEGACY_FRAME_RATE;
-        if (config.bitrate <= 0) config.bitrate = config.width * config.height * 9;
-        if (config.keyIntervalMs < 1 || config.keyIntervalMs > 10000) config.keyIntervalMs = 1000;
-        if (config.range != 1) config.range = 0;
-        return config;
-    }
-
-    private static boolean hasHardwareCodec(MediaFormat format) {
-        for (MediaCodecInfo entry : new MediaCodecList(MediaCodecList.REGULAR_CODECS).getCodecInfos()) {
-            if (!entry.isEncoder() || entry.isAlias() || !entry.isHardwareAccelerated() || entry.isSoftwareOnly())
-                continue;
-            if (!Arrays.asList(entry.getSupportedTypes()).contains(MIME)) continue;
-            MediaCodecInfo.CodecCapabilities caps = entry.getCapabilitiesForType(MIME);
-            if (!hasNv12(caps)) continue;
-            if (format.containsKey(MediaFormat.KEY_PROFILE)
-                    && !supportsProfile(caps, format.getInteger(MediaFormat.KEY_PROFILE))) continue;
-            if (caps.isFormatSupported(format)) return true;
-        }
-        return false;
-    }
-
-    private static MediaFormat mediaFormat(Config config) {
-        MediaFormat format = MediaFormat.createVideoFormat(MIME, config.width, config.height);
+    private static MediaFormat makeFormat(String mime, int w, int h, int rate, int bits,
+                                          boolean screen, boolean carplay) {
+        MediaFormat format = MediaFormat.createVideoFormat(mime, w, h);
         format.setInteger(MediaFormat.KEY_COLOR_FORMAT, NV12);
-        int profile = avcProfile(config.profile);
-        if (profile != 0) format.setInteger(MediaFormat.KEY_PROFILE, profile);
-        format.setInteger(MediaFormat.KEY_FRAME_RATE, config.fps);
-        format.setInteger(MediaFormat.KEY_BIT_RATE, config.bitrate);
-        format.setFloat(MediaFormat.KEY_I_FRAME_INTERVAL, config.keyIntervalMs / 1000.0f);
+        format.setInteger(MediaFormat.KEY_FRAME_RATE, rate);
+        format.setInteger(MediaFormat.KEY_BIT_RATE, bits);
+        // Screen mirroring requests keyframes explicitly; CarPlay uses a 5 s fallback cadence
+        // (eliminating 1 s IDR bandwidth spikes while still self-healing after packet loss).
+        format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, screen ? -1 : (carplay ? 5 : 1));
         format.setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0);
         format.setInteger(MediaFormat.KEY_LATENCY, 0);
         format.setInteger(MediaFormat.KEY_PRIORITY, 0);
-        format.setInteger(MediaFormat.KEY_COLOR_STANDARD, colorStandard(config));
-        format.setInteger(MediaFormat.KEY_COLOR_RANGE,
-                config.range == 1 ? MediaFormat.COLOR_RANGE_FULL : MediaFormat.COLOR_RANGE_LIMITED);
-        format.setInteger(MediaFormat.KEY_COLOR_TRANSFER, colorTransfer(config.transfer));
+        format.setInteger(MediaFormat.KEY_COLOR_STANDARD, (screen || carplay)
+                ? MediaFormat.COLOR_STANDARD_BT709 : MediaFormat.COLOR_STANDARD_BT601_NTSC);
+        format.setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED);
+        format.setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO);
         return format;
     }
 
-    // Color codes shared with guest/camera/encoder.m: 1 BT.709, 2 BT.601-625 (PAL),
-    // 3 BT.601-525 (NTSC / ITU-R BT.601-4), 4 BT.2020. Unknown keeps the old BT.601 default.
-    private static int colorStandard(Config config) {
-        int code = config.matrix != 0 ? config.matrix : config.primaries;
-        switch (code) {
-            case 1: return MediaFormat.COLOR_STANDARD_BT709;
-            case 2: return MediaFormat.COLOR_STANDARD_BT601_PAL;
-            case 3: return MediaFormat.COLOR_STANDARD_BT601_NTSC;
-            case 4: return MediaFormat.COLOR_STANDARD_BT2020;
-            default: return MediaFormat.COLOR_STANDARD_BT601_NTSC;
-        }
+    // A hardware encoder of mime that takes NV12; the size and the rates are checked on the
+    // first frame, which brings them.
+    private static boolean isHardware(MediaCodecInfo entry, String mime) {
+        if (!entry.isEncoder() || entry.isAlias() || !entry.isHardwareAccelerated() || entry.isSoftwareOnly()
+                || !Arrays.asList(entry.getSupportedTypes()).contains(mime))
+            return false;
+        int[] formats = entry.getCapabilitiesForType(mime).colorFormats;
+        return Arrays.stream(formats).anyMatch(c -> c == NV12);
     }
 
-    // Transfer codes: 1 SDR video (BT.709/170M/240M), 2 sRGB, 3 linear, 4 PQ/ST 2084, 5 HLG.
-    private static int colorTransfer(int code) {
-        switch (code) {
-            case 3: return MediaFormat.COLOR_TRANSFER_LINEAR;
-            case 4: return MediaFormat.COLOR_TRANSFER_ST2084;
-            case 5: return MediaFormat.COLOR_TRANSFER_HLG;
-            default: return MediaFormat.COLOR_TRANSFER_SDR_VIDEO;
-        }
-    }
-
-    private static int avcProfile(int code) {
-        switch (code) {
-            case 1: return MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline;
-            case 2: return MediaCodecInfo.CodecProfileLevel.AVCProfileMain;
-            case 3: return MediaCodecInfo.CodecProfileLevel.AVCProfileHigh;
-            case 4: return MediaCodecInfo.CodecProfileLevel.AVCProfileConstrainedBaseline;
-            case 5: return MediaCodecInfo.CodecProfileLevel.AVCProfileConstrainedHigh;
-            default: return 0;
-        }
-    }
-
-    private static boolean supportsProfile(MediaCodecInfo.CodecCapabilities caps, int profile) {
-        for (MediaCodecInfo.CodecProfileLevel level : caps.profileLevels) {
-            if (level.profile == profile) return true;
-            if (profile == MediaCodecInfo.CodecProfileLevel.AVCProfileHigh
-                    && level.profile == MediaCodecInfo.CodecProfileLevel.AVCProfileConstrainedHigh) return true;
-            if (profile == MediaCodecInfo.CodecProfileLevel.AVCProfileConstrainedHigh
-                    && level.profile == MediaCodecInfo.CodecProfileLevel.AVCProfileHigh) return true;
+    private static boolean hasHardware(String mime) {
+        try {
+            for (MediaCodecInfo entry : new MediaCodecList(MediaCodecList.REGULAR_CODECS).getCodecInfos()) {
+                try {
+                    if (isHardware(entry, mime)) return true;
+                } catch (RuntimeException e) {
+                    Log.w(TAG, "Hardware " + entry.getName() + " unavailable", e);
+                }
+            }
+        } catch (RuntimeException e) {
+            Log.w(TAG, "Hardware " + mime + " unavailable", e);
         }
         return false;
     }
 
-    private static int bitrateMode(MediaCodecInfo.CodecCapabilities caps) {
-        MediaCodecInfo.EncoderCapabilities encoder = caps.getEncoderCapabilities();
-        if (encoder == null) return 0;
-        if (encoder.isBitrateModeSupported(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR))
-            return MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR;
-        if (encoder.isBitrateModeSupported(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR))
-            return MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR;
-        return 0;
-    }
-
-    private static boolean hasNv12(MediaCodecInfo.CodecCapabilities caps) {
-        for (int format : caps.colorFormats)
-            if (format == NV12) return true;
-        return false;
-    }
-
-    private VideoEncoderLink(MediaCodec codec, Config config) throws IOException {
+    private VideoEncoderLink(MediaCodec codec, int w, int h, int rate, int targetBits,
+                             boolean screen, boolean carplay, boolean cbr, int minBits, int maxBits) throws IOException {
         this.codec = codec;
-        this.config = config;
-        width = config.width;
-        height = config.height;
-        fps = config.fps;
+        this.rate = rate;
+        this.targetBits = targetBits;
+        this.screen = screen;
+        this.carplay = carplay;
+        this.cbr = cbr;
+        this.minBits = minBits;
+        this.maxBits = maxBits;
+        width = w;
+        height = h;
         MediaFormat layout = codec.getInputFormat();
         stride = layout.getInteger(MediaFormat.KEY_STRIDE, width);
         int rows = layout.getInteger(MediaFormat.KEY_SLICE_HEIGHT, height);
         slice = rows == 0 ? height : rows;
         if (stride < width || slice < height) throw new IOException("Invalid NV12 layout");
-        pixels = new byte[width * height * 3 / 2];
+        pixels = new byte[w * h * 3 / 2];
     }
 
     private void record(LocalSocket socket, DataInputStream in, DataOutputStream out) throws IOException {
         // Admit only a codec that actually returns a frame without looking ahead.
         // The guest can still select its software encoder until it receives SPS/PPS.
+        long startMs = SystemClock.elapsedRealtime();
         Arrays.fill(pixels, 0, width * height, (byte) 16);
         Arrays.fill(pixels, width * height, pixels.length, (byte) 128);
         submit(0);
         receive(0);
         MediaFormat output = codec.getOutputFormat();
-        byte[] sps = parameterSet(output, "csd-0", 7);
-        byte[] pps = parameterSet(output, "csd-1", 8);
-        out.writeInt(sps.length);
-        out.writeInt(pps.length);
-        out.write(sps);
-        out.write(pps);
+        byte[][] sets = screen ? parameterSets(output.getByteBuffer("csd-0"), 32, 33, 34)
+                : AvcProtocol.encoderParameterSets(output.getByteBuffer("csd-0"), output.getByteBuffer("csd-1"));
+        for (byte[] set : sets) out.writeInt(set.length);
+        for (byte[] set : sets) out.write(set);
         // CameraLink bounds the handshake. A paused session can be idle for longer.
         socket.setSoTimeout(0);
-        Log.i(TAG, codec.getName() + " ready " + width + "x" + height + " " + fps + " fps "
-                + config.bitrate + " bit/s " + (config.keyIntervalMs / 1000.0) + "s key, color "
-                + config.primaries + "/" + config.transfer + "/" + config.matrix + "/" + config.range
-                + ", profile " + config.profile + ", entropy " + config.entropy);
+        if (carplay) {
+            Log.i(TAG, codec.getName() + " ready " + width + "x" + height
+                    + " @" + rate + "fps " + (targetBits / 1000) + "kbps "
+                    + (cbr ? "CBR" : "default") + " BT709");
+        } else {
+            Log.i(TAG, codec.getName() + " ready " + width + "x" + height);
+        }
         // Let the next input reach MediaCodec while the previous frame is encoding.
-        Thread writer = new Thread(() -> drain(socket, out), "camera-avc");
+        Thread writer = new Thread(() -> drain(socket, out, startMs), "video-encoder");
         writer.start();
         try {
             int frames = 0;
+            long lastPtsUs = 0;
+            long lastFrameNs = 0;
             int request;
             while ((request = in.read()) >= 0) {
-                if (frames == 0 || request != 0) {
-                    Bundle sync = new Bundle();
-                    sync.putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0);
-                    codec.setParameters(sync);
-                }
+                int bits = screen ? in.readInt() : 0;  // a new rate, or 0 for the one it has
+                Bundle change = new Bundle();
+                if (frames == 0 || request != 0) change.putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0);
+                if (bits > 0)
+                    change.putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE,
+                            AvcProtocol.clampBitrate(bits, minBits, maxBits));
+                if (!change.isEmpty()) codec.setParameters(change);
                 in.readFully(pixels);
-                submit((long) ++frames * 1000000L / fps);
+                long ptsUs;
+                if (carplay) {
+                    long nowNs = System.nanoTime();
+                    long elapsedUs = (frames == 0) ? (1_000_000L / rate) : (nowNs - lastFrameNs) / 1000L;
+                    ptsUs = AvcProtocol.nextCarPlayPtsUs(lastPtsUs, elapsedUs);
+                    lastPtsUs = ptsUs;
+                    lastFrameNs = nowNs;
+                    ++frames;
+                } else {
+                    ptsUs = ++frames * 1000000L / rate;  // the codec shares its bits out by these
+                }
+                synchronized (submittedPts) {
+                    submittedPts.addLast(ptsUs);
+                }
+                submit(ptsUs);
                 queued.release();
             }
         } finally {
@@ -289,30 +268,50 @@ final class VideoEncoderLink {
         }
     }
 
-    private void drain(LocalSocket socket, DataOutputStream out) {
+    private void drain(LocalSocket socket, DataOutputStream out, long startMs) {
         int frames = 0;
+        int idrFrames = 0;
+        long totalBytes = 0;
         try {
             while (true) {
                 queued.acquire();
-                receive((long) ++frames * 1000000L / fps);
+                long ptsUs;
+                synchronized (submittedPts) {
+                    Long next = submittedPts.pollFirst();
+                    if (next == null) throw new IOException("Missing encoder timestamp");
+                    ptsUs = next;
+                }
+                receive(ptsUs);
+                ++frames;
+                totalBytes += info.size;
                 boolean key = (info.flags & MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0;
-                if (frames == 1 && !key) throw new IOException("AVC stream needs an IDR");
+                if (key) ++idrFrames;
+                if (frames == 1 && !key) throw new IOException("The stream needs an IDR");
                 out.writeInt(key ? info.size : -info.size);
                 out.write(encoded, 0, info.size);
             }
         } catch (InterruptedException done) {
             Thread.currentThread().interrupt();
         } catch (IOException | RuntimeException e) {
-            Log.w(TAG, "AVC output failed", e);
+            Log.w(TAG, "Output failed", e);
             try { socket.shutdownInput(); } catch (IOException ignored) {}
         } finally {
-            Log.i(TAG, codec.getName() + " encoded " + frames + " frames");
+            if (carplay) {
+                long elapsedMs = Math.max(1L, SystemClock.elapsedRealtime() - startMs);
+                String avgFps = String.format(Locale.US, "%.1f", frames * 1000.0 / elapsedMs);
+                long avgKbps = (totalBytes * 8L) / elapsedMs;
+                Log.i(TAG, codec.getName() + " encoded " + frames + " frames ("
+                        + (elapsedMs / 1000L) + "s avgFps=" + avgFps
+                        + " avgKbps=" + avgKbps + " idr=" + idrFrames + ")");
+            } else {
+                Log.i(TAG, codec.getName() + " encoded " + frames + " frames");
+            }
         }
     }
 
     private void submit(long pts) throws IOException {
-        int index = codec.dequeueInputBuffer(5000000);
-        if (index < 0) throw new IOException("AVC input stalled");
+        int index = codec.dequeueInputBuffer(500000);
+        if (index < 0) throw new IOException("Input stalled");
         ByteBuffer buffer = codec.getInputBuffer(index);
         if (stride == width && slice == height) {
             buffer.put(pixels);
@@ -327,12 +326,12 @@ final class VideoEncoderLink {
 
     private void receive(long pts) throws IOException {
         for (;;) {
-            int index = codec.dequeueOutputBuffer(info, 5000000);
-            if (index == MediaCodec.INFO_TRY_AGAIN_LATER) throw new IOException("AVC output stalled");
+            int index = codec.dequeueOutputBuffer(info, 500000);
+            if (index == MediaCodec.INFO_TRY_AGAIN_LATER) throw new IOException("Output stalled");
             if (index < 0) continue;
             try {
                 if ((info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) continue;
-                if (info.size <= 0 || info.presentationTimeUs != pts) throw new IOException("Delayed AVC output");
+                if (info.size <= 0 || info.presentationTimeUs != pts) throw new IOException("Delayed output");
                 if (info.size > encoded.length) encoded = new byte[info.size];
                 codec.getOutputBuffer(index).get(encoded, 0, info.size);
                 return;
@@ -342,11 +341,29 @@ final class VideoEncoderLink {
         }
     }
 
-    private static byte[] parameterSet(MediaFormat format, String name, int type) throws IOException {
-        ByteBuffer data = format.getByteBuffer(name);
-        if ((data == null || !data.hasRemaining()) && "csd-1".equals(name)) {
-            data = format.getByteBuffer("csd-0");
+    /** HEVC's VPS, SPS and PPS, which MediaCodec gives as one Annex B buffer. */
+    private static byte[][] parameterSets(ByteBuffer data, int... types) throws IOException {
+        if (data == null) throw new IOException("No HEVC parameter sets");
+        byte[] all = new byte[data.remaining()];
+        data.get(all);
+        byte[][] sets = new byte[types.length][];
+        for (int at = startCode(all, 0); at < all.length; ) {
+            int begin = at + 3, end = startCode(all, begin);
+            at = end;
+            // A four-byte start code's first zero is not the previous unit's.
+            while (end > begin && all[end - 1] == 0) --end;
+            if (end == begin) continue;
+            int type = all[begin] >> 1 & 63;
+            for (int i = 0; i < types.length; i++)
+                if (type == types[i] && sets[i] == null) sets[i] = Arrays.copyOfRange(all, begin, end);
         }
-        return AvcProtocol.encoderParameterSet(data, type);
+        for (byte[] set : sets) if (set == null) throw new IOException("Incomplete HEVC parameter sets");
+        return sets;
+    }
+
+    private static int startCode(byte[] bytes, int from) {
+        for (int i = from; i + 3 <= bytes.length; i++)
+            if (bytes[i] == 0 && bytes[i + 1] == 0 && bytes[i + 2] == 1) return i;
+        return bytes.length;
     }
 }

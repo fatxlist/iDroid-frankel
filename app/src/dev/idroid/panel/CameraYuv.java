@@ -7,30 +7,10 @@ import java.nio.ByteBuffer;
 /** Packs Camera2 YUV_420_888 into the guest's NV12 frame. One scratch buffer per reader. */
 final class CameraYuv {
     private static final int ROWS = 16;
-    // Set by DisplayLink after it loads app/jni's library. Keep the flag here, rather than
-    // referring to DisplayLink, so the standalone Java test needs no Android classes.
-    static boolean nativePack;
     private final int width, height, rotation;
     private final byte[] scratch;
-    private final boolean nativePreview;
-
-    private static native boolean packChroma(byte[] dst, int offset, ByteBuffer u, int up,
-            ByteBuffer v, int vp, int stride, int width, int rows, boolean rotate);
-    private static native boolean packLuma(byte[] dst, int offset, ByteBuffer y, int yp,
-            int stride, int width, int height, int rotation);
-    static native boolean toVideoRange8(byte[] data, int chromaOffset);
-
-    private static native boolean pack(byte[] dst, int start, int width, int height,
-                                       ByteBuffer y, int yPos, int yRow, int yPixel,
-                                       ByteBuffer u, int uPos, int uRow, int uPixel,
-                                       ByteBuffer v, int vPos, int vRow, int vPixel);
 
     CameraYuv(int width, int height, int rotation) {
-        this(width, height, rotation, false);
-    }
-
-    CameraYuv(int width, int height, int rotation, boolean nativePreview) {
-        this.nativePreview = nativePreview;
         this.width = width;
         this.height = height;
         this.rotation = rotation;
@@ -39,24 +19,9 @@ final class CameraYuv {
 
     void copy(byte[] dst, int start, ByteBuffer y, int yRow, int yPixel,
               ByteBuffer u, int uRow, int uPixel, ByteBuffer v, int vRow, int vPixel) {
-        if (rotation == 0 && nativePack &&
-                pack(dst, start, width, height,
-                        y, y.position(), yRow, yPixel,
-                        u, u.position(), uRow, uPixel,
-                        v, v.position(), vRow, vPixel))
-            return;
         int uv = start + width * height;
-        if (!(nativePreview && yPixel == 1 && y.isDirect()
-                && packLuma(dst, start, y, y.position(), yRow, width, height, rotation))) {
-            plane(y, yRow, yPixel, dst, start, width, height, 1);
-        }
+        plane(y, yRow, yPixel, dst, start, width, height, 1);
         if ((rotation == 0 || rotation == 180) && uPixel == vPixel && (uPixel == 1 || uPixel == 2)) {
-            if (nativePreview && uPixel == 2 && uRow == vRow && u.isDirect() && v.isDirect()) {
-                long span = (long) (height / 2 - 1) * uRow + width - 1;
-                if (span <= u.remaining() && span <= v.remaining()
-                        && packChroma(dst, uv, u, u.position(), v, v.position(), uRow,
-                                      width, height / 2, rotation == 180)) return;
-            }
             chroma(u, uRow, v, vRow, uPixel, dst, uv);
         } else {
             plane(u, uRow, uPixel, dst, uv, width / 2, height / 2, 2);
@@ -68,10 +33,7 @@ final class CameraYuv {
     // at the final Cb, so read the last Cr from V even when the rows are packed.
     void copyNv12Direct(byte[] dst, int start, ByteBuffer y, int yRow,
                         ByteBuffer u, int uRow, ByteBuffer v, int vRow) {
-        if (!(nativePreview && y.isDirect()
-                && packLuma(dst, start, y, y.position(), yRow, width, height, 0))) {
-            plane(y, yRow, 1, dst, start, width, height, 1);
-        }
+        plane(y, yRow, 1, dst, start, width, height, 1);
         int uv = start + width * height;
         int pu = u.position(), pv = v.position();
         int halfH = height / 2;
@@ -209,5 +171,71 @@ final class CameraYuv {
             }
             at += dy * n;
         }
+    }
+
+    /** EXIF orientation tag rotation in clockwise degrees (matching android.media.ExifInterface). */
+    static int exifRotationDegrees(int exifOrientation) {
+        switch (exifOrientation) {
+            case 6: // ORIENTATION_ROTATE_90
+            case 7: // ORIENTATION_TRANSVERSE
+                return 90;
+            case 3: // ORIENTATION_ROTATE_180
+            case 4: // ORIENTATION_FLIP_VERTICAL
+                return 180;
+            case 8: // ORIENTATION_ROTATE_270
+            case 5: // ORIENTATION_TRANSPOSE
+                return 270;
+            default:
+                return 0;
+        }
+    }
+
+    /** Whether the EXIF orientation tag includes a horizontal mirror before rotation. */
+    static boolean exifFlipHorizontal(int exifOrientation) {
+        return exifOrientation == 2 || exifOrientation == 4
+                || exifOrientation == 5 || exifOrientation == 7;
+    }
+
+    /**
+     * Converts two consecutive ARGB_8888 rows of even width {@code w} into two Y rows and
+     * one interleaved CbCr row using video-range (420v) ITU-R BT.601 coefficients
+     * (Y in [16, 235], Cb/Cr in [16, 240]) to match the guest's StillImage format.
+     */
+    static void argbRowPairToNv12(int[] twoRows, int w, byte[] dst, int yOff, int uvOff) {
+        int yOff2 = yOff + w;
+        for (int x = 0; x < w; x += 2) {
+            int p00 = twoRows[x];
+            int p01 = twoRows[x + 1];
+            int p10 = twoRows[w + x];
+            int p11 = twoRows[w + x + 1];
+
+            int r00 = (p00 >> 16) & 0xff, g00 = (p00 >> 8) & 0xff, b00 = p00 & 0xff;
+            int r01 = (p01 >> 16) & 0xff, g01 = (p01 >> 8) & 0xff, b01 = p01 & 0xff;
+            int r10 = (p10 >> 16) & 0xff, g10 = (p10 >> 8) & 0xff, b10 = p10 & 0xff;
+            int r11 = (p11 >> 16) & 0xff, g11 = (p11 >> 8) & 0xff, b11 = p11 & 0xff;
+
+            dst[yOff + x] = (byte) luma(r00, g00, b00);
+            dst[yOff + x + 1] = (byte) luma(r01, g01, b01);
+            dst[yOff2 + x] = (byte) luma(r10, g10, b10);
+            dst[yOff2 + x + 1] = (byte) luma(r11, g11, b11);
+
+            int ra = (r00 + r01 + r10 + r11 + 2) >> 2;
+            int ga = (g00 + g01 + g10 + g11 + 2) >> 2;
+            int ba = (b00 + b01 + b10 + b11 + 2) >> 2;
+
+            int cb = ((-9714 * ra - 19070 * ga + 28784 * ba + 32768) >> 16) + 128;
+            int cr = ((28784 * ra - 24103 * ga - 4681 * ba + 32768) >> 16) + 128;
+
+            dst[uvOff + x] = (byte) clampRange(cb, 16, 240);
+            dst[uvOff + x + 1] = (byte) clampRange(cr, 16, 240);
+        }
+    }
+
+    private static int luma(int r, int g, int b) {
+        return clampRange(16 + ((16829 * r + 33039 * g + 6416 * b + 32768) >> 16), 16, 235);
+    }
+
+    private static int clampRange(int v, int lo, int hi) {
+        return v < lo ? lo : (v > hi ? hi : v);
     }
 }

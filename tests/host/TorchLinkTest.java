@@ -55,6 +55,122 @@ public final class TorchLinkTest {
         check((statusFlags(s) & TorchLinkState.FLAG_AVAILABLE) != 0, "Android's torch is back");
     }
 
+    // Opening a camera while the guest already owns the torch ON must preserve availability across
+    // Android's onTorchModeUnavailable callback and carry ON into the opening camera session.
+    private static void testCameraTakeoverPreservesAvailabilityAndOnState() {
+        TorchLinkState s = newFlashState(5);
+        long e1 = s.onLocalOnSucceeded(4);
+        s.onTorchModeChanged(true, 4);
+        s.onOwnershipBarrier(e1);
+        check(s.isOwnedOn(), "torch starts owned ON");
+
+        boolean carryOn = s.beginCameraTakeover();
+        check(carryOn, "camera takeover carries iDroid-owned ON state");
+        check(s.isOwnedOn(), "standalone ownership stays provisional until Android confirms takeover");
+        check((statusFlags(s) & TorchLinkState.FLAG_AVAILABLE) != 0
+                && (statusFlags(s) & TorchLinkState.FLAG_ON) != 0,
+                "takeover keeps torch available and ON before openCamera completes");
+
+        // Android reports standalone torch unavailable once openCamera() acquires the sensor.
+        s.onTorchModeUnavailable();
+        check(!s.isOwnedOn(), "onTorchModeUnavailable clears standalone ownership");
+        check((statusFlags(s) & TorchLinkState.FLAG_AVAILABLE) != 0
+                && (statusFlags(s) & TorchLinkState.FLAG_ON) != 0,
+                "onTorchModeUnavailable during open must not drop availability or carried ON");
+        s.confirmCameraStreaming(true);
+        check(!s.endCamera(), "confirmed camera close needs no standalone release");
+
+        // Opening a dark camera also keeps availability up across onTorchModeUnavailable.
+        TorchLinkState dark = newFlashState(5);
+        check(!dark.beginCameraTakeover(), "dark takeover starts OFF");
+        dark.onTorchModeUnavailable();
+        check((statusFlags(dark) & TorchLinkState.FLAG_AVAILABLE) != 0
+                && (statusFlags(dark) & TorchLinkState.FLAG_ON) == 0,
+                "dark opening camera stays available while waiting for guest TorchLevel");
+        dark.setCameraOn(true);
+        check((statusFlags(dark) & TorchLinkState.FLAG_ON) != 0 && statusLevel(dark) == 1.0f,
+                "camera session confirms torch ON once repeating request starts");
+    }
+
+    // If openCamera() fails before Android takes the standalone LED away, standalone ownership
+    // must survive so a subsequent RELEASE or shutdown turns off the still-lit flashlight.
+    private static void testFailedCameraOpenPreservesStandaloneOwnership() {
+        TorchLinkState s = newFlashState(5);
+        long e1 = s.onLocalOnSucceeded(3);
+        s.onTorchModeChanged(true, 3);
+        s.onOwnershipBarrier(e1);
+        check(s.beginCameraTakeover(), "takeover carries ON");
+
+        // Camera open fails before onTorchModeUnavailable or confirmCameraStreaming.
+        check(!s.endCamera(), "failed open without guest OFF leaves standalone torch owned");
+        check(s.isOwnedOn() && s.isOn(), "standalone flashlight remains owned and ON");
+        check(s.beginReleaseIfOwned(true, true) == TorchLinkState.RELEASE_OFF_EXPECT_CB,
+                "RELEASE after failed camera open still turns off standalone flashlight");
+
+        // If the guest asked for OFF during the provisional open before it failed, endCamera()
+        // tells TorchLink to turn off the still-lit standalone LED immediately.
+        TorchLinkState s2 = newFlashState(5);
+        long e2 = s2.onLocalOnSucceeded(4);
+        s2.onTorchModeChanged(true, 4);
+        s2.onOwnershipBarrier(e2);
+        check(s2.beginCameraTakeover(), "takeover carries ON");
+        s2.onCameraTorchRequested(false);
+        check(s2.endCamera(), "guest OFF during failed provisional open triggers standalone OFF");
+
+        // An intervening external OFF during a provisional open must still revoke ownership.
+        TorchLinkState s3 = newFlashState(5);
+        long e3 = s3.onLocalOnSucceeded(4);
+        s3.onTorchModeChanged(true, 4);
+        s3.onOwnershipBarrier(e3);
+        check(s3.beginCameraTakeover(), "takeover carries ON");
+        s3.onTorchModeChanged(false, 0);
+        check(!s3.endCamera(), "external OFF already turned off standalone torch");
+        check(!s3.isOwnedOn(), "external OFF during provisional open revokes ownership");
+        check(!s3.beginCameraTakeover(), "revoked standalone torch is not replayed on next open");
+    }
+
+    // A restart ON arriving while the previous CameraDevice is closing must be carried into the
+    // replacement camera session on cameraOpening(), unless superseded by OFF/RELEASE.
+    private static void testTorchOnDuringCameraCloseCarriesIntoReplacement() {
+        TorchLinkState s = newFlashState(5);
+        check(!s.beginCameraTakeover(), "initial session starts dark");
+        s.onTorchModeUnavailable();
+        s.confirmCameraStreaming(false);
+
+        // Guest sends restart ON right before or during previous CameraDevice.close() —
+        // even if the old camera never applied it before releaseCamera() calls endCamera().
+        s.onCameraTorchRequested(true);
+        check(!s.endCamera(), "confirmed camera close needs no standalone OFF");
+        // Post-close availability callback (false while standalone LED is off) preserves carry-over.
+        s.onTorchModeChanged(false, 0);
+        check(s.beginCameraTakeover(), "ON during previous close carries into replacement camera");
+        s.confirmCameraStreaming(true);
+        check((statusFlags(s) & TorchLinkState.FLAG_ON) != 0, "replacement session is lit");
+
+        // If OFF or RELEASE arrives during or after close, replacement starts dark.
+        s.onCameraTorchRequested(true);
+        check(!s.endCamera(), "close completes");
+        s.beginReleaseIfOwned(true, true);
+        check(!s.beginCameraTakeover(), "intervening RELEASE clears pending restart ON");
+
+        // Explicit OFF while closing clears desired ON before endCamera().
+        s.onTorchModeUnavailable();
+        s.confirmCameraStreaming(false);
+        s.onCameraTorchRequested(true);
+        s.onCameraTorchRequested(false);
+        check(!s.endCamera(), "close after OFF");
+        check(!s.beginCameraTakeover(), "OFF before close prevents carry-over");
+
+        // External Android standalone torch activity after close clears pending restart ON.
+        s.onTorchModeUnavailable();
+        s.confirmCameraStreaming(false);
+        s.onCameraTorchRequested(true);
+        check(!s.endCamera(), "close with pending restart ON");
+        s.onTorchModeChanged(true, 3);
+        s.onTorchModeChanged(false, 0);
+        check(!s.beginCameraTakeover(), "external standalone torch cycle clears pending restart ON");
+    }
+
     // Delayed OFF from an earlier local OFF arrives BEFORE the new ON's barrier,
     // and the new ON's callback arrives AFTER the barrier: ownership and published ON status
     // must both survive without emitting a stale OFF.
@@ -329,6 +445,9 @@ public final class TorchLinkTest {
 
     public static void main(String[] args) {
         testOpenCameraTakesTheTorchsPlace();
+        testCameraTakeoverPreservesAvailabilityAndOnState();
+        testFailedCameraOpenPreservesStandaloneOwnership();
+        testTorchOnDuringCameraCloseCarriesIntoReplacement();
         testDelayedOffBeforeBarrierAndOnAfter();
         testDelayedOffAfterBarrierAndOnAfter();
         testRapidSuccessiveToggles();

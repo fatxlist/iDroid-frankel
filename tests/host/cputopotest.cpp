@@ -6,12 +6,14 @@
 #include <initializer_list>
 
 #include "../../kernel/cpu_topo.h"
+#include "../../kernel/home_cores.h"
 
 namespace idroid {
 void logf(const char*, ...) {}
 }  // namespace idroid
 
 namespace cpu_topo = idroid::cpu_topo;
+namespace home_cores = idroid::home_cores;
 
 static int failures;
 
@@ -38,6 +40,15 @@ static bool has_exact_cpus(const cpu_set_t& set, std::initializer_list<int> want
 }
 
 int main() {
+  {
+    check(!home_cores::before_clone().owns_lock(), "no placement lock without a watcher");
+    home_cores::Placement state;
+    home_cores::owner = &state;
+    check(!home_cores::needs_watcher(false) && !state.enabled, "exec of a different image disables placement");
+    check(!home_cores::needs_watcher(true) && state.enabled, "reuse the watcher on exec");
+    check(home_cores::before_clone().owns_lock(), "serialize main thread creation with placement");
+    home_cores::owner = nullptr;
+  }
   // 1. parse_cpu_list: spaces, ranges, commas, duplicates, empty/whitespace
   {
     cpu_set_t s;
@@ -177,6 +188,20 @@ int main() {
         make_policy(4608000, "6-7"),
     };
     const cpu_topo::Info het = cpu_topo::classify(8, p26, 2);
+    cpu_set_t fast{}, allowed = het.all_mask;
+    check(home_cores::choose(het, allowed, &fast) && has_exact_cpus(fast, {6, 7}),
+          "Home first frame uses both allowed faster cores");
+    CPU_CLR(6, &allowed);
+    check(!home_cores::choose(het, allowed, &fast), "never pin the Home thread to a single CPU");
+    check(!home_cores::choose(het, het.p_mask, &fast), "no affinity change when already confined");
+    check(!home_cores::remaining(0, UINT32_MAX) && !home_cores::remaining(4, 5) &&
+              !home_cores::remaining(5, 5) && home_cores::remaining(5, UINT32_MAX) == 6,
+          "Home placement deadline handles cancellation, expiration and wrap");
+    check(home_cores::touch_starts(0) && !home_cores::touch_cancels(0) &&
+              !home_cores::touch_starts(1) && !home_cores::touch_cancels(1) &&
+              home_cores::touch_starts(2) && !home_cores::touch_cancels(2) &&
+              !home_cores::touch_starts(3) && home_cores::touch_cancels(3),
+          "Home touch phase starts/refreshes on down and lift, cancels only on cancel");
     check(cpu_topo::qos_max_parallelism(het, 0, 0x3) == 2,
           "het 2P+6E realtime returns p_cpus");
     check(cpu_topo::qos_max_parallelism(het, 0, 0x2) == 2,
@@ -198,6 +223,8 @@ int main() {
           "het 2P+6E cluster-shared returns ENOTSUP (-2)");
 
     const cpu_topo::Info hom = cpu_topo::classify(8, nullptr, 0);
+    cpu_set_t target{};
+    check(!home_cores::choose(hom, hom.all_mask, &target), "no Home affinity on a homogeneous CPU");
     check(cpu_topo::qos_max_parallelism(hom, 0, 0x3) == 8 &&
               cpu_topo::qos_max_parallelism(hom, 1, 0x1) == 8 &&
               cpu_topo::qos_max_parallelism(hom, 6, 0x1) == 8 &&
@@ -438,32 +465,27 @@ int main() {
     cpu_topo::fill_cpu_to_cluster(het, small_buf, 5);
     check(small_buf[0] == 0 && small_buf[3] == 0 && small_buf[4] == 1 && small_buf[5] == 0xAA,
           "fill_cpu_to_cluster respects buffer length");
-  }
 
-  // 13. Tensor G5 3-tier topology (2xA520 + 5xA725 + 1xX4)
-  {
-    const cpu_topo::Policy g5[] = {
-        make_policy(2246400, "0-1"),
-        make_policy(3052800, "2-6"),
-        make_policy(3782400, "7"),
+    // What the guest reads as TPIDR_EL0: the CPU's number, its cluster from bit 12.
+    check(cpu_topo::cpu_register(het, 0) == 0 && cpu_topo::cpu_register(het, 3) == 3 &&
+              cpu_topo::cpu_register(het, 4) == 0x1004 && cpu_topo::cpu_register(het, 7) == 0x1007 &&
+              cpu_topo::cpu_register(rev, 1) == 0x1001 && cpu_topo::cpu_register(hom, 7) == 7,
+          "cpu_register packs the CPU and its cluster");
+    // Threads started one after the other alternate between the clusters, whichever is the
+    // larger, and in each go through all its CPUs.
+    auto alternates = [](const cpu_topo::Info& t) {
+      uint32_t cpus = 0;
+      for (uint32_t n = 0; n < 16; ++n) {
+        const uint32_t cpu = cpu_topo::thread_cpu(t, n);
+        if (cpu >= 8 || !CPU_ISSET(cpu, n % 2 == 0 ? &t.p_mask : &t.e_mask)) return false;
+        cpus |= 1u << cpu;
+      }
+      return cpus == 0xFF;
     };
-    const cpu_topo::Info tg5 = cpu_topo::classify(8, g5, 3);
-    check(tg5.heterogeneous && tg5.e_cpus == 2 && tg5.p_cpus == 6 &&
-              tg5.prime_cpus == 1 && tg5.mid_p_cpus == 5 &&
-              has_exact_cpus(tg5.e_mask, {0, 1}) &&
-              has_exact_cpus(tg5.mid_p_mask, {2, 3, 4, 5, 6}) &&
-              has_exact_cpus(tg5.prime_mask, {7}) &&
-              has_exact_cpus(tg5.no_prime_mask, {0, 1, 2, 3, 4, 5, 6}),
-          "Tensor G5 2+5+1 classifies prime cpu 7 and no_prime 0-6");
-
-    // 2-cluster SoC leaves prime_cpus == 0 and no_prime_mask == all_mask.
-    const cpu_topo::Policy two[] = {
-        make_policy(1800000, "0-3"),
-        make_policy(2800000, "4-7"),
-    };
-    const cpu_topo::Info t2 = cpu_topo::classify(8, two, 2);
-    check(t2.prime_cpus == 0 && has_exact_cpus(t2.no_prime_mask, {0, 1, 2, 3, 4, 5, 6, 7}),
-          "2-cluster SoC keeps prime_cpus == 0 and full no_prime_mask");
+    check(alternates(het) && alternates(rev), "consecutive threads alternate between the clusters");
+    uint32_t cpus = 0;
+    for (uint32_t n = 13; n < 21; ++n) cpus |= 1u << cpu_topo::thread_cpu(hom, n);
+    check(cpus == 0xFF && cpu_topo::thread_cpu(het, UINT32_MAX) < 8, "one cluster: every CPU in turn");
   }
 
   printf("cputopotest: %s\n", failures == 0 ? "PASS" : "FAIL");

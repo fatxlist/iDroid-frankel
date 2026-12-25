@@ -46,9 +46,6 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
     private RandomAccessFile lockRaf;
     private FileLock publisherLock;
     private Network defaultNetwork;
-    // During a callback ConnectivityManager can still return the previous routes
-    // and DNS servers. Keep the delivered snapshot until handover or loss.
-    private LinkProperties defaultProperties;
     private final LinkedHashSet<Network> vpnNetworks = new LinkedHashSet<>();
     private final HashMap<Network, NetworkCapabilities> capabilities = new HashMap<>();
 
@@ -131,17 +128,11 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
             current = new NetworkLink(cm, home);
             current.defaultNetwork = cm.getActiveNetwork();
             cm.registerDefaultNetworkCallback(current);
-            // The default callback covers Android's selected network, including
-            // a default VPN. Failure to monitor additional VPNs must not tear it down.
-            try {
-                NetworkRequest vpnReq = new NetworkRequest.Builder()
-                        .addTransportType(NetworkCapabilities.TRANSPORT_VPN)
-                        .removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
-                        .build();
-                cm.registerNetworkCallback(vpnReq, current.vpnCallback);
-            } catch (RuntimeException e) {
-                Log.w("iDroid", "Additional VPN monitoring unavailable", e);
-            }
+            NetworkRequest vpnReq = new NetworkRequest.Builder()
+                    .addTransportType(NetworkCapabilities.TRANSPORT_VPN)
+                    .removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                    .build();
+            cm.registerNetworkCallback(vpnReq, current.vpnCallback);
             current.refreshAll();
             current.acquireLock();
         } catch (RuntimeException e) {
@@ -158,10 +149,7 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
     @Override public void onAvailable(Network network) {
         synchronized (NetworkLink.class) {
             if (current != this) return;
-            if (!network.equals(defaultNetwork)) {
-                capabilities.remove(network);
-                defaultProperties = null;
-            }
+            if (!network.equals(defaultNetwork)) capabilities.remove(network);
             defaultNetwork = network;
             refreshAll();
         }
@@ -169,8 +157,8 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
 
     @Override public void onLinkPropertiesChanged(Network network, LinkProperties properties) {
         synchronized (NetworkLink.class) {
-            if (current != this || !network.equals(defaultNetwork)) return;
-            defaultProperties = properties;
+            if (current != this) return;
+            defaultNetwork = network;
             refreshAll();
         }
     }
@@ -186,10 +174,7 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
     @Override public void onLost(Network network) {
         synchronized (NetworkLink.class) {
             if (current != this) return;
-            if (network.equals(defaultNetwork)) {
-                defaultNetwork = null;
-                defaultProperties = null;
-            }
+            if (network.equals(defaultNetwork)) defaultNetwork = null;
             capabilities.remove(network);
             refreshAll();
         }
@@ -202,10 +187,6 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
     // Usable IPv4 prefixes can describe a full default with /0, two /1s,
     // four /2s, or a mixture. Merge their coverage rather than special-casing /1.
     private static boolean hasFullV4Default(LinkProperties lp) {
-        return coversV4(lp, 1L << 32);
-    }
-
-    private static boolean coversV4(LinkProperties lp, long limit) {
         if (lp == null) return false;
         List<long[]> ranges = new ArrayList<>();
         for (RouteInfo r : lp.getRoutes()) {
@@ -223,7 +204,7 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
         for (long[] range : ranges) {
             if (range[0] > end) return false;
             end = Math.max(end, range[1]);
-            if (end >= limit) return true;
+            if (end == (1L << 32)) return true;
         }
         return false;
     }
@@ -238,7 +219,7 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
         for (Network vpn : vpnNetworks) {
             if (vpn == null || seen.contains(vpn)) continue;
             try {
-                LinkProperties lp = propertiesFor(vpn);
+                LinkProperties lp = cm.getLinkProperties(vpn);
                 if (hasFullV4Default(lp)) {
                     seen.add(vpn);
                     out.add(snapshot(vpn, lp));
@@ -252,7 +233,7 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
         }
         if (def != null && !seen.contains(def)) {
             try {
-                LinkProperties lp = propertiesFor(def);
+                LinkProperties lp = cm.getLinkProperties(def);
                 if (lp != null) {
                     seen.add(def);
                     out.add(snapshot(def, lp));
@@ -266,37 +247,20 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
     private static final class LinkSnapshot {
         final LinkProperties properties;
         final int flags;
-        final boolean validatedDefault;
-        LinkSnapshot(LinkProperties properties, int flags, boolean validatedDefault) {
-            this.validatedDefault = validatedDefault;
+        LinkSnapshot(LinkProperties properties, int flags) {
             this.properties = properties;
             this.flags = flags;
         }
-    }
-
-    private LinkProperties propertiesFor(Network network) {
-        return network.equals(defaultNetwork) && defaultProperties != null
-                ? defaultProperties : cm.getLinkProperties(network);
     }
 
     private LinkSnapshot snapshot(Network network, LinkProperties properties) {
         int value = indexBits(properties.getInterfaceName());
         // The delivered callback is authoritative; a synchronous query inside
         // that callback can still return the preceding capabilities.
-        boolean validatedDefault = false;
-        try {
-            NetworkCapabilities caps = capabilities.containsKey(network)
-                    ? capabilities.get(network) : cm.getNetworkCapabilities(network);
-            value |= flags(caps);
-            validatedDefault = network.equals(defaultNetwork) && caps != null
-                    && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
-                    && (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
-                        // A split tunnel is not a default. Only tolerate omission
-                        // of multicast and reserved space (224.0.0.0 and up).
-                        ? coversV4(properties, 224L << 24)
-                        : caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN));
-        } catch (RuntimeException ignored) { }
-        return new LinkSnapshot(properties, value, validatedDefault);
+        try { value |= flags(capabilities.containsKey(network)
+                ? capabilities.get(network) : cm.getNetworkCapabilities(network)); }
+        catch (RuntimeException ignored) { }
+        return new LinkSnapshot(properties, value);
     }
 
     // network-v4 uses the transport bits and host index from tiann/iDroid #1685.
@@ -308,7 +272,6 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
                 || (Build.VERSION.SDK_INT >= 30 &&
                     caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_TEMPORARILY_NOT_METERED));
         if (!unmetered) value |= 64;
-        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) value |= 128;
         if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
                 && !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
             if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) value |= 2;
@@ -366,10 +329,6 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
             try (DataOutputStream out = new DataOutputStream(new FileOutputStream(tmp))) {
                 for (LinkSnapshot snapshot : snapshots) {
                     LinkProperties properties = snapshot.properties;
-                    // A validated default may omit a stacked /0 or exclude reserved
-                    // ranges (VPN). Report a direct en0 path only for the selected
-                    // network. ikernel matches the live source, and Android still
-                    // routes each socket, including any VPN exclusions.
                     boolean hasDefault = hasFullV4Default(properties);
                     byte[] gateway = hasDefault ? selectDefaultGateway(properties.getRoutes()) : new byte[4];
                     for (LinkAddress a : properties.getLinkAddresses()) {
@@ -383,7 +342,7 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
                         out.write(addrBytes);
                         out.writeInt(mask);
                         out.write(gateway);
-                        out.writeInt(snapshot.flags | (hasDefault || snapshot.validatedDefault ? 1 : 0));
+                        out.writeInt(snapshot.flags | (hasDefault ? 1 : 0));
                     }
                 }
             }

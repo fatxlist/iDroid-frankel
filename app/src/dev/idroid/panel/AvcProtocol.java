@@ -7,19 +7,30 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.HashSet;
 
-/** One admission byte followed by IAV1 (AVC) or IHV1 (HEVC) framing with big-endian u32s. */
+/** VideoToolbox link framing. All lengths and tags are big-endian u32s. */
 final class AvcProtocol {
+    // Bit 5 was the unfenced surface protocol. Never advertise it to an older guest.
+    static final int AVC = 1, HEVC = 2, AERIAL = 4, VP9 = 8, AV1 = 16, SURFACES = 64;
+    static final int AERIAL_REQUEST = 0x49484130; // IHA0
     // 首字节与旧版的固定回复 1 区分。工厂此时没有 SPS，不能先接管再判断位深。
     static int admission(boolean avc, boolean hevcMain, boolean hevcMain10P010) {
-        return 0x80 | (avc ? 1 : 0) | (hevcMain && hevcMain10P010 ? 2 : 0);
+        return 0x80 | (avc ? AVC : 0) | (hevcMain && hevcMain10P010 ? HEVC : 0);
     }
 
-    private static final int MAX_SAMPLE = 4 * 1024 * 1024;
+    /** Clamps a requested encoder bitrate into a codec's advertised [min, max] range. */
+    static int clampBitrate(int requested, int min, int max) {
+        if (max <= 0 || min > max) return requested;
+        if (requested < min) return min;
+        if (requested > max) return max;
+        return requested;
+    }
+
+    static final int MAX_SAMPLE = 4 * 1024 * 1024;
     private static final int MAX_PENDING = 64;
     private static final byte[] VIDEO_Y = videoLevels(235);
     private static final byte[] VIDEO_UV = videoLevels(240);
-    final int width, height;
-    final boolean hevc, tenBit;
+    final int width, height, panelWidth, panelHeight;
+    final boolean hevc, tenBit, aerial, surfaces, vp9, av1;
     final ByteBuffer sps, pps, csd0;
     private final DataInputStream in;
     private final HashSet<Long> pending = new HashSet<>();
@@ -32,6 +43,12 @@ final class AvcProtocol {
         for (int i = 0; i < table.length; i++) table[i] = (byte) (16 + (i * (peak - 16) + 127) / 255);
         return table;
     }
+
+    // Direct slices start at the crop and the destination is writable, with
+    // the given byte offset from the first luma sample to the Cb/Cr plane.
+    static native boolean packNative(ByteBuffer dst, int offset, ByteBuffer y, int yRow,
+                                     ByteBuffer u, int uRow, ByteBuffer v, int vRow,
+                                     int width, int height, boolean tenBit, boolean fullRange);
 
     // P010's Cb plane is interleaved Cb/Cr, but its view can end at the last Cb.
     // Read the last pair's Cr from its own view. No row padding crosses the wire.
@@ -83,27 +100,43 @@ final class AvcProtocol {
     void toVideoRange(byte[] nv12, boolean fullRange) {
         if (!fullRange) return;
         int chroma = width * height;
-        if (tenBit) {
+        if (tenBit && !aerial) {
             P010.convert(nv12, 0, 2 * chroma, P010.Y);
             P010.convert(nv12, 2 * chroma, nv12.length, P010.UV);
             return;
         }
-        if (DisplayLink.LOADED && CameraYuv.toVideoRange8(nv12, chroma)) return;
         for (int i = 0; i < chroma; i++) nv12[i] = VIDEO_Y[nv12[i] & 255];
         for (int i = chroma; i < nv12.length; i++) nv12[i] = VIDEO_UV[nv12[i] & 255];
     }
 
-    AvcProtocol(DataInputStream in) throws IOException {
+    AvcProtocol(DataInputStream in, int magic, boolean aerialReady) throws IOException {
         this.in = in;
-        int magic = in.readInt();
-        hevc = magic == 0x49485631;
-        if (!hevc && magic != 0x49415631) throw new IOException("Bad video header");
+        surfaces = (magic & 0x80000000) != 0;
+        magic &= 0x7fffffff;
+        aerial = magic == 0x49485632;
+        if (aerial != aerialReady) throw new IOException("Unexpected Aerial header");
+        hevc = aerial || magic == 0x49485631;
+        vp9 = magic == 0x49565039; // IVP9
+        av1 = magic == 0x49414f31; // IAO1 (IAV1 already denotes AVC)
+        if (!hevc && !vp9 && !av1 && magic != 0x49415631) throw new IOException("Bad video header");
         width = in.readInt();
         height = in.readInt();
         if (width <= 0 || height <= 0 || ((width | height) & 1) != 0 ||
                 width > 4096 || height > 4096 || width * height > 4096 * 2304)
             throw new IOException("Bad dimensions");
-        if (hevc) {
+        panelWidth = aerial ? in.readInt() : 0;
+        panelHeight = aerial ? in.readInt() : 0;
+        if (vp9 || av1) {
+            int n = in.readInt();
+            if (n < 0 || n > 65535) throw new IOException("Bad configuration length");
+            byte[] record = new byte[n];
+            in.readFully(record);
+            tenBit = n != 0 && configurationDepth(record);
+            sps = pps = null;
+            // MediaCodec accepts av1C. Its optional VP9 CodecPrivate is
+            // a different format from vpcC, so use the in-band headers.
+            csd0 = av1 && n != 0 ? ByteBuffer.wrap(record) : null;
+        } else if (hevc) {
             ByteBuffer vps = parameter(32);
             sps = parameter(33);
             pps = parameter(34);
@@ -117,6 +150,60 @@ final class AvcProtocol {
             csd0 = sps;
             tenBit = false;
         }
+    }
+
+    // WebM VP Codec ISO Media File Format Binding §2 and AV1 ISOBMFF §2.3.
+    // Limit the bridge to the 4:2:0 profiles supported by the pixel pool.
+    private boolean configurationDepth(byte[] b) throws IOException {
+        if (vp9) {
+            if (b.length < 12 || b[0] != 1 || b[1] != 0 || b[2] != 0 || b[3] != 0 ||
+                    ((b[10] & 255) << 8 | b[11] & 255) != b.length - 12)
+                throw new IOException("Invalid vpcC");
+            int depth = (b[6] & 255) >> 4;
+            if ((b[6] & 14) > 2 || !(b[4] == 0 && depth == 8 || b[4] == 2 && depth == 10))
+                throw new IOException("Unsupported VP9 profile");
+            return depth == 10;
+        }
+        if (b.length < 4 || (b[0] & 255) != 0x81 || (b[1] & 0xe0) != 0 || (b[2] & 0x3c) != 0x0c)
+            throw new IOException("Unsupported av1C");
+        return (b[2] & 0x40) != 0;
+    }
+
+    // Camera mode 8 accepts exactly one SPS/PPS pair. Only a missing or
+    // empty csd-1 lets the PPS follow the SPS in csd-0. Consume duplicates
+    // of the codec buffers so their positions, limits and byte order stay intact.
+    static byte[][] encoderParameterSets(ByteBuffer csd0, ByteBuffer csd1) throws IOException {
+        if (csd0 == null) throw new IOException("Missing AVC configuration");
+        ByteBuffer first = csd0.duplicate();
+        ByteBuffer second = csd1 == null || !csd1.hasRemaining() ? first : csd1.duplicate();
+        byte[] sps = readEncoderParameter(first, 7);
+        byte[] pps = readEncoderParameter(second, 8);
+        if (first.hasRemaining() || second.hasRemaining()) throw new IOException("Extra AVC parameter set");
+        return new byte[][]{sps, pps};
+    }
+
+    // H.264 Annex B: start codes and trailing zero bytes are outside each NAL.
+    private static byte[] readEncoderParameter(ByteBuffer data, int type) throws IOException {
+        int pos = data.position(), end = data.limit();
+        while (pos < end && data.get(pos) == 0) ++pos;
+        if (pos - data.position() < 2 || pos == end || data.get(pos) != 1)
+            throw new IOException("Expected Annex B parameter set");
+        int start = ++pos, zeros = 0;
+        while (pos < end) {
+            byte b = data.get(pos);
+            if (b == 1 && zeros >= 2) break;
+            zeros = b == 0 ? zeros + 1 : 0;
+            ++pos;
+        }
+        int size = pos - zeros - start;
+        if (size < 2 || size > 65535) throw new IOException("Bad AVC parameter size");
+        int header = data.get(start) & 255;
+        if ((header & 0x9f) != type || (header & 0x60) == 0) throw new IOException("Unexpected AVC parameter set");
+        byte[] result = new byte[size];
+        data.position(start);
+        data.get(result);
+        if (pos == end) data.position(end);  // discard trailing padding at the end of the buffer
+        return result;
     }
 
     // Only the parameter sets arrive without Annex B start codes.
@@ -189,55 +276,19 @@ final class AvcProtocol {
         }
     }
 
-    // Camera mode 8 sends one raw SPS and one raw PPS to the guest. MediaCodec
-    // can put both in csd-0, so leave the buffer intact for a second lookup.
-    // H.264 Annex B: start codes and trailing zero bytes are outside each NAL.
-    static byte[] encoderParameterSet(ByteBuffer data, int type) throws IOException {
-        if (data == null) throw new IOException("Missing AVC configuration");
-        int pos = data.position(), end = data.limit();
-        int previous = 0;
-        byte[] result = null;
-        while (pos < end) {
-            int prefix = pos;
-            while (pos < end && data.get(pos) == 0) ++pos;
-            if (pos - prefix < 2 || pos == end || data.get(pos) != 1)
-                throw new IOException("Expected Annex B parameter set");
-            ++pos;
-            int start = pos, zeros = 0;
-            while (pos < end) {
-                byte b = data.get(pos);
-                if (b == 1 && zeros >= 2) break;
-                zeros = b == 0 ? zeros + 1 : 0;
-                ++pos;
-            }
-            int size = pos - zeros - start;
-            if (size < 2 || size > 65535) throw new IOException("Bad AVC parameter size");
-            int header = data.get(start) & 255, nal = header & 31;
-            // The guest accepts a single pair. Do not silently pick from multiple sets.
-            if ((header & 0x80) != 0 || (header & 0x60) == 0 || (nal != 7 && nal != 8) || nal <= previous)
-                throw new IOException("Unexpected AVC parameter set");
-            previous = nal;
-            if (nal == type) {
-                result = new byte[size];
-                ByteBuffer view = data.duplicate();
-                view.position(start);
-                view.get(result);
-            }
-            if (pos == end) break;
-            pos -= zeros;
-        }
-        if (result == null) throw new IOException("Missing AVC parameter set type " + type);
-        return result;
-    }
-
     int readSample() throws IOException {
         if (size != -1) throw new IOException("Unexpected video request");
         size = in.readInt();
         if (size == 0) return 0; // no tag or payload
-        if (size < 4 || size > MAX_SAMPLE) throw new IOException("Bad access unit size");
+        if (size < (vp9 || av1 ? 1 : 4) || size > MAX_SAMPLE) throw new IOException("Bad access unit size");
         if (Integer.toUnsignedLong(in.readInt()) != submitted + 1) throw new IOException("Bad input tag");
         if (size > data.length) data = new byte[Math.min(MAX_SAMPLE, size * 2)];
         in.readFully(data, 0, size);
+        if (vp9 || av1) {
+            if (vp9 ? (data[0] & 0xc0) != 0x80 : (data[0] & 0x81) != 0)
+                throw new IOException("Invalid video packet");
+            return size;
+        }
         if (data[0] != 0 || data[1] != 0 ||
                 !(data[2] == 1 || (size >= 5 && data[2] == 0 && data[3] == 1)))
             throw new IOException("Expected Annex B access unit");
@@ -290,6 +341,69 @@ final class AvcProtocol {
         if (size <= 0 || buffer == null || size > buffer.remaining() || pending.size() >= MAX_PENDING)
             throw new IOException("Decoder capacity exceeded");
         buffer.put(data, 0, size);
+        return registerSample();
+    }
+
+    // Never publish a speculative picture until the guest submitted the
+    // identical access unit. A queued picture has no guest token before this.
+    long matchSample(byte[] queued) throws IOException {
+        if (!aerial || size <= 0 || queued == null || !pending.isEmpty())
+            throw new IOException("Unexpected Aerial sample");
+        if (size != queued.length)
+            throw new IOException("Aerial sample " + (submitted + 1) + ": expected " + queued.length + ", got " + size);
+        for (int i = 0; i < size; i++)
+            if (data[i] != queued[i]) throw new IOException("Aerial sample changed");
+        return registerSample();
+    }
+
+    // Return the first VCL NAL header. Non-VCL prefixes don't describe
+    // the picture. The low three bits are nuh_temporal_id_plus1.
+    static int pictureHeader(ByteBuffer sample) throws IOException {
+        for (int i = sample.position(); i + 5 <= sample.limit(); i++) {
+            if (sample.get(i) != 0 || sample.get(i + 1) != 0 || sample.get(i + 2) != 1) continue;
+            int first = sample.get(i + 3) & 255, second = sample.get(i + 4) & 255;
+            int type = first >> 1 & 63;
+            if ((first & 0x81) != 0 || (second & 0xf8) != 0 || (second & 7) == 0)
+                throw new IOException("Bad HEVC layer header");
+            if (type < 32) return first << 8 | second;
+        }
+        throw new IOException("No HEVC picture");
+    }
+
+    // The closing IDR in some Aerial movies carries the highest temporal
+    // id. Decoders can then discard its lower-layer RADL pictures, leaving
+    // the synchronous client waiting forever. Only adjust the decoder's
+    // input copy. Keep the original bytes for matching the guest sample.
+    static void normalizeIdr(ByteBuffer input) {
+        for (int i = 0; i + 5 <= input.position(); i++) {
+            if (input.get(i) != 0 || input.get(i + 1) != 0 || input.get(i + 2) != 1) continue;
+            int type = input.get(i + 3) >> 1 & 63;
+            if (type == 19 || type == 20) input.put(i + 4, (byte) 1);
+        }
+    }
+
+    static int temporalLimit(ByteBuffer csd, int fps, int target) throws IOException {
+        if (fps <= 0 || fps > 480 || target <= 0) throw new IOException("Bad Aerial frame rate");
+        int layers = 0;
+        for (int i = csd.position(); i + 6 <= csd.limit(); i++) {
+            if (csd.get(i) == 0 && csd.get(i + 1) == 0 && csd.get(i + 2) == 1
+                    && (csd.get(i + 3) & 0x7e) == 66) { // SPS
+                layers = 1 + ((csd.get(i + 5) >> 1) & 7);
+                break;
+            }
+        }
+        if (layers < 1 || layers > 7) throw new IOException("Bad Aerial layer count");
+        // The high-rate Aerial MOV uses a dyadic hierarchy. Keep whole
+        // temporal layers, without assigning new times to any retained frame.
+        while (fps > target && layers > 1 && (fps & 1) == 0) {
+            fps /= 2;
+            layers--;
+        }
+        if (fps > target) throw new IOException("Unsupported Aerial temporal hierarchy");
+        return layers;
+    }
+
+    private long registerSample() {
         size = -1;
         long pts = ++submitted * 1000;
         pending.add(pts);
@@ -301,10 +415,37 @@ final class AvcProtocol {
     // 旧帧迟到时仍要等当前请求的帧，播放器可能在回调前不再送包。
     boolean awaitingLatest() { return pending.contains(submitted * 1000); }
 
+    // A Mac client can wait for its only outstanding picture before sending
+    // more input. Keep that reply open through transient TRY_AGAIN_LATERs.
+    // A codec reordering B frames may actually need more input, so the wait
+    // must end. Once the client has queued more pictures, allow pipelining
+    // up to the lead limit. A negative timeout ends this reply.
+    long hevcWaitUs(long elapsedMs, boolean tryAgain) {
+        int depth = pending.size();
+        long remaining = (depth == 1 ? 250 : 18) - elapsedMs;
+        if (depth == 0 || remaining <= 0) return -1;
+        if (depth > 1 && depth < 12) return tryAgain ? -1 : 0;
+        return Math.min(remaining, 10) * 1000;
+    }
+
     int takeTag(long pts) throws IOException {
         // B 帧可能改变输出顺序，按原时间戳找回 tag，禁止重复回传。
         if (!pending.remove(pts)) throw new IOException("Unmatched output timestamp");
         return (int) (pts / 1000);
+    }
+
+    static int carPlayBitrate(int w, int h) {
+        long target = (long) w * h * 4L;
+        if (target < 2_500_000L) return 2_500_000;
+        if (target > 5_500_000L) return 5_500_000;
+        return (int) target;
+    }
+
+    static long nextCarPlayPtsUs(long lastPtsUs, long elapsedUs) {
+        long delta = elapsedUs;
+        if (delta < 1_000L) delta = 1_000L;
+        else if (delta > 250_000L) delta = 250_000L;
+        return lastPtsUs + delta;
     }
 
     void checkReply(boolean outputEos, boolean decodeOrder) throws IOException {

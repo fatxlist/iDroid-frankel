@@ -2,7 +2,6 @@
 package dev.idroid.panel;
 
 import android.app.Activity;
-import android.app.AlertDialog;
 import android.content.Context;
 import android.net.ConnectivityManager;
 import android.net.LinkProperties;
@@ -27,20 +26,13 @@ import java.util.ArrayList;
 final class NetworkCheck {
     // 主线程管理同一次检查。重新打开对话框只订阅现有任务，不再发出网络请求。
     private static NetworkCheck current;
-    static String lastResult(Context c) {
-        android.content.SharedPreferences prefs = c.getSharedPreferences("network-check", Context.MODE_PRIVATE);
-        String summary = prefs.getString("summary", null);
-        if (summary == null) return "not run";
-        return prefs.getLong("boot", -1) == prefs.getLong("active", 0)
-                ? summary : "previous boot or version only\n" + summary;
-    }
     private final Device device;
     private final ArrayList<WeakReference<Dialogs.Modal>> dialogs = new ArrayList<>();
     private String unseen;
 
     private NetworkCheck(Device device) { this.device = device; }
 
-    static String androidNetwork(Context c) {
+    private static String androidNetwork(Context c) {
         try {
             ConnectivityManager cm = c.getSystemService(ConnectivityManager.class);
             if (cm == null) return c.getString(R.string.net_unknown);
@@ -143,37 +135,10 @@ final class NetworkCheck {
         else unseen = message;
     }
 
-    // A user-requested comparison on the same Android default route. Verify
-    // the hostname and chain without sending HTTP headers, cookies or files.
-    private static String androidTls(Context c) {
-        final String name = "example.com";
-        javax.net.ssl.SSLSocketFactory factory =
-                (javax.net.ssl.SSLSocketFactory) javax.net.ssl.SSLSocketFactory.getDefault();
-        try (java.net.Socket tcp = new java.net.Socket()) {
-            tcp.connect(new java.net.InetSocketAddress(name, 443), 5000);
-            try (javax.net.ssl.SSLSocket tls = (javax.net.ssl.SSLSocket)
-                    factory.createSocket(tcp, name, 443, true)) {
-                tls.setSoTimeout(5000);
-                javax.net.ssl.SSLParameters params = tls.getSSLParameters();
-                params.setEndpointIdentificationAlgorithm("HTTPS");
-                tls.setSSLParameters(params);
-                tls.startHandshake();
-                return c.getString(R.string.net_ok);
-            }
-        } catch (java.net.SocketTimeoutException e) {
-            return c.getString(R.string.net_timeout);
-        } catch (javax.net.ssl.SSLException e) {
-            return c.getString(R.string.net_tls);
-        } catch (IOException | RuntimeException e) {
-            return c.getString(R.string.net_failed);
-        }
-    }
-
     private static String check(Context c, Device device) throws IOException, ErrnoException {
         if (Device.current(c) != device || !device.ios() || !device.installed(c))
             return c.getString(R.string.net_not_running);
         // 只读取本次独占创建的文件描述符，旧进程的迟到结果无法写入下一次检查。
-        long boot = c.getSharedPreferences("network-check", Context.MODE_PRIVATE).getLong("active", 0);
         File file = new File(device.home(c), "network-check.report");
         Files.deleteIfExists(file.toPath());
         FileDescriptor fd = Os.open(file.getPath(), OsConstants.O_CREAT | OsConstants.O_EXCL | OsConstants.O_NOFOLLOW
@@ -190,20 +155,7 @@ final class NetworkCheck {
                 if (NetworkReport.complete(codes, n)) break;
                 SystemClock.sleep(150);
             }
-            String raw = new String(codes, 0, n, StandardCharsets.US_ASCII);
-            String guest = report(c, device.system, raw);
-            String stages = NetworkReport.stages(raw);
-            if (stages != null && stages.startsWith("++") && stages.charAt(2) != '+') {
-                guest += "\n" + c.getString(R.string.net_android_tls, androidTls(c));
-            }
-            // Logs can be collected after the settings process has restarted.
-            // Keep only outcomes and time, never addresses or resolver names.
-            String summary = new java.util.Date() + "\n" + androidNetwork(c) + "\n" + guest;
-            if (raw.equals("++")) summary += "\nGuest HTTPS completion missing at Android deadline";
-            c.getSharedPreferences("network-check", Context.MODE_PRIVATE).edit()
-                    .putLong("boot", boot)
-                    .putString("summary", summary).apply();
-            return guest;
+            return report(c, device.system, new String(codes, 0, n, StandardCharsets.US_ASCII));
         } finally {
             try { Os.close(fd); } finally { Files.deleteIfExists(file.toPath()); }
         }

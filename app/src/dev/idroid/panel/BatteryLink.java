@@ -25,8 +25,8 @@ import java.nio.ByteOrder;
  * app process lives, since iOS goes on running in the background and the battery goes on
  * changing there.
  *
- * The same link carries location fixes from LocationLink via {@link #post}, tagged by their
- * magic. The latest record of each type goes over every new connection, the battery's first.
+ * The same link carries LocationLink's fixes and CellularLink's SIM cards via {@link #post},
+ * tagged by their magic. The latest record of each type goes over every new connection, the battery's first.
  */
 final class BatteryLink {
     private static final int MAGIC = 0x54424449;  // 'IDBT'
@@ -40,6 +40,7 @@ final class BatteryLink {
     private final java.util.LinkedHashSet<Integer> fresh = new java.util.LinkedHashSet<>();
     private LocalSocket socket;  // the connection, under `lock`
     private boolean started;
+    private int pokeGen;         // bumped on boot to wake reconnect backoff immediately
 
     private BatteryLink(Context c) {
         app = c;
@@ -56,6 +57,19 @@ final class BatteryLink {
     static synchronized void start(Context c) {
         if (instance == null) instance = new BatteryLink(c.getApplicationContext());
         instance.begin();
+    }
+
+    /** Wakes any reconnect backoff immediately when a new ikernel process starts. */
+    static void poke() {
+        BatteryLink link;
+        synchronized (BatteryLink.class) {
+            link = instance;
+        }
+        if (link == null) return;
+        synchronized (link.lock) {
+            link.pokeGen++;
+            link.lock.notifyAll();
+        }
     }
 
     /** A record of another type (its magic first, little-endian; kernel/hostlink.h) for ikernel. */
@@ -169,9 +183,11 @@ final class BatteryLink {
      */
     private void run() {
         Device device = null;
+        int attempt = 0;
         while (true) {
             java.io.ByteArrayOutputStream reports = new java.io.ByteArrayOutputStream();
             LocalSocket s;
+            int seenPoke;
             synchronized (lock) {
                 while (fresh.isEmpty()) {
                     try {
@@ -180,16 +196,26 @@ final class BatteryLink {
                         return;
                     }
                 }
-                // The battery's first where it is among them (the map's order). Where the
-                // phone is goes to an iOS only (iPhone, iPad): never to a watch or a Mac this
-                // process connects to later, whose systems have no use for it.
+                seenPoke = pokeGen;
+                // The battery's first where it is among them (the map's order). The others,
+                // where the phone is and its SIM cards, go to an iOS only (iPhone, iPad): never
+                // to a watch or a Mac this process connects to later, whose systems have no use
+                // for them.
                 s = socket;
                 if (s == null) device = Device.current(app);
                 boolean ios = device.ios() && Device.current(app).ios();
                 for (java.util.Map.Entry<Integer, byte[]> e : last.entrySet()) {
                     if (!fresh.contains(e.getKey())) continue;
-                    if (e.getKey() == LocationLink.MAGIC && !ios) continue;
+                    if (e.getKey() != MAGIC && !ios) continue;
                     byte[] record = e.getValue();
+                    if (e.getKey() == MAGIC && device == Device.WATCH && !watchOnCharger(app)) {
+                        // Keep the cached Android reading intact for the next device.
+                        record = record.clone();
+                        ByteBuffer b = ByteBuffer.wrap(record).order(ByteOrder.LITTLE_ENDIAN);
+                        b.putInt(8, BatteryManager.BATTERY_STATUS_DISCHARGING);
+                        b.putInt(12, 0); // unplugged
+                        b.putInt(28, -Math.abs(b.getInt(28))); // current flows out
+                    }
                     reports.write(record, 0, record.length);
                 }
                 fresh.clear();
@@ -199,12 +225,22 @@ final class BatteryLink {
                 OutputStream out = s.getOutputStream();
                 reports.writeTo(out);
                 out.flush();
+                attempt = 0;
             } catch (IOException e) {
                 lost(s);
-                try {
-                    Thread.sleep(1000);
-                } catch (InterruptedException x) {
-                    return;
+                long delayMs = BootWait.retryDelayMs(attempt++, 1000);
+                long deadline = System.nanoTime() + delayMs * 1_000_000L;
+                synchronized (lock) {
+                    while (pokeGen == seenPoke) {
+                        long leftNs = deadline - System.nanoTime();
+                        if (leftNs <= 0) break;
+                        try {
+                            lock.wait(leftNs / 1_000_000L, (int) (leftNs % 1_000_000L));
+                        } catch (InterruptedException x) {
+                            return;
+                        }
+                    }
+                    if (pokeGen != seenPoke) attempt = 0;
                 }
             }
         }

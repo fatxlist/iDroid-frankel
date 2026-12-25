@@ -13,6 +13,7 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -32,9 +33,12 @@
 #include "../../kernel/vm.h"
 
 namespace idroid {
+bool thread_ending() { return false; }
 char g_exe_path[1024] = "gpulocktest";
 uint32_t g_log_mask = 0;
+std::atomic<int> gone_lines{0};
 void logf(const char* fmt, ...) {
+  if (strstr(fmt, "the GPU's host at")) ++gone_lines;
   va_list ap;
   va_start(ap, fmt);
   vfprintf(stderr, fmt, ap);
@@ -61,11 +65,22 @@ uint64_t allocate(uint64_t len, uint64_t, uint64_t, bool) {
 void release(uint64_t addr, uint64_t len) { munmap(reinterpret_cast<void*>(addr), len); }
 }  // namespace vm
 namespace iosurface {
-// No surface RAM: a surface block call is refused before it reaches the host.
-bool pages_for_gpu(uint32_t, uint64_t, uint64_t, uint64_t*, uint64_t*) { return false; }
+std::atomic<uint64_t> unconfirmed{0};
+bool pages_for_gpu(uint32_t id, uint64_t, uint64_t, uint64_t* at, uint64_t* bytes) {
+  *at = *bytes = 16384;
+  return id == 11;
+}
+void registration_done(uint32_t id, uint64_t client) {
+  if (id == 11) unconfirmed = client;
+}
 }  // namespace iosurface
 namespace shm {
-void* alloc(size_t n) { return calloc(1, n); }
+void* alloc(size_t n) {
+  // As in the kernel arena, processes see the same GPU host state after fork.
+  void* p = mmap(nullptr, n, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+  if (p == MAP_FAILED) abort();
+  return p;
+}
 void* alloc_raw(size_t n) { return calloc(1, n); }
 void free(void*) {}
 void zero(void*, size_t) {}
@@ -136,8 +151,10 @@ struct MockHost {
   int region_fd = -1;
   std::string name;
   std::atomic<bool> open_seen{false};
+  std::atomic<bool> registering{false}, complete{false}, drained{false};
   std::atomic<bool> stop{false};
   std::thread thread;
+  std::vector<std::thread> workers;
 
   void serve() {
     while (!stop.load()) {
@@ -145,7 +162,7 @@ struct MockHost {
       if (poll(&ready, 1, 50) <= 0) continue;
       int fd = accept4(listen_fd, nullptr, nullptr, SOCK_CLOEXEC);
       if (fd < 0) continue;
-      std::thread([this, fd] { connection(fd); }).detach();
+      workers.emplace_back([this, fd] { connection(fd); });
     }
   }
 
@@ -167,15 +184,46 @@ struct MockHost {
           r.magic = 0x56444749;  // IGDV
           r.wire_version = 3;
           r.region_size = 4ull << 20;
-          r.device_info_size = 0x460;
+          r.device_info_size = 0x598;  // covers architecture_name[64] at 0x558..0x598
           payload.assign(sizeof r + r.device_info_size, 0);
           memcpy(payload.data(), &r, sizeof r);
-          uint32_t version = 3, rows = 64;
+          const char* arch = "vulkan_5143_44050a31_deadbeef";
+          uint32_t version = 3, arch_len = static_cast<uint32_t>(strlen(arch)), rows = 64;
           memcpy(payload.data() + sizeof r, &version, sizeof version);
+          memcpy(payload.data() + sizeof r + 8, &arch_len, sizeof arch_len);
           memcpy(payload.data() + sizeof r + 0x454, &rows, sizeof rows);
+          memcpy(payload.data() + sizeof r + 0x558, arch, arch_len);
           rp.struct_out_size = static_cast<uint32_t>(payload.size());
           break;
         }
+        case gpulink::kSurfaceRam:
+          rp.scalars_out = 2;
+          rp.out[0] = 4ull << 20;
+          rp.out[1] = gpulink::kSurfacePolling;
+          pass_fd = region_fd;
+          break;
+        case gpulink::kSurfacePoll:
+          rp.scalars_out = 1;
+          rp.out[0] = 5;  // invalid for a one-surface call
+          if (rq.scalars_in == 3 && rq.in[1] != 17) rp.result = -1;
+          if (rq.in[0] == 99) rp.scalars_out = 0;
+          break;
+        case gpulink::kMethod:
+          if (rq.selector == 0x109 && rq.scalars_in == 8 && rq.in[4] == 11) {
+            registering = true;
+            const auto deadline = now_ms() + 3000;
+            while (!complete && !stop && now_ms() < deadline) usleep(1000);
+            drained = true;
+          }
+          break;
+        case gpulink::kSurfaceClientGone:
+          rp.scalars_out = 1;
+          if (rq.in[0] == 1 && drained) rp.out[0] = 1;
+          if (rq.in[0] == 3) {
+            rp.out[0] = 3;
+            rp.scalars_out = 0;
+          }
+          break;
         case gpulink::kOpen: {
           open_seen.store(true, std::memory_order_release);
           // Held until the test has measured its close: a handshake in flight.
@@ -216,15 +264,33 @@ int main() {
     return 1;
   host.thread = std::thread([&] { host.serve(); });
 
+  const uint64_t trap_args[6] = {};
+  constexpr int32_t kIOReturnUnsupported = static_cast<int32_t>(0xE00002C7);
+  check(gpu::trap(1, 13, trap_args) == kIOReturnUnsupported,
+        "gpu::trap returns unsupported before a device is adopted");
+
   check(gpu::use_host(host.name.c_str()), "use_host adopts the mock device");
+  check(gpu::trap(1, 13, trap_args) == 0, "IOGPU device client trap 13 succeeds");
+  check(gpu::trap(0x00020001u, 13, trap_args) == 0,
+        "IOGPU device client with options mask trap 13 succeeds");
+  check(gpu::trap(1, 12, trap_args) == kIOReturnUnsupported,
+        "IOGPU device client unknown trap index is unsupported");
+  check(gpu::trap(gpu::kBundleClient, 13, trap_args) == kIOReturnUnsupported,
+        "RGFX bundle client rejects trap 13");
+  check(gpu::trap(5, 13, trap_args) == kIOReturnUnsupported,
+        "non-device IOGPU client type 5 rejects trap 13");
+  uint32_t vendor_id = 0, device_id = 0;
+  check(gpu::pci_ids(&vendor_id, &device_id) && vendor_id == 0x5143u && device_id == 0x44050a31u,
+        "pci_ids parses vendor and device from architecture_name");
   check(gpu::open(gpu::kBundleClient) == 0, "open of the accelerator client");
 
   int32_t call_result = 0;
-  int64_t call_done = 0;
+  std::atomic<int64_t> call_done{0};
   std::thread call([&] {
     std::vector<uint64_t> out;
     std::vector<uint8_t> struct_out;
-    call_result = gpu::method(gpu::kBundleClient, 0x102 /* free */, {0}, "", 0, out, struct_out);
+    const uint64_t in[] = {0};
+    call_result = gpu::method(gpu::kBundleClient, 0x102 /* free */, in, "", 0, out, struct_out);
     call_done = now_ms();
   });
   // Lets the held handshake finish if the checks below cannot: a failure is a wrong
@@ -246,255 +312,135 @@ int main() {
   // The close shut the handshake's connection down, so the call ends with it.
   while (!call_done && now_ms() - before_close < 1500) usleep(1000);
   check(call_done != 0 && call_done - before_close < 1200, "the call ends with the client's close");
-  check(call_result == static_cast<int32_t>(0xE00002D8) /* NotReady */ ||
-            call_result == static_cast<int32_t>(0xE00002CD) /* NotOpen */,
-        "the call reports the closed client");
 
   done.store(true, std::memory_order_release);
   host.release_open.store(true, std::memory_order_release);
   watchdog.join();
   call.join();
+  check(call_result == static_cast<int32_t>(0xE00002D8) /* NotReady */ ||
+            call_result == static_cast<int32_t>(0xE00002CD) /* NotOpen */,
+        "the call reports the closed client");
+  int ram = -1;
+  uint64_t size = 0;
+  bool polling = false;
+  check(gpu::surface_ram(&ram, &size, &polling) && ram >= 0 && polling,
+        "the host advertises surface polling with the RAM descriptor");
+  const uint32_t ids[] = {11, 17, 21}, bad[] = {99, 17, 21};
+  check(gpu::released_surfaces(ids) == 5, "the surface poll preserves the order of the request");
+  check(!gpu::released_surfaces({ids, 1}) && !gpu::released_surfaces(bad),
+        "an invalid release mask or missing scalar cannot free pixels");
+  // Hold the request before the mock worker registers the block. A separate
+  // poll can already see it as absent, but the lost reply must retain a pin.
+  check(gpu::open(gpu::kBundleClient) == 0, "reopen for delayed registration");
+  std::thread registering([&] {
+    const uint64_t in[] = {0x4000, 16384, 16384, 1, 11, 1};
+    std::vector<uint64_t> out(5);
+    std::vector<uint8_t> bytes;
+    call_result = gpu::method(gpu::kBundleClient, 0x109, in, "", 0, out, bytes);
+  });
+  const auto started = now_ms();
+  while (!host.registering && now_ms() - started < 2000) usleep(1000);
+  check(host.registering, "the host received the surface registration");
+  gpu::close(gpu::kBundleClient);
+  registering.join();
+  check(call_result == static_cast<int32_t>(0xe00002eb) && iosurface::unconfirmed == 1 &&
+            (gpu::released_surfaces(ids) & 1) && !gpu::surface_client_gone(1),
+        "a close during registration pins the old client despite a premature absence");
+  host.complete = true;
+  const auto finishing = now_ms();
+  while (!host.drained && now_ms() - finishing < 2000) usleep(1000);
+  check(gpu::surface_client_gone(1) && !gpu::surface_client_gone(2) && !gpu::surface_client_gone(3),
+        "only the drained client releases its registration pin");
+  gpu::reset_after_fork();  // close cached idle plain connection
   host.stop.store(true, std::memory_order_release);
   host.thread.join();
+  for (auto& worker : host.workers) worker.join();
   close(host.listen_fd);
-  close(host.region_fd);
 
-  // Second test: shared-memory futex channel (gpulink::kShmChannel) round-trip + abort wakeup.
-  {
-    struct MockShmHost {
-      int listen_fd = -1;
-      int region_fd = -1;
-      std::string name;
-      std::atomic<bool> stop{false};
-      std::atomic<int> shm_calls{0};
-      std::atomic<int> socket_method_calls{0};
-      std::atomic<bool> blocking_entered{false};
-      std::atomic<bool> wait_woken{false};
-      std::thread thread;
-
-      void serve() {
-        while (!stop.load()) {
-          pollfd ready{listen_fd, POLLIN, 0};
-          if (poll(&ready, 1, 50) <= 0) continue;
-          int fd = accept4(listen_fd, nullptr, nullptr, SOCK_CLOEXEC);
-          if (fd < 0) continue;
-          std::thread([this, fd] { connection(fd); }).detach();
-        }
-      }
-
-      void connection(int fd) {
-        std::vector<uint8_t> buf(sizeof(gpulink::Request) + gpulink::kStructMax);
-        gpulink::ShmChannel* ch = nullptr;
-        uint32_t shm_seq = 0;
-        while (true) {
-          uint32_t next_seq = 0;
-          gpulink::Request rq{};
-          std::vector<uint8_t> in_bytes;
-          if (ch) {
-            if (!gpulink::shm_host_wait(ch, shm_seq, 50, [&] { return stop.load(); }, &next_seq)) break;
-            rq = ch->req;
-            if (rq.struct_in_size > gpulink::kStructMax) break;
-            in_bytes.assign(ch->in_buf, ch->in_buf + rq.struct_in_size);
-          } else {
-            ssize_t n;
-            do n = recv(fd, buf.data(), buf.size(), 0);
-            while (n < 0 && errno == EINTR);
-            if (n < static_cast<ssize_t>(sizeof(gpulink::Request))) break;
-            memcpy(&rq, buf.data(), sizeof rq);
-            if (sizeof rq + rq.struct_in_size <= static_cast<size_t>(n))
-              in_bytes.assign(buf.data() + sizeof rq, buf.data() + sizeof rq + rq.struct_in_size);
-          }
-          gpulink::Reply rp{};
-          std::vector<uint8_t> payload;
-          int pass_fd = -1;
-          bool close_pass_fd = false;
-          gpulink::ShmChannel* new_ch = nullptr;
-          switch (rq.op) {
-            case gpulink::kHello: {
-              Record r{};
-              r.magic = 0x56444749;
-              r.wire_version = 3;
-              r.region_size = 4ull << 20;
-              r.device_info_size = 0x460;
-              payload.assign(sizeof r + r.device_info_size, 0);
-              memcpy(payload.data(), &r, sizeof r);
-              uint32_t version = 3, rows = 64;
-              memcpy(payload.data() + sizeof r, &version, sizeof version);
-              memcpy(payload.data() + sizeof r + 0x454, &rows, sizeof rows);
-              rp.struct_out_size = static_cast<uint32_t>(payload.size());
-              break;
-            }
-            case gpulink::kOpen:
-            case gpulink::kAttach:
-              rp.client = 2;
-              rp.key = 3;
-              if (rq.op == gpulink::kOpen) pass_fd = region_fd;
-              break;
-            case gpulink::kShmChannel: {
-              int sfd = memfd_create("gpulocktest-shm", MFD_CLOEXEC);
-              void* mapped = MAP_FAILED;
-              if (sfd >= 0 && ftruncate(sfd, static_cast<off_t>(sizeof(gpulink::ShmChannel))) == 0)
-                mapped = mmap(nullptr, sizeof(gpulink::ShmChannel), PROT_READ | PROT_WRITE, MAP_SHARED, sfd, 0);
-              if (mapped == MAP_FAILED) {
-                if (sfd >= 0) close(sfd);
-                rp.result = static_cast<int32_t>(0xE00002BD);
-                break;
-              }
-              new_ch = static_cast<gpulink::ShmChannel*>(mapped);
-              gpulink::shm_init(new_ch);
-              rp.scalars_out = 1;
-              rp.out[0] = sizeof(gpulink::ShmChannel);
-              pass_fd = sfd;
-              close_pass_fd = true;
-              break;
-            }
-            case gpulink::kMethod:
-              if (ch) shm_calls.fetch_add(1, std::memory_order_relaxed);
-              else socket_method_calls.fetch_add(1, std::memory_order_relaxed);
-              if (rq.selector == 0x100) {
-                rp.scalars_out = 5;
-                rp.out[0] = 1;
-                rp.out[1] = 1ULL << 40;
-                rp.out[2] = 1ULL << 46;
-              } else if (rq.selector == 0x101) {
-                int bfd = memfd_create("gpulocktest-blk", MFD_CLOEXEC);
-                if (bfd >= 0 && ftruncate(bfd, 65536) == 0) {
-                  const char tag[] = "DMABUF01";
-                  if (pwrite(bfd, tag, sizeof tag, 0) == static_cast<ssize_t>(sizeof tag)) {
-                    rp.scalars_out = 1;
-                    rp.out[0] = 0x10000;
-                    rp.map_offset = 0x10000;
-                    rp.map_size = 65536;
-                    pass_fd = bfd;
-                    close_pass_fd = true;
-                  } else {
-                    close(bfd);
-                  }
-                }
-              } else if (rq.selector == 0x999) {
-                rp.scalars_out = 1;
-                rp.out[0] = rq.in[0] ^ 0x55u;
-                payload = in_bytes;
-                for (uint8_t& b : payload) b ^= 0x3cu;
-                rp.struct_out_size = static_cast<uint32_t>(payload.size());
-              } else if (rq.selector == 0x107) {
-                blocking_entered.store(true, std::memory_order_release);
-                if (ch) {
-                  for (;;) {
-                    uint32_t cur = ch->req_seq.load(std::memory_order_acquire);
-                    if (cur & gpulink::kShmClosedBit) {
-                      wait_woken.store(true, std::memory_order_release);
-                      break;
-                    }
-                    if (stop.load()) break;
-                    gpulink::shm_futex_wait(&ch->req_seq, cur, 500);
-                  }
-                }
-                rp.result = static_cast<int32_t>(0xE00002CD);
-              }
-              break;
-            default:
-              break;
-          }
-          if (ch) {
-            if (!gpulink::shm_host_reply(ch, shm_seq, next_seq, rp, payload.data(), rp.struct_out_size)) break;
-            shm_seq = next_seq;
-          } else {
-            const bool sent = send_reply(fd, rp, payload.data(), payload.size(), pass_fd);
-            if (close_pass_fd && pass_fd >= 0) close(pass_fd);
-            if (!sent) break;
-            if (new_ch) {
-              ch = new_ch;
-              shm_seq = 0;
-            }
-          }
-        }
-        if (ch) {
-          gpulink::shm_close(ch);
-          munmap(ch, sizeof(gpulink::ShmChannel));
-        }
-        close(fd);
-      }
-    };
-
-    MockShmHost shm_host;
-    shm_host.region_fd = memfd_create("gpulocktest-shm-region", MFD_CLOEXEC);
-    if (shm_host.region_fd < 0 || ftruncate(shm_host.region_fd, 4ull << 20) != 0) return 1;
-    shm_host.listen_fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
-    char sname[64];
-    snprintf(sname, sizeof sname, "@yd7-gpulocktest-shm-%d", static_cast<int>(getpid()));
-    shm_host.name = sname;
-    sockaddr_un saddr{};
-    saddr.sun_family = AF_UNIX;
-    memcpy(saddr.sun_path, sname, strlen(sname));
-    saddr.sun_path[0] = 0;
-    const socklen_t slen = offsetof(sockaddr_un, sun_path) + strlen(sname);
-    if (shm_host.listen_fd < 0 || bind(shm_host.listen_fd, reinterpret_cast<sockaddr*>(&saddr), slen) != 0 ||
-        listen(shm_host.listen_fd, 8) != 0)
-      return 1;
-    shm_host.thread = std::thread([&] { shm_host.serve(); });
-
-    check(gpu::use_host(shm_host.name.c_str()), "use_host adopts the shm mock device");
-    check(gpu::open(gpu::kBundleClient) == 0, "open of the shm accelerator client");
-
-    std::vector<uint64_t> out(1, 0);
-    std::vector<uint8_t> struct_out;
-    const std::string ping = "ping-shm";
-    int32_t mr = gpu::method(gpu::kBundleClient, 0x999, {0x1234}, ping, 64, out, struct_out);
-    std::string expected_pong = ping;
-    for (char& c : expected_pong) c = static_cast<char>(static_cast<uint8_t>(c) ^ 0x3cu);
-    check(mr == 0 && out[0] == (0x1234u ^ 0x55u) &&
-              std::string(struct_out.begin(), struct_out.end()) == expected_pong,
-          "shm method round-trip with scalars and struct payload");
-    check(shm_host.shm_calls.load() == 1 && shm_host.socket_method_calls.load() == 0,
-          "method ran over shared-memory channel rather than socket");
-
-    std::vector<uint64_t> octx(5, 0);
-    std::vector<uint8_t> ostruct;
-    check(gpu::method(gpu::kBundleClient, 0x100, {}, "", 0, octx, ostruct) == 0 && octx[3] != 0,
-          "OpenContext allocates GPU window");
-    std::vector<uint64_t> aout(1, 0);
-    std::vector<uint8_t> astruct;
-    check(gpu::method(gpu::kBundleClient, 0x101, {65536, 4096}, "", 0, aout, astruct) == 0,
-          "Alloc receives per-block fd");
-    char got_tag[9] = {};
-    memcpy(got_tag, reinterpret_cast<const void*>(octx[3] + 0x10000), 8);
-    check(strcmp(got_tag, "DMABUF01") == 0, "Alloc maps passed block fd at window + offset");
-    check(shm_host.socket_method_calls.load() == 1, "Alloc ran over non-shm fd-passing connection");
-
-    int32_t wait_result = 0;
-    int64_t wait_done = 0;
-    std::thread wait_call([&] {
-      std::vector<uint64_t> wout(1, 0);
-      std::vector<uint8_t> wstruct;
-      wait_result = gpu::method(gpu::kBundleClient, 0x107, {0}, "", 0, wout, wstruct);
-      wait_done = now_ms();
-    });
-    const int64_t wstart = now_ms();
-    while (!shm_host.blocking_entered.load(std::memory_order_acquire) && now_ms() - wstart < 2000) usleep(1000);
-    check(shm_host.blocking_entered.load(), "blocking shm call reached host");
-
-    const int64_t before_shm_close = now_ms();
-    gpu::close(gpu::kBundleClient);
-    const int64_t shm_close_ms = now_ms() - before_shm_close;
-    check(shm_close_ms < 500, "shm close is not held behind blocking call");
-
-    while (!wait_done && now_ms() - before_shm_close < 1500) usleep(1000);
-    check(wait_done != 0 && wait_done - before_shm_close < 1200, "blocking shm call ends with client close");
-    check(wait_result == static_cast<int32_t>(0xE00002D8) /* NotReady */ ||
-              wait_result == static_cast<int32_t>(0xE00002CD) /* NotOpen */ ||
-              wait_result == static_cast<int32_t>(0xE00002EB) /* Aborted */,
-          "blocking shm call reports closed/aborted status");
-    const int64_t wake_start = now_ms();
-    while (!shm_host.wait_woken.load(std::memory_order_acquire) && now_ms() - wake_start < 500) usleep(1000);
-    check(shm_host.wait_woken.load(), "host shm_host_wait wakes immediately on close");
-
-    wait_call.join();
-    shm_host.stop.store(true, std::memory_order_release);
-    shm_host.thread.join();
-    close(shm_host.listen_fd);
-    close(shm_host.region_fd);
+  // A dead host can draw enough retries from many clients to evict the crash
+  // from the previous boot's 64 KiB tail. Every call should still reach dial().
+  auto request = [] {
+    std::vector<uint64_t> out;
+    std::vector<uint8_t> bytes;
+    const uint64_t in[] = {0};
+    return gpu::method(gpu::kBundleClient, 0x102, in, "", 0, out, bytes);
+  };
+  constexpr auto not_ready = static_cast<int32_t>(0xE00002D8);
+  check(gpu::open(gpu::kBundleClient) == 0, "open with the host absent");
+  bool refused = true;
+  int expected = 0;
+  for (int i = 1; i <= 1024; ++i) {
+    if (i == 1 << expected) ++expected;
+    refused &= request() == not_ready;
+    refused &= gone_lines == expected;
   }
+  check(refused && gone_lines == 11, "1024 refused calls report NotReady and log at powers of two");
+  pid_t child = fork();
+  if (child == 0) {
+    gpu::reset_after_fork();
+    gone_lines = 0;
+    gpu::open(gpu::kBundleClient);
+    for (int i = 0; i < 1023; ++i)
+      if (request() != not_ready || gone_lines != 0) _exit(1);
+    _exit(0);
+  }
+  int status = 0;
+  check(child > 0 && waitpid(child, &status, 0) == child && status == 0,
+        "a new process shares the same outage");
+  check(request() == not_ready && gone_lines == 12,
+        "the parent logs refusal 2048 including the child's 1023 calls");
+  host.workers.clear();
+  host.listen_fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+  if (host.listen_fd < 0 || bind(host.listen_fd, reinterpret_cast<sockaddr*>(&addr), len) != 0 ||
+      listen(host.listen_fd, 8) != 0)
+    return 1;
+  host.stop = false;
+  host.thread = std::thread([&] { host.serve(); });
+  check(request() == 0, "the first call after the host returns succeeds");
+  gpu::close(gpu::kBundleClient);
+  host.stop = true;
+  host.thread.join();
+  for (auto& worker : host.workers) worker.join();
+  close(host.listen_fd);
+  gone_lines = 0;
+  gpu::open(gpu::kBundleClient);
+  check(request() == not_ready && gone_lines == 1, "a second outage immediately reports its first refusal");
+  gpu::close(gpu::kBundleClient);
+  close(host.region_fd);
+  // Check malformed architecture names leave pci_ids() false without failing use_record().
+  auto check_bad_arch = [&](const char* arch, const char* label) {
+    pid_t pid = fork();
+    if (pid == 0) {
+      const char* tmp = getenv("TMPDIR");
+      if (!tmp || !tmp[0]) tmp = access("/data/local/tmp", W_OK) == 0 ? "/data/local/tmp" : "/tmp";
+      char path[256];
+      snprintf(path, sizeof path, "%s/gpulock-rec-XXXXXX", tmp);
+      int fd = mkstemp(path);
+      if (fd < 0) _exit(2);
+      Record r{};
+      r.magic = 0x56444749;
+      r.wire_version = 3;
+      r.region_size = 4ull << 20;
+      r.device_info_size = 0x598;
+      std::vector<uint8_t> rec(sizeof r + r.device_info_size, 0);
+      memcpy(rec.data(), &r, sizeof r);
+      uint32_t version = 3, arch_len = static_cast<uint32_t>(strlen(arch));
+      memcpy(rec.data() + sizeof r, &version, sizeof version);
+      memcpy(rec.data() + sizeof r + 8, &arch_len, sizeof arch_len);
+      memcpy(rec.data() + sizeof r + 0x558, arch, arch_len);
+      ssize_t wn = write(fd, rec.data(), rec.size());
+      close(fd);
+      bool ok = wn == static_cast<ssize_t>(rec.size()) && gpu::use_record(path);
+      unlink(path);
+      uint32_t v = 1, d = 1;
+      bool has_ids = gpu::pci_ids(&v, &d);
+      _exit(ok && !has_ids ? 0 : 1);
+    }
+    int status = 0;
+    check(pid > 0 && waitpid(pid, &status, 0) == pid && status == 0, label);
+  };
+  check_bad_arch("metal_apple", "malformed non-vulkan architecture_name yields no pci_ids");
+  check_bad_arch("vulkan_0_1234", "zero vendor in architecture_name yields no pci_ids");
   printf("gpulocktest: %s\n", failures ? "FAILED" : "all ok");
   return failures ? 1 : 0;
 }
