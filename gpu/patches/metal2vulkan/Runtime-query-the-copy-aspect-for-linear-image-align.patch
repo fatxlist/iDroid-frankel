@@ -13,7 +13,7 @@ Signed-off-by: TeslaZY <TeslaZY@outlook.com>
  1 file changed, 8 insertions(+), 5 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index a4ae18e..6e8f985 100644
+index a4ae18e87c8ebee1268ee987e4ea6f56dd13f236..6e8f985e95c3743fcae6e1c2344736468bd41b7b 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
 @@ -4992,6 +4992,9 @@ fn linear_layout(
