@@ -206,12 +206,9 @@ void set_local_dgram_state(int fd, uint64_t state) {
   const uint64_t val = (state & 3ull) << shift;
   auto& slot = g_local_dgram_state[fd >> 5];
   uint64_t cur = slot.load(std::memory_order_relaxed);
-  if ((cur & mask) == val) return;
   while (!slot.compare_exchange_weak(cur, (cur & ~mask) | val,
                                      std::memory_order_release,
-                                     std::memory_order_relaxed)) {
-    if ((cur & mask) == val) return;
-  }
+                                     std::memory_order_relaxed)) {}
 }
 
 void set_local_dgram(int fd, bool v) {
@@ -1116,20 +1113,13 @@ struct CtlSocket {
 
 std::mutex g_ctl_lock;
 std::vector<CtlSocket> g_ctl_sockets;
-std::atomic<uint32_t> g_ctl_count{0};
 std::atomic<bool> g_has_nstat{false};
 
 void set_inert_ctl(int fd, bool v) {
   if (fd < 0 || fd >= kInertBits) return;
   uint64_t bit = 1ull << (fd & 63);
-  auto& slot = g_inert_ctl[fd >> 6];
-  if (v) {
-    if ((slot.load(std::memory_order_relaxed) & bit) == 0)
-      slot.fetch_or(bit, std::memory_order_relaxed);
-  } else {
-    if ((slot.load(std::memory_order_relaxed) & bit) != 0)
-      slot.fetch_and(~bit, std::memory_order_relaxed);
-  }
+  if (v) g_inert_ctl[fd >> 6].fetch_or(bit, std::memory_order_relaxed);
+  else g_inert_ctl[fd >> 6].fetch_and(~bit, std::memory_order_relaxed);
 }
 
 bool is_inert_ctl(int fd) {
@@ -1147,7 +1137,6 @@ void ctl_register(int fd, int peer) {
     }
   }
   g_ctl_sockets.push_back(CtlSocket{fd, peer, 0, {}, {}, {}});
-  g_ctl_count.store(static_cast<uint32_t>(g_ctl_sockets.size()), std::memory_order_release);
 }
 
 void ctl_connect(int fd, uint32_t ctl_id) {
@@ -1167,7 +1156,6 @@ void ctl_connect(int fd, uint32_t ctl_id) {
 }
 
 void ctl_close(int fd) {
-  if (g_ctl_count.load(std::memory_order_acquire) == 0) return;
   std::lock_guard<std::mutex> lock(g_ctl_lock);
   for (size_t i = 0; i < g_ctl_sockets.size(); ++i) {
     if (g_ctl_sockets[i].fd == fd) {
@@ -1176,7 +1164,6 @@ void ctl_close(int fd) {
       break;
     }
   }
-  g_ctl_count.store(static_cast<uint32_t>(g_ctl_sockets.size()), std::memory_order_release);
   bool any = false;
   for (const auto& s : g_ctl_sockets)
     if (s.ctl_id == kNstatCtlId) { any = true; break; }
@@ -1728,40 +1715,6 @@ bool lo_stale(const sockaddr_un& un, socklen_t len) {
 // next send (inherited on fork, with no lock to inherit from another thread).
 std::atomic<uint16_t> g_lo_peers[65536]{};
 std::atomic<bool> g_has_loopback{false};
-std::atomic<uint64_t> g_lo_fd_bits[kInertBits / 64]{};
-std::atomic<bool> g_lo_overflow{false};
-
-void mark_lo_fd(int fd) {
-  if (fd < 0) return;
-  if (fd >= kInertBits) {
-    g_lo_overflow.store(true, std::memory_order_release);
-    return;
-  }
-  g_lo_fd_bits[fd >> 6].fetch_or(1ull << (fd & 63), std::memory_order_release);
-}
-
-void clear_lo_fd(int fd) {
-  if (fd < 0 || fd >= kInertBits) return;
-  uint64_t bit = 1ull << (fd & 63);
-  auto& slot = g_lo_fd_bits[fd >> 6];
-  if ((slot.load(std::memory_order_relaxed) & bit) != 0)
-    slot.fetch_and(~bit, std::memory_order_relaxed);
-}
-
-bool is_lo_fd(int fd) {
-  if (fd < 0) return false;
-  if (fd >= kInertBits) return g_lo_overflow.load(std::memory_order_acquire);
-  return (g_lo_fd_bits[fd >> 6].load(std::memory_order_acquire) & (1ull << (fd & 63))) != 0;
-}
-
-bool take_lo_fd(int fd) {
-  if (fd < 0) return false;
-  if (fd >= kInertBits) return g_lo_overflow.load(std::memory_order_acquire);
-  uint64_t bit = 1ull << (fd & 63);
-  auto& slot = g_lo_fd_bits[fd >> 6];
-  if ((slot.load(std::memory_order_acquire) & bit) == 0) return false;
-  return (slot.fetch_and(~bit, std::memory_order_acq_rel) & bit) != 0;
-}
 
 // Puts a local datagram socket named for `port` (0: a free one above 49151) in fd's place,
 // keeping its descriptor flags and status and its time limits. Returns 0 or a Darwin errno.
@@ -1840,10 +1793,7 @@ int lo_convert(int fd, uint32_t port) {
                 current.st_dev == old.st_dev && current.st_ino == old.st_ino;
     // Invalidate before replacement so converted aliases (including private kevent
     // duplicates closed outside net_fd_closed) fall back to live probing cleanly.
-    if (same) {
-      clear_local_dgram(aliases[i]);
-      mark_lo_fd(aliases[i]);
-    }
+    if (same) clear_local_dgram(aliases[i]);
     if (!same || dup3(s, aliases[i], (flags & FD_CLOEXEC) ? O_CLOEXEC : 0) < 0) {
       if (i) continue;  // an alias closed meanwhile
       int e = same ? errno : EBADF;
@@ -2348,7 +2298,6 @@ uint32_t control_to_guest(int fd, msghdr& msg, uint8_t* dst, uint32_t room, bool
         set_inert_ctl(fds[i], false);
         set_local_dgram(fds[i], local_dgram_probe(fds[i]));
         meta_install_fresh(fds[i], false);
-        g_lo_overflow.store(true, std::memory_order_release);
         if (received_fds) received_fds->push_back(fds[i]);
       }
       at = std::min(room, darwin_cmsg_align(clen) + at);
@@ -5484,10 +5433,6 @@ void net_fd_closed(int fd) {
 
 void necp_duplicated(int from, int to, bool clofork, bool fileport) {
   clear_local_dgram(to);
-  if (g_has_loopback.load(std::memory_order_acquire)) {
-    if (g_lo_overflow.load(std::memory_order_acquire) || is_lo_fd(from)) mark_lo_fd(to);
-    else clear_lo_fd(to);
-  }
   meta_duplicate(from, to);
   if (!g_has_necp || from == to) return;
   std::lock_guard<std::mutex> lock(g_necp_lock);
@@ -5553,7 +5498,6 @@ void necp_reset(NecpReset how) {
       for (const auto& s : g_ctl_sockets)
         if (s.peer >= 0) close(s.peer);
       g_ctl_sockets.clear();
-      g_ctl_count.store(0, std::memory_order_release);
       g_has_nstat.store(false, std::memory_order_release);
     }
   }
@@ -5588,13 +5532,7 @@ void necp_reset(NecpReset how) {
 // duplicate keeps it): net_lo_closing gives its port before a close, net_lo_closed takes the
 // name away after it if nothing has it now. A name left by a process that ended is taken
 // over by the next socket for the port (lo_convert).
-int net_lo_closing(int fd) {
-  if (!g_has_loopback.load(std::memory_order_acquire)) return -1;
-  if (!g_lo_overflow.load(std::memory_order_acquire) &&
-      !trap::g_net_lo_imported.load(std::memory_order_acquire) && !take_lo_fd(fd))
-    return -1;
-  return lo_bound_port(fd);
-}
+int net_lo_closing(int fd) { return g_has_loopback ? lo_bound_port(fd) : -1; }
 
 // After a failed send without an address (errno as the host left it): a connected private
 // socket whose server went away is connected again to its port's server, if one is there now

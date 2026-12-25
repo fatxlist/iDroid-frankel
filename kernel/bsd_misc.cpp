@@ -235,7 +235,6 @@ Sys fileport_makefd(uint32_t name) {
     ILOG(kMissing, "fileport_makefd: %s", strerror(error));
     return Sys::fail(d::err(error));
   }
-  trap::g_net_lo_imported.store(true, std::memory_order_release);
   return Sys::ok(static_cast<uint64_t>(fd));
 }
 

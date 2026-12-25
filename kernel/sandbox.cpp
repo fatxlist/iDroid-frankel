@@ -186,11 +186,15 @@ bool profile_vault_denied(const char* host_path, int fd) {
 bool host_path_denied(const char* host_path, bool need_write) {
   const char* guest = guest_path_from_host(host_path);
   if (!guest) return false;
+  if (should_deny_macos_sip_write(d::g_macos_ssv, guest, need_write)) return true;
+  if (!g_shared || !g_shared->ready) return false;
   return evaluate_guest_path_denied(guest, need_write);
 }
 
 bool guest_path_denied(const char* guest_path, bool need_write) {
   if (!guest_path || guest_path[0] != '/') return false;
+  if (should_deny_macos_sip_write(d::g_macos_ssv, guest_path, need_write)) return true;
+  if (!g_shared || !g_shared->ready) return false;
   return evaluate_guest_path_denied(guest_path, need_write);
 }
 

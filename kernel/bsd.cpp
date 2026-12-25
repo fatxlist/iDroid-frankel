@@ -122,8 +122,7 @@ int copy_in_str(uint64_t p, char* out, size_t cap) {
   if (!p || cap == 0) return d::EFAULT_;
   size_t len = 0;
   while (len < cap) {
-    const size_t step = len == 0 ? 256 : 4096;
-    size_t n = std::min<size_t>(cap - len, std::min<size_t>(step, 4096 - ((p + len) & 4095)));
+    size_t n = std::min<size_t>(cap - len, 4096 - ((p + len) & 4095));
     if (!copy_in(out + len, p + len, n)) return d::EFAULT_;
     if (memchr(out + len, 0, n)) return 0;
     len += n;
@@ -577,8 +576,7 @@ int reopen_last_slot(int path, int flags) {
 // For an ordinary destructive open, pin the inode before checking the
 // virtual mode. Closing O_PATH cannot release POSIX record locks. Keep
 // the private slot protected, but do not hold the guard over a FIFO open.
-int checked_write_open(const char* name, int flags, mode_t mode, bool& created,
-                       const struct stat* pre_st = nullptr) {
+int checked_write_open(const char* name, int flags, mode_t mode, bool& created) {
   const auto& cr = proc::cred();
   // resolve_impl maps these fixed system devices directly to the host.
   // They carry no guest mode and need only the returned slot, even for
@@ -593,15 +591,12 @@ int checked_write_open(const char* name, int flags, mode_t mode, bool& created,
       !strncmp(name, "/dev/ttys", 9)) {
     bool may_block_fifo = false;
     if (__builtin_expect(threads::t_constrained_worker, 0) &&
-        !(flags & (O_NONBLOCK | O_PATH | O_DIRECTORY))) {
-      if (pre_st) {
-        may_block_fifo = S_ISFIFO(pre_st->st_mode);
-      } else if (strcmp(name, "/dev/null") && strcmp(name, "/dev/zero") &&
-                 strcmp(name, "/dev/random") && strcmp(name, "/dev/urandom") &&
-                 strcmp(name, "/dev/full")) {
-        struct stat st;
-        may_block_fifo = stat(name, &st) == 0 && S_ISFIFO(st.st_mode);
-      }
+        !(flags & (O_NONBLOCK | O_PATH | O_DIRECTORY)) &&
+        strcmp(name, "/dev/null") && strcmp(name, "/dev/zero") &&
+        strcmp(name, "/dev/random") && strcmp(name, "/dev/urandom") &&
+        strcmp(name, "/dev/full")) {
+      struct stat st;
+      may_block_fifo = stat(name, &st) == 0 && S_ISFIFO(st.st_mode);
     }
     threads::BlockingGuard bg(may_block_fifo);
     return open(name, flags, mode);
@@ -887,13 +882,7 @@ Sys do_open(ThreadHost* th, int64_t dirfd, uint64_t p, int dflags, int mode) {
   if (int e = copy_in_str(p, gpth, sizeof gpth)) return Sys::fail(e);
   char host_path[path::kMax];
   bool follow = !(dflags & (d::O_NOFOLLOW_ | d::O_SYMLINK_));
-  struct stat open_st;
-  bool have_open_st = false;
-  const bool want_open_st = __builtin_expect(threads::t_constrained_worker, 0) && follow;
-  if (int e = at_path_str(dirfd, gpth, follow, host_path,
-                          want_open_st ? &open_st : nullptr,
-                          want_open_st ? &have_open_st : nullptr))
-    return Sys::fail(e);
+  if (int e = at_path_str(dirfd, gpth, follow, host_path)) return Sys::fail(e);
   int lflags = d::open_flags_to_linux(dflags, host_path);
   // Keep O_NOFOLLOW on host open(2) for "/.nofollow/" paths so a concurrent swap of the
   // final component to a symlink after path::resolve() cannot open or truncate its target.
@@ -921,131 +910,128 @@ Sys do_open(ThreadHost* th, int64_t dirfd, uint64_t p, int dflags, int mode) {
   uint32_t want = static_cast<uint32_t>(mode) & 07777;
   bool narrow = (lflags & O_CREAT) && (want & 0600) != 0600;
   bool creating = (lflags & O_CREAT) && access(host_path, F_OK) != 0;
-  const bool is_dev = strncmp(host_path, "/dev/", 5) == 0;
-  if (is_dev) {
-    bool raw;
-    uint32_t rdev;
-    char image[path::kMax];
-    if (disk_node(host_path, &raw, &rdev, image)) {
-      int fd = open(image, (lflags & O_ACCMODE) | O_CLOEXEC);
-      ILOG(kPath, "open %s (disk image %s) -> %d", host_path, image, fd);
-      return fd < 0 && errno == ENOENT ? Sys::fail(d::ENXIO_) : host(fd);
-    }
-    // Android writes the host-side FIFO. Only the guest installer gets a read endpoint.
-    // Keep it outside the mounted root: guest and host share a Linux uid.
-    if (!strcmp(host_path, "/dev/idroid-quick-actions")) {
-      if (strcmp(g_exe_path, "/usr/libexec/idroid-installd") || (lflags & O_ACCMODE) != O_RDONLY)
-        return Sys::fail(d::EACCES_);
-      char fifo[path::kMax];
-      if (const int plen = snprintf(fifo, sizeof fifo, "%s/../quick-actions.fifo", path::root());
-          plen < 0 || static_cast<size_t>(plen) >= sizeof fifo)
-        return Sys::fail(d::ENAMETOOLONG_);
-      if (mkfifo(fifo, 0600) != 0 && errno != EEXIST) return Sys::fail(d::err(errno));
-      struct stat st;
-      if (lstat(fifo, &st) != 0 || !S_ISFIFO(st.st_mode) || st.st_uid != getuid() || (st.st_mode & 0077))
-        return Sys::fail(d::EACCES_);
-      threads::BlockingGuard bg(!(lflags & O_NONBLOCK));
-      return host(open(fifo, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | (lflags & O_NONBLOCK)));
-    }
-    // Android creates a fresh report for one confirmed check. Never open a guest-provided
-    // path, create the file here, or allow later writes to follow a replacement.
-    if (!strcmp(host_path, "/dev/idroid-network-report")) {
-      if (strcmp(g_exe_path, "/usr/libexec/idroid-installd") || (lflags & O_ACCMODE) != O_WRONLY)
-        return Sys::fail(d::EACCES_);
-      char file[path::kMax];
-      if (const int plen = snprintf(file, sizeof file, "%s/../network-check.report", path::root());
-          plen < 0 || static_cast<size_t>(plen) >= sizeof file)
-        return Sys::fail(d::ENAMETOOLONG_);
-      int fd = open(file, O_WRONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
-      if (fd < 0) return host(fd);
-      struct stat st;
-      if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != getuid() || (st.st_mode & 0077) ||
-          st.st_nlink != 1 || st.st_size != 0) {
-        close(fd);
-        return Sys::fail(d::EACCES_);
-      }
-      return host(fd);
-    }
-    // Only the installer daemon may publish iOS's orientation lock state to the host.
-    if (!strcmp(host_path, "/dev/idroid-orientation-lock")) {
-      if (strcmp(g_exe_path, "/usr/libexec/idroid-installd") || (lflags & O_ACCMODE) != O_WRONLY)
-        return Sys::fail(d::EACCES_);
-      char file[path::kMax];
-      if (const int plen = snprintf(file, sizeof file, "%s/../orientation-lock", path::root());
-          plen < 0 || static_cast<size_t>(plen) >= sizeof file)
-        return Sys::fail(d::ENAMETOOLONG_);
-      int fd = open(file, O_WRONLY | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
-      if (fd < 0) return host(fd);
-      struct stat st;
-      if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != getuid() || (st.st_mode & 0077) ||
-          st.st_nlink != 1) {
-        close(fd);
-        return Sys::fail(d::EACCES_);
-      }
-      if (ftruncate(fd, 0) != 0) {
-        int err = errno;
-        close(fd);
-        return Sys::fail(d::err(err));
-      }
-      return host(fd);
-    }
-    if (unsigned codec = avc::requested ? avc::device_codec(host_path) : 0) {
-      if (!(avc::registered.load() & codec)) return Sys::fail(d::EACCES_);
-      if (!avc::is_service(g_exe_path) || (lflags & O_ACCMODE) != O_RDWR)
-        return Sys::fail(d::EACCES_);
-      // A reattached listener must understand the entire negotiated protocol.
-      unsigned required = codec;
-      if (codec == avc::kHevc && avc::active.aerial) required |= avc::kAerial;
-      if (avc::active.mac) required |= avc::kSurfaces;
-      return open_bridge(lflags | O_CLOEXEC, "avc.sock", 0, required);
-    }
-    if (!strcmp(host_path, "/dev/idroid-folder")) {
-      if ((lflags & O_ACCMODE) != O_RDWR || !folder_provider()) return Sys::fail(d::EACCES_);
-      return open_bridge(lflags, "folder.sock", 0);
-    }
-    if (bluetooth::socket_path &&
-        (!strcmp(host_path, bluetooth::kCommands) || !strcmp(host_path, bluetooth::kEvents))) {
-      bool commands = !strcmp(host_path, bluetooth::kCommands);
-      if (!bluetooth::daemon(g_exe_path) || (lflags & O_ACCMODE) != (commands ? O_WRONLY : O_RDONLY))
-        return Sys::fail(d::EACCES_);
-      return host(bluetooth::open_endpoint(commands, lflags));
-    }
-    // airplayd's display encoder has its own encoder-only device. Select mode 11
-    // (low-latency real-time CarPlay/AirPlay AVC: BT.709, CBR, 30 fps operating rate,
-    // dynamic PTS) before returning the socket. Camera capture nodes remain camera-only.
-    if (!strcmp(host_path, "/dev/idroid-carplay-encoder")) {
-      if (!carplay_encoder_allowed() || (lflags & O_ACCMODE) != O_RDWR) return Sys::fail(d::EACCES_);
-      return open_bridge(lflags, "camera.sock", 11);
-    }
-    if (!strcmp(host_path, "/dev/idroid-camera-encoder")) return open_camera(lflags, 8);
-    if (!strcmp(host_path, "/dev/idroid-screen-encoder")) return open_screen_encoder(lflags);
-    if (!strcmp(host_path, "/dev/idroid-camera-stream")) return open_camera(lflags, 5);
-    if (!strcmp(host_path, "/dev/idroid-camera-front-stream")) return open_camera(lflags, 7);
-    if (!strcmp(host_path, "/dev/idroid-camera-ultrawide-stream")) return open_camera(lflags, 6);
-    if (!strcmp(host_path, "/dev/idroid-camera-zoom")) return open_camera_zoom(lflags);
-    if (!strcmp(host_path, "/dev/idroid-haptic")) return open_haptic(lflags);
-    if (!strcmp(host_path, "/dev/idroid-mic-pcm")) return open_microphone(dflags, false);
-    if (!strcmp(host_path, "/dev/idroid-mic-demand")) return open_microphone(dflags, true);
-    if (!strcmp(host_path, hostlink::kAudioDevice)) {
-      // The speaker is the audio server's alone: the volume link's owner is whoever holds it,
-      // so nothing else may hold it first. On macOS 15+, CoreAudio hosts third-party HAL plug-ins
-      // out-of-process in com.apple.audio.Core-Audio-Driver-Service.helper.
-      static constexpr const char* kMacDriverHelper =
-          "/System/Library/Frameworks/CoreAudio.framework/Versions/A/XPCServices/"
-          "com.apple.audio.Core-Audio-Driver-Service.helper.xpc/Contents/MacOS/"
-          "com.apple.audio.Core-Audio-Driver-Service.helper";
-      bool allowed = identity::mac()
-                         ? (!strcmp(g_exe_path, "/usr/sbin/coreaudiod") || !strcmp(g_exe_path, kMacDriverHelper))
-                         : !strcmp(g_exe_path, "/usr/libexec/audiomxd");
-      if (!allowed) return Sys::fail(d::EPERM_);
-      return host(hostlink::audio_open(lflags & O_CLOEXEC));
-    }
-    if (!strcmp(host_path, hostlink::kVolumeDevice)) return host(hostlink::volume_open(lflags & O_CLOEXEC));
-    if (!strcmp(host_path, "/dev/fsevents")) return host(open("/dev/null", O_RDONLY | (lflags & O_CLOEXEC)));
-    if (!strcmp(host_path, torch::kDevice))
-      return host(torch::open_device(lflags & O_ACCMODE, (lflags & O_CLOEXEC) != 0,
-                                     (lflags & O_NONBLOCK) != 0));
+  bool raw;
+  uint32_t rdev;
+  char image[path::kMax];
+  if (disk_node(host_path, &raw, &rdev, image)) {
+    int fd = open(image, (lflags & O_ACCMODE) | O_CLOEXEC);
+    ILOG(kPath, "open %s (disk image %s) -> %d", host_path, image, fd);
+    return fd < 0 && errno == ENOENT ? Sys::fail(d::ENXIO_) : host(fd);
   }
+  // Android writes the host-side FIFO. Only the guest installer gets a read endpoint.
+  // Keep it outside the mounted root: guest and host share a Linux uid.
+  if (!strcmp(host_path, "/dev/idroid-quick-actions")) {
+    if (strcmp(g_exe_path, "/usr/libexec/idroid-installd") || (lflags & O_ACCMODE) != O_RDONLY)
+      return Sys::fail(d::EACCES_);
+    char fifo[path::kMax];
+    if (const int plen = snprintf(fifo, sizeof fifo, "%s/../quick-actions.fifo", path::root());
+        plen < 0 || static_cast<size_t>(plen) >= sizeof fifo)
+      return Sys::fail(d::ENAMETOOLONG_);
+    if (mkfifo(fifo, 0600) != 0 && errno != EEXIST) return Sys::fail(d::err(errno));
+    struct stat st;
+    if (lstat(fifo, &st) != 0 || !S_ISFIFO(st.st_mode) || st.st_uid != getuid() || (st.st_mode & 0077))
+      return Sys::fail(d::EACCES_);
+    threads::BlockingGuard bg(!(lflags & O_NONBLOCK));
+    return host(open(fifo, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | (lflags & O_NONBLOCK)));
+  }
+  // Android creates a fresh report for one confirmed check. Never open a guest-provided
+  // path, create the file here, or allow later writes to follow a replacement.
+  if (!strcmp(host_path, "/dev/idroid-network-report")) {
+    if (strcmp(g_exe_path, "/usr/libexec/idroid-installd") || (lflags & O_ACCMODE) != O_WRONLY)
+      return Sys::fail(d::EACCES_);
+    char file[path::kMax];
+    if (const int plen = snprintf(file, sizeof file, "%s/../network-check.report", path::root());
+        plen < 0 || static_cast<size_t>(plen) >= sizeof file)
+      return Sys::fail(d::ENAMETOOLONG_);
+    int fd = open(file, O_WRONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return host(fd);
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != getuid() || (st.st_mode & 0077) ||
+        st.st_nlink != 1 || st.st_size != 0) {
+      close(fd);
+      return Sys::fail(d::EACCES_);
+    }
+    return host(fd);
+  }
+  // Only the installer daemon may publish iOS's orientation lock state to the host.
+  if (!strcmp(host_path, "/dev/idroid-orientation-lock")) {
+    if (strcmp(g_exe_path, "/usr/libexec/idroid-installd") || (lflags & O_ACCMODE) != O_WRONLY)
+      return Sys::fail(d::EACCES_);
+    char file[path::kMax];
+    if (const int plen = snprintf(file, sizeof file, "%s/../orientation-lock", path::root());
+        plen < 0 || static_cast<size_t>(plen) >= sizeof file)
+      return Sys::fail(d::ENAMETOOLONG_);
+    int fd = open(file, O_WRONLY | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0) return host(fd);
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != getuid() || (st.st_mode & 0077) ||
+        st.st_nlink != 1) {
+      close(fd);
+      return Sys::fail(d::EACCES_);
+    }
+    if (ftruncate(fd, 0) != 0) {
+      int err = errno;
+      close(fd);
+      return Sys::fail(d::err(err));
+    }
+    return host(fd);
+  }
+  if (unsigned codec = avc::requested ? avc::device_codec(host_path) : 0) {
+    if (!(avc::registered.load() & codec)) return Sys::fail(d::EACCES_);
+    if (!avc::is_service(g_exe_path) || (lflags & O_ACCMODE) != O_RDWR)
+      return Sys::fail(d::EACCES_);
+    // A reattached listener must understand the entire negotiated protocol.
+    unsigned required = codec;
+    if (codec == avc::kHevc && avc::active.aerial) required |= avc::kAerial;
+    if (avc::active.mac) required |= avc::kSurfaces;
+    return open_bridge(lflags | O_CLOEXEC, "avc.sock", 0, required);
+  }
+  if (!strcmp(host_path, "/dev/idroid-folder")) {
+    if ((lflags & O_ACCMODE) != O_RDWR || !folder_provider()) return Sys::fail(d::EACCES_);
+    return open_bridge(lflags, "folder.sock", 0);
+  }
+  if (bluetooth::socket_path &&
+      (!strcmp(host_path, bluetooth::kCommands) || !strcmp(host_path, bluetooth::kEvents))) {
+    bool commands = !strcmp(host_path, bluetooth::kCommands);
+    if (!bluetooth::daemon(g_exe_path) || (lflags & O_ACCMODE) != (commands ? O_WRONLY : O_RDONLY))
+      return Sys::fail(d::EACCES_);
+    return host(bluetooth::open_endpoint(commands, lflags));
+  }
+  // airplayd's display encoder has its own encoder-only device. Select mode 11
+  // (low-latency real-time CarPlay/AirPlay AVC: BT.709, CBR, 30 fps operating rate,
+  // dynamic PTS) before returning the socket. Camera capture nodes remain camera-only.
+  if (!strcmp(host_path, "/dev/idroid-carplay-encoder")) {
+    if (!carplay_encoder_allowed() || (lflags & O_ACCMODE) != O_RDWR) return Sys::fail(d::EACCES_);
+    return open_bridge(lflags, "camera.sock", 11);
+  }
+  if (!strcmp(host_path, "/dev/idroid-camera-encoder")) return open_camera(lflags, 8);
+  if (!strcmp(host_path, "/dev/idroid-screen-encoder")) return open_screen_encoder(lflags);
+  if (!strcmp(host_path, "/dev/idroid-camera-stream")) return open_camera(lflags, 5);
+  if (!strcmp(host_path, "/dev/idroid-camera-front-stream")) return open_camera(lflags, 7);
+  if (!strcmp(host_path, "/dev/idroid-camera-ultrawide-stream")) return open_camera(lflags, 6);
+  if (!strcmp(host_path, "/dev/idroid-camera-zoom")) return open_camera_zoom(lflags);
+  if (!strcmp(host_path, "/dev/idroid-haptic")) return open_haptic(lflags);
+  if (!strcmp(host_path, "/dev/idroid-mic-pcm")) return open_microphone(dflags, false);
+  if (!strcmp(host_path, "/dev/idroid-mic-demand")) return open_microphone(dflags, true);
+  if (!strcmp(host_path, hostlink::kAudioDevice)) {
+    // The speaker is the audio server's alone: the volume link's owner is whoever holds it,
+    // so nothing else may hold it first. On macOS 15+, CoreAudio hosts third-party HAL plug-ins
+    // out-of-process in com.apple.audio.Core-Audio-Driver-Service.helper.
+    static constexpr const char* kMacDriverHelper =
+        "/System/Library/Frameworks/CoreAudio.framework/Versions/A/XPCServices/"
+        "com.apple.audio.Core-Audio-Driver-Service.helper.xpc/Contents/MacOS/"
+        "com.apple.audio.Core-Audio-Driver-Service.helper";
+    bool allowed = identity::mac()
+                       ? (!strcmp(g_exe_path, "/usr/sbin/coreaudiod") || !strcmp(g_exe_path, kMacDriverHelper))
+                       : !strcmp(g_exe_path, "/usr/libexec/audiomxd");
+    if (!allowed) return Sys::fail(d::EPERM_);
+    return host(hostlink::audio_open(lflags & O_CLOEXEC));
+  }
+  if (!strcmp(host_path, hostlink::kVolumeDevice)) return host(hostlink::volume_open(lflags & O_CLOEXEC));
+  if (!strcmp(host_path, "/dev/fsevents")) return host(open("/dev/null", O_RDONLY | (lflags & O_CLOEXEC)));
+  if (!strcmp(host_path, torch::kDevice))
+    return host(torch::open_device(lflags & O_ACCMODE, (lflags & O_CLOEXEC) != 0,
+                                   (lflags & O_NONBLOCK) != 0));
   // Darwin sys/fcntl.h: O_SHLOCK and O_EXLOCK acquire a flock before
   // truncating. A failed nonblocking open must leave existing data alone.
   int lock = (dflags & d::O_EXLOCK_) ? LOCK_EX : (dflags & d::O_SHLOCK_) ? LOCK_SH : 0;
@@ -1055,8 +1041,7 @@ Sys do_open(ThreadHost* th, int64_t dirfd, uint64_t p, int dflags, int mode) {
   VolumeAccess opening(host_path);
   if (!opening) return Sys::fail(d::EBUSY_);
   int fd = lock ? locked_open(th, open_name, lflags, create_mode, lock, creating, pinned)
-                : checked_write_open(open_name, lflags, create_mode, creating,
-                                     (have_open_st && pinned < 0) ? &open_st : nullptr);
+                : checked_write_open(open_name, lflags, create_mode, creating);
   if (fd >= 0 && download::writer(g_exe_path, host_path, lflags)) {
     if (int error = download::lock_writer(fd, host_path)) {
       close(fd);
@@ -1066,7 +1051,7 @@ Sys do_open(ThreadHost* th, int64_t dirfd, uint64_t p, int dflags, int mode) {
   if (fd >= 0 && narrow && creating) d::set_guest_mode(nullptr, fd, want);
   if (fd >= 0 && creating) d::set_owner(host_path, fd, proc::cred().euid, proc::cred().egid, true, true);
   // A new pair: its number may be one a closed pair had, whose grant is not this one's.
-  if (unsigned ptn = 0; is_dev && fd >= 0 && !strcmp(host_path, "/dev/ptmx") && ioctl(fd, 0x80045430u, &ptn) == 0)
+  if (unsigned ptn = 0; fd >= 0 && !strcmp(host_path, "/dev/ptmx") && ioctl(fd, 0x80045430u, &ptn) == 0)
     proc::forget_pty_owner(ptn);
   ILOG(kPath, "open %s -> %d", host_path, fd);
   return host(fd);
@@ -1846,21 +1831,6 @@ struct DevSynthState {
 uint64_t g_dev_synth_next_group = 1;
 Lock g_dev_synth_lock;
 std::vector<DevSynthState> g_dev_synth;
-// Combined count of active entries in g_dev_synth plus in-progress /dev registrations,
-// so dev_synth_drop() checks a single atomic word without a split-load race.
-std::atomic<uint32_t> g_dev_synth_active{0};
-
-struct DevSynthScope {
-  DevSynthScope() { g_dev_synth_active.fetch_add(1, std::memory_order_acq_rel); }
-  ~DevSynthScope() { g_dev_synth_active.fetch_sub(1, std::memory_order_release); }
-};
-
-void adjust_dev_synth_active(size_t before, size_t after) {
-  if (after > before)
-    g_dev_synth_active.fetch_add(static_cast<uint32_t>(after - before), std::memory_order_release);
-  else if (before > after)
-    g_dev_synth_active.fetch_sub(static_cast<uint32_t>(before - after), std::memory_order_release);
-}
 
 DevSynthState* dev_synth_find(int fd) {
   for (auto& st : g_dev_synth)
@@ -1869,11 +1839,8 @@ DevSynthState* dev_synth_find(int fd) {
 }
 
 void dev_synth_drop(int fd) {
-  if (g_dev_synth_active.load(std::memory_order_acquire) == 0) return;
   Hold hold(g_dev_synth_lock);
-  const size_t before = g_dev_synth.size();
   std::erase_if(g_dev_synth, [fd](const DevSynthState& st) { return st.fd == fd; });
-  adjust_dev_synth_active(before, g_dev_synth.size());
 }
 
 // The cursor belongs to the open file description, so a dup alias shares
@@ -1896,9 +1863,7 @@ void dev_synth_sync_group(const DevSynthState& src) {
 void dev_synth_duplicated(int from, int to) {
   char dir[path::kMax];
   const bool is_dev = fd_guest_path(from, dir) && !strcmp(dir, "/dev");
-  DevSynthScope scope;
   Hold hold(g_dev_synth_lock);
-  const size_t before = g_dev_synth.size();
   DevSynthState copy;
   bool have = false;
   if (DevSynthState* st = dev_synth_find(from)) {
@@ -1924,7 +1889,6 @@ void dev_synth_duplicated(int from, int to) {
   }
   std::erase_if(g_dev_synth, [to](const DevSynthState& st) { return st.fd == to; });
   if (have) g_dev_synth.push_back(copy);
-  adjust_dev_synth_active(before, g_dev_synth.size());
 }
 
 // Serves synthetic entries starting at *index, advancing it past the ones
@@ -2075,15 +2039,12 @@ Sys do_getdirentries64(const uint64_t* a) {
   int64_t base = 0;
   int64_t n;
   if (is_dev) {
-    DevSynthScope scope;
     Hold hold(g_dev_synth_lock);
     struct stat fst;
     const bool have_stat = fstat(fd, &fst) == 0;
     DevSynthState* st = dev_synth_find(fd);
     if (st && (!have_stat || st->dev != fst.st_dev || st->ino != fst.st_ino)) {
-      const size_t before = g_dev_synth.size();
       std::erase_if(g_dev_synth, [fd](const DevSynthState& x) { return x.fd == fd; });
-      adjust_dev_synth_active(before, g_dev_synth.size());
       st = nullptr;
     }
     if (st && st->active && st->host_eof >= 0 &&
@@ -2141,7 +2102,6 @@ Sys do_getdirentries64(const uint64_t* a) {
           fresh.ino = fst.st_ino;
           fresh.group = g_dev_synth_next_group++;
           g_dev_synth.push_back(fresh);
-          g_dev_synth_active.fetch_add(1, std::memory_order_release);
           st = &g_dev_synth.back();
         }
         st->host_eof = lseek(fd, 0, SEEK_CUR);
@@ -2679,7 +2639,6 @@ void open_after_fork(bool child) {
     g_pending_pipe_dups.clear();
     g_opening = 0;
     g_execing = false;
-    g_dev_synth_active.store(static_cast<uint32_t>(g_dev_synth.size()), std::memory_order_relaxed);
   }
   g_dev_synth_lock.unlock();
   g_open_lock.unlock();
@@ -3648,14 +3607,8 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (int e = at_path_str(static_cast<int64_t>(a[0]), gpth, follow, hp,
                               follow ? &st : nullptr, follow ? &have_st : nullptr, no_links))
         return Sys::fail(e);
-      if (as_dir) {
-        if (have_st) {
-          if (!S_ISDIR(st.st_mode)) return Sys::fail(d::ENOTDIR_);
-        } else {
-          struct stat dst;
-          if (stat(hp, &dst) == 0 && !S_ISDIR(dst.st_mode)) return Sys::fail(d::ENOTDIR_);
-        }
-      }
+      struct stat dst;
+      if (as_dir && stat(hp, &dst) == 0 && !S_ISDIR(dst.st_mode)) return Sys::fail(d::ENOTDIR_);
       if (sandbox::host_path_denied(hp, false)) return Sys::fail(d::EPERM_);
       return do_stat(hp, follow, a[2], have_st ? &st : nullptr);
     }

@@ -210,7 +210,8 @@ const VolumeCopy* attached_volume(const Mount& m) {
   return nullptr;
 }
 
-const Mount& mount_of_direct(const char* guest) {
+const Mount& mount_of(const char* guest) {
+  if (firmlink_mount(guest)) return kMacData;
   int n_mounts = 0;
   const Mount* ms = active_mounts(&n_mounts);
   const Mount* best = &ms[0];
@@ -226,11 +227,6 @@ const Mount& mount_of_direct(const char* guest) {
   return *best;
 }
 
-const Mount& mount_of(const char* guest) {
-  if (firmlink_mount(guest)) return kMacData;
-  return mount_of_direct(guest);
-}
-
 // The mount whose fsid a path reports as its device: stat's st_dev, getattrlist's
 // ATTR_CMN_DEVID and ATTR_CMN_FSID, and the inode-path caches. macOS joins its System and
 // Data volumes into one tree, and "/" and the firmlinked trees on Data (/Users, /Library,
@@ -239,7 +235,7 @@ const Mount& mount_of(const char* guest) {
 // ATTR_CMNEXT_REALDEVID/REALFSID still name the Data volume (mount_of).
 const Mount& identity_mount(const char* guest) {
   if (firmlink_mount(guest)) return kMacMounts[0];  // "/"
-  return mount_of_direct(guest);
+  return mount_of(guest);
 }
 
 // Physical allocated bytes (st_blocks * 512) and entry count under a held directory
@@ -354,11 +350,9 @@ int copy_in_str(uint64_t p, char* out, size_t cap) {
   size_t len = 0;
   while (len < cap) {
     // Up to the end of a page at a time (4 KiB: no host page is smaller), so that a string
-    // which ends before an unmapped page is read whole. Start with a 256-byte chunk so short
-    // paths avoid copying up to a full page before finding NUL.
+    // which ends before an unmapped page is read whole.
     if (p > UINT64_MAX - len) return d::EFAULT_;
-    const size_t step = len == 0 ? 256 : 4096;
-    size_t n = std::min<size_t>(cap - len, std::min<size_t>(step, 4096 - ((p + len) & 4095)));
+    size_t n = std::min<size_t>(cap - len, 4096 - ((p + len) & 4095));
     if (!copy_in(out + len, p + len, n)) return d::EFAULT_;
     if (memchr(out + len, 0, n)) return 0;
     len += n;
