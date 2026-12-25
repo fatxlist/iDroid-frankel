@@ -2569,8 +2569,9 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         uint32_t policy = 0x100 | 0;   // ulock-based mutexes, first-fit
         memcpy(data + 48, &policy, 4);
         // An app's main thread draws its frames: the GPU's host gives it the frame's
-        // performance hint (gpu.h).
-        if (app) gpu::frame_thread();
+        // performance hint (gpu.h). Headless extensions (.appex/) also spawn with
+        // app proc type but do not own a foreground app window.
+        if (app && !strstr(g_exe_path, ".appex/")) gpu::frame_thread();
       }
       // FINEPRIO | BSDTHREADCTL | SETSELF | QOS_MAINTENANCE | DISPATCHFUNC | KEVENT |
       // QOS_DEFAULT (no WORKLOOP: libdispatch then delivers events with kevent threads)

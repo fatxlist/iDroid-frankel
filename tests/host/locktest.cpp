@@ -519,6 +519,7 @@ int main() {
       "/usr/libexec/xpcproxy",
       "/usr/sbin/coreaudiod",
       "/usr/libexec/idroid-dns",
+      "/usr/libexec/idroid-location",
   };
   for (const char* p : must_protect) {
     if (!proc::is_protected_daemon(p)) {
@@ -578,6 +579,43 @@ int main() {
   check_budget(16000000, 3520000, 0, 0, 33, 1);
   check_budget(16000000, 3520000, 0, 0, 48, 8);
   check_budget(16000000, 5600000, 16000000, 8000000, 48, 0);  // 35% available
+  // ZRAM-swap-aware non-core daemon shedding on a 12 GB phone:
+  const long mid_total = 11409992;
+  const long mid_14 = (mid_total * 14 + 99) / 100;
+  const long mid_16 = (mid_total * 16 + 99) / 100;
+  const long mid_11 = (mid_total * 11 + 99) / 100;
+  const long swap_tot = 12582908;
+  const long swap_free_60 = swap_tot - (mid_total * 60 + 99) / 100;
+  const long swap_free_40 = swap_tot - (mid_total * 40 + 99) / 100;
+  const long swap_free_20 = swap_tot - (mid_total * 20 + 99) / 100;
+  if (!proc::shed_daemons_for_swap(mid_total, mid_14, swap_tot, swap_free_60) ||
+      proc::shed_budget(mid_total, mid_14, swap_tot, swap_free_60, 5) != 8) {
+    printf("shed_daemons_for_swap(12 GB, 14%% avail, 60%% swap): FAILED\n");
+    failures++;
+  }
+  if (proc::shed_daemons_for_swap(mid_total, mid_14, swap_tot, swap_free_20) ||
+      proc::shed_budget(mid_total, mid_14, swap_tot, swap_free_20, 5) != 0) {
+    printf("shed_daemons_for_swap(12 GB, 14%% avail, 20%% swap): FAILED\n");
+    failures++;
+  }
+  if (proc::shed_daemons_for_swap(mid_total, mid_16, swap_tot, swap_free_60) ||
+      proc::shed_budget(mid_total, mid_16, swap_tot, swap_free_60, 5) != 0) {
+    printf("shed_daemons_for_swap(12 GB, 16%% avail, 60%% swap): FAILED\n");
+    failures++;
+  }
+  if (!proc::shed_daemons_for_swap(mid_total, mid_11, swap_tot, swap_free_40)) {
+    printf("shed_daemons_for_swap(12 GB, 11%% avail, 40%% swap): FAILED\n");
+    failures++;
+  }
+  const long tiny_total = 3700000;
+  const long tiny_35 = tiny_total * 35 / 100;
+  const long tiny_swap_tot = 4000000;
+  const long tiny_swap_free_60 = tiny_swap_tot - tiny_total * 60 / 100;
+  if (proc::shed_daemons_for_swap(tiny_total, tiny_35, tiny_swap_tot, tiny_swap_free_60) ||
+      proc::shed_budget(tiny_total, tiny_35, tiny_swap_tot, tiny_swap_free_60, 5) != 0) {
+    printf("shed_daemons_for_swap(4 GB, 35%% avail, 60%% swap): FAILED\n");
+    failures++;
+  }
 
   // 7. shm::quiesce_others() drains active sibling shm::Lock holders (including nested
   //    locks and arena allocations) before _exit(), without stalling on a sibling blocked

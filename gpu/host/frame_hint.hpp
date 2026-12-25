@@ -226,8 +226,17 @@ class FrameHint {
     if (rescan) update_threads(now);
     if (unsupported_) return;
     const bool new_guest = !guest_session_;
-    if (rescan || guests_changed_) {
+    // Coalesce bursts of non-compositor guest additions to at most one /proc scan and Binder
+    // setThreads per kGuestBurstNs, while still applying initial creation, compositor promotions,
+    // and isolated app launches immediately.
+    const bool guest_urgent =
+        guest_compositor_changed_ || (!guest_session_ && !guest_refused_ && guests_changed_) ||
+        (guests_changed_ &&
+         (last_guest_change_at_ < 0 || now - last_guest_change_at_ >= kGuestBurstNs));
+    if (rescan || guest_urgent) {
+      const bool by_change = guests_changed_;
       update_guests();
+      if (by_change) last_guest_change_at_ = now;
       if (seams_.guest_runtime) {
         std::vector<int32_t> apps;
         for (const auto& g : guests_)
@@ -332,11 +341,14 @@ class FrameHint {
       }));
     }
     guests_changed_ = true;
+    if (strncmp(comm, "backboardd", 10) == 0 && (comm[10] == '\0' || comm[10] == '\n'))
+      guest_compositor_changed_ = true;
   }
 
  private:
   static constexpr int64_t kSecondNs = 1000000000;
   static constexpr int64_t kThreadRefreshNs = 2 * kSecondNs;
+  static constexpr int64_t kGuestBurstNs = 250000000;
   static constexpr int64_t kIdleGapNs = 250000000;
   static constexpr size_t kTimes = 256;  // the frames of a second the summary's median is of
   // The most ids a session is ever handed (see the header): a vendor field of 128 bytes.
@@ -700,6 +712,7 @@ class FrameHint {
   // was; a refused first session is tried with the latest named half, down to one.
   void update_guests() {
     guests_changed_ = false;
+    guest_compositor_changed_ = false;
     std::vector<int32_t> named;  // oldest first
     for (auto it = guests_.begin(); it != guests_.end();) {
       char comm[64] = {};
@@ -840,6 +853,8 @@ class FrameHint {
   };
   std::vector<Guest> guests_;        // iOS's threads that carry the frame, oldest named first
   bool guests_changed_ = false;      // named since the guest's session was last brought up to date
+  bool guest_compositor_changed_ = false;  // a compositor thread changed since last update
+  int64_t last_guest_change_at_ = -1;      // when a change-triggered guest update last ran
   void* guest_session_ = nullptr;    // the session over them
   std::vector<int32_t> guest_tids_;  // its threads, sorted
   int64_t guest_target_ns_ = 0;

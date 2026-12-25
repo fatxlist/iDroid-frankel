@@ -102,6 +102,9 @@ bool is_protected_daemon(const char* path);
 // shed early under ZRAM swap pressure (12-35% MemAvailable) without disrupting interactive
 // extensions such as Share.appex or Folder.appex.
 bool is_early_shed_appex(const char* path);
+// True when swap usage and available memory together warrant shedding non-core daemons
+// before ZRAM thrashing forces kswapd to swap out active UI and GPU host pages.
+bool shed_daemons_for_swap(long total_kb, long avail_kb, long swap_total_kb, long swap_free_kb);
 // Maximum restartable extensions to shed in this pass at the current memory pressure.
 int shed_budget(long total_kb, long avail_kb, long swap_total_kb, long swap_free_kb,
                 int early_appex);

@@ -870,6 +870,90 @@ void test_compile_spike_hint() {
         "compile spike fires again after 100 ms");
 }
 
+void test_guest_burst_coalescing() {
+  Fake fake;
+  g = &fake;
+  fake.threads = {101};
+  fake.guests = {{500, "SpringBoard"}};
+  FrameHint hint(seam_say, test_seams(), &fake);
+  hint.add_guest(500);
+  hint.report(5000000, 8000000);
+  check(fake.made.size() == 2, "burst test creates initial guest session");
+  const int initial_sets = fake.sets;
+  fake.now += 300000000;  // past kGuestBurstNs
+
+  // First non-compositor guest after cooldown joins immediately; the next 9 coalesce.
+  for (int i = 0; i < 10; ++i) {
+    const int32_t tid = 600 + i;
+    fake.guests[tid] = "app" + std::to_string(i);
+    hint.add_guest(tid);
+    fake.now += 10000000;
+    hint.report(5000000, 8000000);
+    if (i == 0) {
+      check(fake.sets == initial_sets + 1 &&
+                fake.set_to.back() == std::vector<int32_t>({500, 600}),
+            "first guest after cooldown joins immediately");
+    }
+  }
+  check(fake.sets == initial_sets + 1,
+        "rapid non-compositor guest burst coalesces inside 250 ms window");
+
+  // Advance past cooldown and verify all 9 pending guests apply in one setThreads call.
+  fake.now += 260000000;
+  hint.report(5000000, 8000000);
+  check(fake.sets == initial_sets + 2 && fake.set_to.back().size() == 11,
+        "pending burst guests apply together after cooldown");
+
+  // A compositor promotion arriving 10 ms into a burst bypasses cooldown immediately.
+  fake.guests[700] = "appX";
+  hint.add_guest(700);
+  fake.now += 10000000;
+  hint.report(5000000, 8000000);
+  check(fake.sets == initial_sets + 2,
+        "non-compositor guest waits inside fresh cooldown");
+  fake.guests[701] = "backboardd";
+  hint.add_guest(701);
+  fake.now += 10000000;
+  hint.report(5000000, 8000000);
+  check(fake.sets == initial_sets + 3 &&
+            std::find(fake.set_to.back().begin(), fake.set_to.back().end(), 701) !=
+                fake.set_to.back().end(),
+        "compositor promotion bypasses guest burst cooldown");
+
+  // When guest sessions are refused, rapid non-compositor additions coalesce instead of
+  // retrying create on every report.
+  {
+    Fake ref;
+    g = &ref;
+    ref.threads = {101};
+    ref.guests = {{800, "AppA"}};
+    auto seams = test_seams();
+    seams.create = [](void*, const int32_t* tids, size_t size, int64_t) -> void* {
+      static int host_tok;
+      if (size == 1 && tids[0] == 101) return &host_tok;
+      ++g->creates;
+      return nullptr;
+    };
+    FrameHint refused(seam_say, seams, &ref);
+    refused.add_guest(800);
+    refused.report(5000000, 8000000);
+    const int after_first = ref.creates;
+    check(after_first == 1, "initial refused guest session attempts create once");
+    for (int i = 1; i <= 5; ++i) {
+      ref.guests[800 + i] = "App" + std::to_string(i);
+      refused.add_guest(800 + i);
+      ref.now += 10000000;
+      refused.report(5000000, 8000000);
+    }
+    check(ref.creates == after_first,
+          "refused guest session coalesces rapid non-compositor bursts");
+    ref.now += 260000000;
+    refused.report(5000000, 8000000);
+    check(ref.creates == after_first + 4,
+          "refused guest session retries once (halving 6->3->2->1) after burst cooldown");
+  }
+}
+
 int main() {
   check(frame_hint_period(8333333, 60) == 16666666, "60 Hz guest on 120 Hz panel");
   check(frame_hint_period(16666666, 30) == 33333333, "30 Hz guest on 60 Hz panel");
@@ -903,6 +987,7 @@ int main() {
   test_worker_cpu_delta_and_client_tier();
   test_workload_reset_and_report2();
   test_compile_spike_hint();
+  test_guest_burst_coalescing();
   if (failures) {
     fprintf(stderr, "%d failed\n", failures);
     return 1;

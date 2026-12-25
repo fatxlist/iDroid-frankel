@@ -739,6 +739,7 @@ bool is_protected_daemon(const char* path) {
   static constexpr std::string_view kProtectedPaths[] = {
       "/usr/libexec/idroid-installd",
       "/usr/libexec/idroid-dns",
+      "/usr/libexec/idroid-location",
       "/usr/libexec/cameracaptured",
   };
   const std::string_view p(path);
@@ -760,7 +761,7 @@ bool is_protected_daemon(const char* path) {
       "syslogd",              "bluetoothd",          "wifid",            "WirelessRadioManager",
       "PerfPowerServices",    "seld",                "aonsensed",        "dhcp6d",
       "sntpd",                "ClarityBoard",        "checkerboard",     "idroid-installd",
-      "idroid-dns",           "cameracaptured",
+      "idroid-dns",           "idroid-location",     "cameracaptured",
       // macOS core session, input, display, directory, and sandbox daemons.
       "WindowServer",         "hidd",                "opendirectoryd",   "diskarbitrationd",
       "logind",               "loginwindow",         "coreaudiod",       "iconservicesd",
@@ -800,21 +801,46 @@ bool is_early_shed_appex(const char* path) {
          bundle.find("Complication") != std::string_view::npos;
 }
 
+bool shed_daemons_for_swap(long total_kb, long avail_kb, long swap_total_kb, long swap_free_kb) {
+  if (total_kb <= 0 || avail_kb < 0 || swap_total_kb <= swap_free_kb || swap_free_kb < 0)
+    return false;
+  const long pct = static_cast<long>(static_cast<__int128>(avail_kb) * 100 / total_kb);
+  const long swap_pct =
+      static_cast<long>(static_cast<__int128>(swap_total_kb - swap_free_kb) * 100 / total_kb);
+  constexpr long kOndemandPct = 12L;
+  const long high_swap_pct = std::min(34L, std::max(kOndemandPct + 4L, 16L));
+  return (swap_pct >= 50 && pct < high_swap_pct) || (swap_pct >= 35 && pct < kOndemandPct);
+}
+
+namespace {
+
+int excess_appex_budget(long total_kb, long avail_kb, long swap_total_kb, long swap_free_kb,
+                        int early_appex) {
+  if (total_kb <= 0 || avail_kb < 0) return 0;
+  const long pct = static_cast<long>(static_cast<__int128>(avail_kb) * 100 / total_kb);
+  if (pct >= 35 || early_appex <= 16) return 0;
+  // Above the low-memory threshold, shed only the excess. With 17 live
+  // extensions and high swap use, one brings the count back to 16. A full
+  // batch would give chronod up to seven more extensions to restart.
+  const long used =
+      swap_total_kb > swap_free_kb && swap_free_kb >= 0 ? swap_total_kb - swap_free_kb : 0;
+  const int limit =
+      static_cast<long>(static_cast<__int128>(used) * 100 / total_kb) >= 25 ? 16 : 32;
+  return std::clamp(early_appex - limit, 0, 8);
+}
+
+}  // namespace
+
 int shed_budget(long total_kb, long avail_kb, long swap_total_kb, long swap_free_kb,
                 int early_appex) {
   if (total_kb <= 0) return 0;
   const long pct = avail_kb * 100 / total_kb;
   if (pct < 6) return 16;
   if (pct < 12) return 8;
-  if (pct >= 35 || early_appex <= 16) return 0;
-
-  // Above the low-memory threshold, shed only the excess. With 17 live
-  // extensions and high swap use, one brings the count back to 16. A full
-  // batch would give chronod up to seven more extensions to restart.
-  const long used = swap_total_kb > swap_free_kb && swap_free_kb >= 0
-                        ? swap_total_kb - swap_free_kb : 0;
-  const int limit = used * 100 / total_kb >= 25 ? 16 : 32;
-  return std::clamp(early_appex - limit, 0, 8);
+  const bool swap_daemons = shed_daemons_for_swap(total_kb, avail_kb, swap_total_kb, swap_free_kb);
+  const int appex_budget =
+      excess_appex_budget(total_kb, avail_kb, swap_total_kb, swap_free_kb, early_appex);
+  return std::max(appex_budget, swap_daemons ? 8 : 0);
 }
 
 namespace {
@@ -868,6 +894,12 @@ void shed_under_pressure() {
   g->mem_level = static_cast<int32_t>(budget && pct >= 20 ? 20 : pct);
   if (!budget) return;
   const bool severe = pct < 6;
+  const bool swap_daemons =
+      shed_daemons_for_swap(total_kb, avail_kb, swap_total_kb, swap_free_kb);
+  const int appex_cap =
+      low_mem ? budget
+              : excess_appex_budget(total_kb, avail_kb, swap_total_kb, swap_free_kb, early_appex);
+  const bool allow_early_appex = appex_cap > 0;
 
   struct Victim {
     int32_t pid;
@@ -887,14 +919,14 @@ void shed_under_pressure() {
         if (is_webkit_helper(gp)) {
           if (!severe) continue;
           tier = 1;  // active WebKit helper: only shed under severe memory pressure
-        } else if (low_mem || is_early_shed_appex(p.path)) {
+        } else if (low_mem || (allow_early_appex && is_early_shed_appex(p.path))) {
           tier = 0;  // on-demand extension: shed first, restarted when asked again
         } else {
           continue;  // interactive extension (e.g. Share.appex, Folder.appex): spare above 12%
         }
-      } else if (severe && !is_protected_daemon(p.path) &&
-               gp.find(".app/") == std::string_view::npos &&
-               (gp.starts_with("/usr/libexec/") || gp.starts_with("/System/Library/")))
+      } else if ((severe || swap_daemons) && !is_protected_daemon(p.path) &&
+                 gp.find(".app/") == std::string_view::npos &&
+                 (gp.starts_with("/usr/libexec/") || gp.starts_with("/System/Library/")))
         tier = 1;  // a non-core system daemon binary, never an app or protected daemon
       else
         continue;
@@ -917,7 +949,9 @@ void shed_under_pressure() {
   } shed[kCooldownCap];
   int killed = 0;
   for (int tier = 0; tier <= 1 && killed < budget; ++tier) {
-    for (int i = 0; i < n && killed < budget; ++i) {
+    const int tier_cap = tier == 0 ? appex_cap : budget;
+    int tier_killed = 0;
+    for (int i = 0; i < n && killed < budget && tier_killed < tier_cap; ++i) {
       if (victims[i].tier != tier) continue;
       uint64_t vh = 1469598103934665603ull;
       for (const char* s = victims[i].path; *s; ++s) {
@@ -938,6 +972,7 @@ void shed_under_pressure() {
       if (recent) continue;
       if (::kill(victims[i].host, SIGKILL) != 0) continue;
       ++killed;
+      ++tier_killed;
       if (free_slot >= 0) {
         shed[free_slot].hash = vh;
         shed[free_slot].at_ns = now;
