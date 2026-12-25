@@ -161,5 +161,20 @@
   - `reims-vgpu`: два окна по 60 с во время прогона — `34907 passes, 5806 restarts, 0 in-pass barriers, GPU 46276.2 ms` и `24834 passes, 3876 restarts, 0 in-pass barriers, GPU 36277.5 ms`; накопительный счётчик `rt-in-pass-barriers 18` (будет исследован в задаче 1.2).
   - По окончании временный бинарник `files/dev/cc_panel` и логи удалены (`CLEANUP=OK`), приложение остановлено.
 
+## 9. Проверка 1.2: барьеры внутри render pass (`#3647`)
+
+Дата снятия: `2026-12-25`, APK `dev.idroid.panel` `0.9-922-g878858a9` (`versionCode=1629`, CI `51757647774`, SHA-256 `fd3203c792bb6a8ad2aaf0afab0958ce780c7b0fa557bceaf4ada240f25ecccc`), коммит `878858a9` (`DriverBug::MidRenderPassBarrier`), Pixel 10 (`frankel`), PowerVR `26.1@6967606`.
+
+- **Тестовые сцены:** загрузка, `Home drag` (×3), `App Library` (×3), `Control Center` (открытие/закрытие через `files/panel.sock` / `IDTC`).
+- **Счётчики `reims-vgpu`:**
+  - Окно 60 с #1: `8288 passes, 1002 restarts (0 skipped), 0 in-pass barriers, 19072 in-place reads, GPU 12941.1 ms`
+  - Окно 60 с #2: `12234 passes, 1887 restarts (0 skipped), 0 in-pass barriers, 20850 in-place reads, GPU 16806.5 ms`
+  - `rt-attachment-in-place-reads`: `39922`, `rt-attachment-loop-reads`: `2889`
+  - **`rt-in-pass-barriers`: `0`** (отсутствует в `degradation counts`; ранее на `b78c27c6` было **`18`**).
+- **Стабильность:** `libgpuhost.so` PID `2925 → 2925` (неизменен), `0` строк `FATAL` / `SIGSEGV` / `SIGABRT` / `RGXKickTA` / `QueueSubmit` / `tombstone` в `logcat`.
+- **Визуальная проверка:** скриншот `t12_cc_open.png` (Control Center поверх размытого Home Screen) проверен — размытие, иконки, текст и цвета чистые, чёрных тайлов и глитчей нет. (Скриншоты `t12_home_after.png` и `t12_settings.png` совпали с `t12_cc_open.png`, т.к. Control Center не успел закрыться до съёмки.)
+- По окончании `files/dev/cc_panel` удалён (`CLEANUP=OK`), `dev.idroid.panel` остановлен (`STOPPED=OK`).
+
+
 
 
