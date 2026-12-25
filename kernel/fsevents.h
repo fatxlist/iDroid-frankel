@@ -39,13 +39,14 @@ inline constexpr size_t kMaxWatched = 64;
 // dropped by compare-exchange, so a clone racing a close takes or frees no other's entry.
 struct Watchers {
   std::atomic<int> fd[kMaxWatched];
+  std::atomic<uint32_t> active{0};
 
   Watchers() {
     for (std::atomic<int>& f : fd) f.store(kUnwatched, std::memory_order_relaxed);
   }
 
   bool has(int f) const {
-    if (f < 0) return false;  // a free entry reads as kUnwatched, which no descriptor number is
+    if (f < 0 || active.load(std::memory_order_acquire) == 0) return false;
     for (const std::atomic<int>& e : fd)
       if (e.load(std::memory_order_relaxed) == f) return true;
     return false;
@@ -53,16 +54,23 @@ struct Watchers {
 
   void note(int f) {
     if (f < 0) return;
+    // Publish active before claiming a slot so a concurrent has/forget cannot
+    // observe the new descriptor while active still reads 0.
+    active.fetch_add(1, std::memory_order_acq_rel);
     for (std::atomic<int>& e : fd) {
       int free = kUnwatched;
       if (e.compare_exchange_strong(free, f, std::memory_order_relaxed)) return;
     }
+    active.fetch_sub(1, std::memory_order_release);
   }
 
   void forget(int f) {
+    if (f < 0 || active.load(std::memory_order_acquire) == 0) return;
     for (std::atomic<int>& e : fd) {
+      if (e.load(std::memory_order_relaxed) != f) continue;
       int held = f;
-      e.compare_exchange_strong(held, kUnwatched, std::memory_order_relaxed);
+      if (e.compare_exchange_strong(held, kUnwatched, std::memory_order_relaxed))
+        active.fetch_sub(1, std::memory_order_release);
     }
   }
 };

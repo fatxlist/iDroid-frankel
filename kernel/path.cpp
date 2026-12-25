@@ -285,12 +285,16 @@ static int resolve_impl(const char* guest, bool follow_last, char* host_out, cha
                            is_cacheable_system_prefix(out, olen);
     uint64_t ch = 0;
     ssize_t ln = 0;
+    bool cached_dir = false;
     if (cacheable) {
       ch = fnv1a(out, olen);
       uint8_t ckind = 0;
       size_t clen = 0;
       if (sys_cache_lookup(out, olen, ch, &ckind, link, &clen)) {
-        if (ckind == 1 && (!last || !st_out)) continue;
+        if (ckind == 1) {
+          if (!last || !st_out) continue;
+          cached_dir = true;
+        }
         if (ckind == 2) {
           ln = static_cast<ssize_t>(clen);
           goto follow_link;
@@ -335,7 +339,7 @@ static int resolve_impl(const char* guest, bool follow_last, char* host_out, cha
       continue;
     }
     if (!S_ISLNK(st.st_mode)) {
-      if (cacheable && S_ISDIR(st.st_mode)) sys_cache_insert(out, olen, ch, 1, nullptr, 0);
+      if (cacheable && !cached_dir && S_ISDIR(st.st_mode)) sys_cache_insert(out, olen, ch, 1, nullptr, 0);
       if (last && follow_last && st_out && have_st) {
         *st_out = st;
         *have_st = true;

@@ -74,6 +74,7 @@ uint64_t read_id(uint64_t addr) {
 
 void reset() {
   for (size_t i = 0; i < kMaxWatched; ++i) watchers().fd[i].store(kUnwatched);
+  watchers().active.store(0);
   fill();
 }
 
@@ -119,6 +120,9 @@ int main() {
   forget(30);
   check(!watched(30) && current_id(30, kBase + 16, copy_out) == d::ENOTTY_,
         "a closed descriptor returns ENOTTY");
+  check(watchers().active.load() == 0, "forgetting the last watcher returns active count to zero");
+  forget(30);
+  check(watchers().active.load() == 0, "forgetting an unwatched descriptor keeps active count at zero");
 
   // A duplicated descriptor is the same watcher under two numbers, and closing one leaves the
   // other; the number a duplicate took stops being whatever it was before.
@@ -137,7 +141,7 @@ int main() {
   // A negative number is no descriptor, so noting it is no watch.
   reset();
   note(-1);
-  check(!watched(-1), "a negative number is not noted as a watcher");
+  check(!watched(-1) && watchers().active.load() == 0, "a negative number is not noted as a watcher");
 
   // EFAULT where the 8 bytes cannot be written.
   reset();

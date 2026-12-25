@@ -227,7 +227,22 @@ struct ScopedSocket {
 };
 std::vector<ScopedSocket> g_scoped;
 bool g_scoped_watching = false;
+// Combined count of watched fds (g_scoped + g_kev_sockets) plus in-progress
+// registrations so on_fd_closed() and is_internal_fd() check a single atomic word.
+std::atomic<uint32_t> g_fd_watch_active{0};
 std::atomic<uint32_t> g_kev_id_counter{1};
+
+struct FdWatchScope {
+  FdWatchScope() { g_fd_watch_active.fetch_add(1, std::memory_order_acq_rel); }
+  ~FdWatchScope() { g_fd_watch_active.fetch_sub(1, std::memory_order_release); }
+};
+
+void adjust_fd_watch_active(size_t before, size_t after) {
+  if (after > before)
+    g_fd_watch_active.fetch_add(static_cast<uint32_t>(after - before), std::memory_order_release);
+  else if (before > after)
+    g_fd_watch_active.fetch_sub(static_cast<uint32_t>(before - after), std::memory_order_release);
+}
 
 uint32_t freq_to_channel(uint32_t freq) {
   if (freq == 2484) return 14;
@@ -1234,6 +1249,7 @@ static void* watch_carplay(void*) {
     {
       std::lock_guard<std::mutex> hold(g_kev_lock);
       const auto active = carplay_link();
+      const size_t before = g_scoped.size();
       std::erase_if(g_scoped, [&](const ScopedSocket& s) {
         if (s.link == active) return false;
         int copy = fcntl(s.fd, F_DUPFD_CLOEXEC, 0);
@@ -1245,6 +1261,7 @@ static void* watch_carplay(void*) {
         }
         return true;
       });
+      adjust_fd_watch_active(before, g_scoped.size());
       if (g_scoped.empty()) {
         g_scoped_watching = false;
         return nullptr;
@@ -1256,6 +1273,7 @@ static void* watch_carplay(void*) {
 
 bool watch_carplay_socket(int fd, const CarPlayLink& link, int pinned) {
   if (!link || !is_carplay_media_daemon(g_exe_path) || vpn_route()) return false;
+  FdWatchScope scope;
   std::lock_guard<std::mutex> hold(g_kev_lock);
   struct stat st{};
   if (fstat(fd, &st) || !S_ISSOCK(st.st_mode)) return false;
@@ -1270,8 +1288,10 @@ bool watch_carplay_socket(int fd, const CarPlayLink& link, int pinned) {
     pthread_detach(watcher);
     g_scoped_watching = true;
   }
+  const size_t before = g_scoped.size();
   std::erase_if(g_scoped, [fd](const ScopedSocket& s) { return s.fd == fd; });
   g_scoped.push_back({fd, st.st_dev, st.st_ino, link});
+  adjust_fd_watch_active(before, g_scoped.size());
   return true;
 }
 
@@ -1513,8 +1533,10 @@ int open_kev_socket() {
     close(pair[0]);
     return -1;
   }
+  FdWatchScope scope;
   std::lock_guard<std::mutex> hold(g_kev_lock);
   g_kev_sockets.push_back(KevSocket{pair[0], write_fd, 0, 0, 0, false});
+  g_fd_watch_active.fetch_add(1, std::memory_order_release);
   ensure_kev_watcher_locked();
   return pair[0];
 }
@@ -1582,7 +1604,9 @@ bool set_kev_filter(int fd, uint64_t arg, Sys* out) {
 }
 
 void on_fd_closed(int fd) {
+  if (g_fd_watch_active.load(std::memory_order_acquire) == 0) return;
   std::lock_guard<std::mutex> hold(g_kev_lock);
+  const size_t before = g_scoped.size() + g_kev_sockets.size();
   for (auto& s : g_scoped)
     if (s.fd == fd) s.fd = trap::carplay_socket_alias(fd, s.dev, s.ino);
   std::erase_if(g_scoped, [](const ScopedSocket& s) { return s.fd < 0; });
@@ -1591,10 +1615,11 @@ void on_fd_closed(int fd) {
     close(s.write_fd);
     return true;
   });
+  adjust_fd_watch_active(before, g_scoped.size() + g_kev_sockets.size());
 }
 
 bool is_internal_fd(int fd) {
-  if (fd < 0) return false;
+  if (fd < 0 || g_fd_watch_active.load(std::memory_order_acquire) == 0) return false;
   std::lock_guard<std::mutex> hold(g_kev_lock);
   for (const auto& s : g_kev_sockets)
     if (s.write_fd == fd) return true;
@@ -1639,6 +1664,7 @@ void after_fork(bool child) {
     g_kev_watching = false;
     g_scoped.clear();
     g_scoped_watching = false;
+    g_fd_watch_active.store(0, std::memory_order_relaxed);
   }
   g_kev_lock.unlock();
 }
