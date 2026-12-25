@@ -2246,8 +2246,13 @@ struct MutexGrant {
 };
 constexpr int kMutexSlots = 4096;
 MutexGrant g_mutex_grants[kMutexSlots];
+std::atomic<bool> g_mutex_grants_dirty{false};
 
 MutexGrant* mutex_slot(uint64_t m) {
+  // Publish dirtiness before exposing any slot in g_mutex_grants so a concurrent
+  // fork cannot inherit a populated slot while observing g_mutex_grants_dirty == false.
+  if (!g_mutex_grants_dirty.load(std::memory_order_relaxed))
+    g_mutex_grants_dirty.store(true, std::memory_order_release);
   uint32_t h = static_cast<uint32_t>((m >> 3) * 2654435761u) % kMutexSlots;
   for (int i = 0; i < kMutexSlots; ++i) {
     MutexGrant& g = g_mutex_grants[(h + i) % kMutexSlots];
@@ -2324,12 +2329,14 @@ constexpr int kRwQueues = 512;
 constexpr int64_t kRwIdleSeconds = 10;  // XNU frees a queue nobody used for this long
 RwQueue g_rw_queues[kRwQueues];
 Lock g_rw_lock;
+bool g_rw_queues_dirty = false;
 
 void rw_table_lock() { g_rw_lock.lock(); }
 void rw_table_unlock() { g_rw_lock.unlock(); }
 
 // The lock's queue, made if it has none. Null when every queue has waiters.
 RwQueue* rw_queue(uint64_t addr) {
+  g_rw_queues_dirty = true;
   struct timespec now;
   clock_gettime(CLOCK_MONOTONIC, &now);
   RwQueue* spare = nullptr;
@@ -2738,19 +2745,28 @@ void reset_sync_after_fork() {
   bsd_aio::reset();
   memobj::reset_lock_after_fork();
   vm::reset_reclaim_lock_after_fork();
-  for (auto& w : g_ulock_waiters) w = {0, 0};
-  new (&g_ulock_waiters_lock) Lock();
-  for (auto& g : g_mutex_grants) {
-    g.addr.store(0);
-    g.grants.store(0);
+  for (auto& w : g_ulock_waiters)
+    if (w.addr || w.n) w = {0, 0};
+  g_ulock_waiters_lock.reset_after_fork();
+  if (g_mutex_grants_dirty.load(std::memory_order_acquire)) {
+    for (auto& g : g_mutex_grants) {
+      if (g.addr.load(std::memory_order_relaxed)) g.addr.store(0, std::memory_order_relaxed);
+      if (g.grants.load(std::memory_order_relaxed)) g.grants.store(0, std::memory_order_relaxed);
+    }
+    g_mutex_grants_dirty.store(false, std::memory_order_relaxed);
   }
-  for (auto& q : g_rw_queues) q = RwQueue{};
-  new (&g_rw_lock) Lock();
+  if (g_rw_queues_dirty) {
+    for (auto& q : g_rw_queues)
+      if (q.addr || q.in_use() || q.used_at || q.init_cleared) q = RwQueue{};
+    g_rw_queues_dirty = false;
+  }
+  g_rw_lock.reset_after_fork();
 }
 
 void reset_fd_slots_after_fork() {
-  for (auto& slot : fd_slots) new (&slot) Lock();
-  for (auto& list : fd_watches) list = nullptr;  // other threads' stacks: gone
+  for (auto& slot : fd_slots) slot.reset_after_fork();
+  for (auto& list : fd_watches)
+    if (list) list = nullptr;  // other threads' stacks: gone
 }
 
 int close_guest_slot(int fd) {

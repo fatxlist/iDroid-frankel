@@ -56,6 +56,10 @@ struct Waiter {
 };
 struct Table {
   shm::Lock lock;
+  // Conservative activity flag: set before inserting any waiter or undo record, and
+  // cleared only after a locked full scan confirms both arrays are empty. Survives
+  // mid-update SIGKILL / lock recovery without ever undercounting another process's state.
+  std::atomic<uint32_t> has_activity;
   SemSet sets[kSets];
   Adjustment undo[1024];
   Waiter waiters[1024];
@@ -101,7 +105,9 @@ int adjust(int32_t pid, int id, const std::array<int, kSems>& deltas) {
     if (delta) ++need;
   }
   if (free < need) return d::ENOSPC_;
-  for (auto& u : table->undo) if (u.pid == pid && u.id == id) u = {};
+  if (need > 0) table->has_activity.store(1, std::memory_order_release);
+  for (auto& u : table->undo)
+    if (u.pid == pid && u.id == id) u = {};
   int pos = 0;
   for (int i = 0; i < kSems; ++i) {
     if (!next[i]) continue;
@@ -115,18 +121,26 @@ int adjust(int32_t pid, int id, const std::array<int, kSems>& deltas) {
 void init() { table = shm::make<Table>(); }
 
 void release(int32_t pid) {
-  if (!table || pid <= 0) return;
+  if (!table || pid <= 0 || table->has_activity.load(std::memory_order_acquire) == 0) return;
   shm::Hold h(table->lock);
-  for (auto& w : table->waiters) if (w.pid == pid) w = {};
-  for (auto& u : table->undo) {
-    if (u.pid != pid) continue;
-    if (auto* s = lookup(u.id)) {
-      auto& v = s->values[u.index];
-      v = std::clamp(v + u.delta, 0, kMax);
-      shm::wake_all(&s->changed);
-    }
-    u = {};
+  bool any_left = false;
+  for (auto& w : table->waiters) {
+    if (w.pid == pid) w = {};
+    else if (w.pid) any_left = true;
   }
+  for (auto& u : table->undo) {
+    if (u.pid == pid) {
+      if (auto* s = lookup(u.id)) {
+        auto& v = s->values[u.index];
+        v = std::clamp(v + u.delta, 0, kMax);
+        shm::wake_all(&s->changed);
+      }
+      u = {};
+    } else if (u.pid) {
+      any_left = true;
+    }
+  }
+  if (!any_left) table->has_activity.store(0, std::memory_order_release);
 }
 
 Sys get(int32_t key, int count, int flags) {
@@ -260,6 +274,7 @@ Sys operate(int id, uint64_t addr, int count) {
           if (flags & kNowait) return Sys::fail(d::EAGAIN_);
           for (auto& w : table->waiters) {
             if (w.pid) continue;
+            table->has_activity.store(1, std::memory_order_release);
             w = {pid, id, index, delta == 0};
             waiter = &w;
             break;

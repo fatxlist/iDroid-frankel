@@ -34,7 +34,7 @@ struct Shared {
   bool bridge_enabled = false;
   uint64_t next_controller_id = 1;
   uint64_t owner_id = 0;
-  int32_t owner_host_pid = 0;
+  std::atomic<int32_t> owner_host_pid{0};
   bool has_desired = false;
   uint32_t desired_op = kRequestOff;
   float desired_level = 0.0f;
@@ -83,7 +83,7 @@ void request_from(uint64_t controller_id, int32_t host_pid, bool on, float level
     g_shared->desired_op = want_on ? kRequestOn : kRequestOff;
     g_shared->desired_level = want_on ? clamped : 0.0f;
     g_shared->owner_id = want_on ? controller_id : 0;
-    g_shared->owner_host_pid = want_on ? host_pid : 0;
+    g_shared->owner_host_pid.store(want_on ? host_pid : 0, std::memory_order_release);
     g_shared->cmd_generation.fetch_add(1, std::memory_order_release);
   }
   shm::futex_wake_all(&g_shared->cmd_generation);
@@ -99,7 +99,7 @@ void release_owner(uint64_t controller_id) {
       g_shared->desired_op = kRequestRelease;
       g_shared->desired_level = 0.0f;
       g_shared->owner_id = 0;
-      g_shared->owner_host_pid = 0;
+      g_shared->owner_host_pid.store(0, std::memory_order_release);
       g_shared->cmd_generation.fetch_add(1, std::memory_order_release);
       released = true;
     }
@@ -384,16 +384,19 @@ void on_process_exit() {
 }
 
 void release_process(int32_t host_pid) {
-  if (!g_shared || host_pid <= 0) return;
+  if (!g_shared || host_pid <= 0 ||
+      g_shared->owner_host_pid.load(std::memory_order_acquire) != host_pid)
+    return;
   bool released = false;
   {
     shm::Hold hold(g_shared->lock);
-    if (g_shared->desired_op == kRequestOn && g_shared->owner_host_pid == host_pid) {
+    if (g_shared->desired_op == kRequestOn &&
+        g_shared->owner_host_pid.load(std::memory_order_relaxed) == host_pid) {
       g_shared->has_desired = true;
       g_shared->desired_op = kRequestRelease;
       g_shared->desired_level = 0.0f;
       g_shared->owner_id = 0;
-      g_shared->owner_host_pid = 0;
+      g_shared->owner_host_pid.store(0, std::memory_order_release);
       g_shared->cmd_generation.fetch_add(1, std::memory_order_release);
       released = true;
     }
@@ -420,7 +423,7 @@ bool desired(uint32_t* op, float* level, uint32_t* generation, int32_t* owner_pi
   }
   if (op) *op = g_shared->desired_op;
   if (level) *level = g_shared->desired_level;
-  if (owner_pid) *owner_pid = g_shared->owner_host_pid;
+  if (owner_pid) *owner_pid = g_shared->owner_host_pid.load(std::memory_order_relaxed);
   return true;
 }
 

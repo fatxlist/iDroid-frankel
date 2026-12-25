@@ -483,10 +483,12 @@ bool call(int num, const uint64_t* a, Sys* out, const Ops& ops) {
 }
 
 void reset() {
-  g_lock.s_.store(0, std::memory_order_relaxed);
-  memset(g_entries, 0, sizeof g_entries);
-  g_entry_end = 0;
-  g_next_gen = 1;
+  if (g_lock.s_.load(std::memory_order_relaxed)) g_lock.s_.store(0, std::memory_order_relaxed);
+  if (g_entry_end) {
+    memset(g_entries, 0, g_entry_end * sizeof g_entries[0]);
+    g_entry_end = 0;
+  }
+  if (g_next_gen != 1) g_next_gen = 1;
   g_seq.fetch_add(1, std::memory_order_relaxed);
 }
 
