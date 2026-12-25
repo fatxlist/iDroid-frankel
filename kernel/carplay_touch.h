@@ -2,7 +2,6 @@
 #pragma once
 
 #include <algorithm>
-#include <atomic>
 #include <climits>
 #include <cstddef>
 #include <cstdint>
@@ -84,12 +83,12 @@ struct TouchQueue {
   TouchFrame frames[capacity];
   unsigned head, count;
   int source, last_source;
-  std::atomic<int32_t> producer_pid;  // guest PID, retained until the reader has been woken
+  int32_t producer_pid;  // guest PID, retained until the reader has been woken
 
   // A new connection can replace the old one before its close arrives.
   // Never reuse buffered touches or let a stale close detach the replacement.
   int attach(int32_t pid) {
-    producer_pid.store(pid, std::memory_order_release);
+    producer_pid = pid;
     last_source = last_source == INT32_MAX ? 1 : last_source + 1;
     source = last_source;
     head = count = 0;
@@ -99,16 +98,16 @@ struct TouchQueue {
   // A reaper may recover the shared lock after the producer cleared
   // source but died during wake. Repeat the wake in that case as well.
   bool release_process(int32_t pid, auto wake) {
-    if (pid <= 0 || pid != producer_pid.load(std::memory_order_relaxed)) return false;
+    if (pid <= 0 || pid != producer_pid) return false;
     source = 0;
     head = count = 0;
     wake();
-    producer_pid.store(0, std::memory_order_release);
+    producer_pid = 0;
     return true;
   }
 
   bool detach(int owner, auto wake) {
-    return owner && owner == source && release_process(producer_pid.load(std::memory_order_relaxed), wake);
+    return owner && owner == source && release_process(producer_pid, wake);
   }
 
   bool push(int owner, const TouchFrame& frame) {
@@ -160,12 +159,11 @@ struct ControlQueue {
   int source, last_source;        // published service generation for backboardd
   int owner_gen, last_owner_gen;  // attachment generation shared by producer_pid's connections
   uint32_t refs;
-  std::atomic<int32_t> producer_pid;  // guest PID, retained until the reader has been woken
+  int32_t producer_pid;  // guest PID, retained until the reader has been woken
 
   int attach(int32_t pid, bool* first_for_owner = nullptr, bool force_new_owner = false) {
-    if (force_new_owner || producer_pid.load(std::memory_order_relaxed) != pid ||
-        owner_gen == 0 || refs == 0) {
-      producer_pid.store(pid, std::memory_order_release);
+    if (force_new_owner || producer_pid != pid || owner_gen == 0 || refs == 0) {
+      producer_pid = pid;
       last_owner_gen = last_owner_gen == INT32_MAX ? 1 : last_owner_gen + 1;
       owner_gen = last_owner_gen;
       refs = 1;
@@ -260,13 +258,13 @@ struct ControlQueue {
   // Same crash-safe wake ordering as TouchQueue::release_process: clear
   // ownership and buffered events, run wake(), then clear producer_pid.
   bool release_process(int32_t pid, auto wake) {
-    if (pid <= 0 || pid != producer_pid.load(std::memory_order_relaxed)) return false;
+    if (pid <= 0 || pid != producer_pid) return false;
     source = 0;
     owner_gen = 0;
     refs = 0;
     head = count = 0;
     wake();
-    producer_pid.store(0, std::memory_order_release);
+    producer_pid = 0;
     return true;
   }
 
@@ -275,7 +273,7 @@ struct ControlQueue {
     if (gen == 0 || gen != owner_gen || refs == 0) return false;
     if (--refs > 0) return true;
     if (was_last) *was_last = true;
-    return release_process(producer_pid.load(std::memory_order_relaxed), wake);
+    return release_process(producer_pid, wake);
   }
 };
 

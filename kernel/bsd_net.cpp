@@ -5463,8 +5463,7 @@ void necp_reset(NecpReset how) {
     // Both Fork and Spawn children inherit any parent-thread shared_ptr reference
     // count without that thread; force-close the inherited auxiliary fd immediately.
     reset_carplay_mdns(/*force_close=*/true);
-    for (auto& w : g_local_dgram_state)
-      if (w.load(std::memory_order_relaxed)) w.store(0, std::memory_order_relaxed);
+    for (auto& w : g_local_dgram_state) w.store(0, std::memory_order_relaxed);
   } else {
     // Guest exec replaces the image in the same Linux process (SOCK_CLOEXEC never fires).
     reset_carplay_mdns(/*force_close=*/false);

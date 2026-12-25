@@ -207,7 +207,6 @@ struct Proc {
   // its exec, fork and exit. A bit may outlive its knote or its process (until the slot is
   // taken again, reset_watch_slot): that costs a spurious wakeup, never a lost one.
   uint64_t watchers[kMaxProcs / 64];
-  bool watched_any;               // this slot has set its bit in at least one Proc::watchers
   shm::Lock container_lock;       // per-Proc process-shared lock guarding container[]
   char container[512];            // sandbox data container path, if containerized
   std::atomic<bool> has_container;
@@ -325,10 +324,8 @@ struct Wakes {
 // drop what its previous occupant followed, so that one's subscriptions do not wake it.
 // Under g->lock.
 void reset_watch_slot(int slot) {
-  const int word = slot / 64;
-  const uint64_t bit = 1ull << (slot % 64);
-  for (auto& q : g->procs)
-    if (q.watchers[word] & bit) q.watchers[word] &= ~bit;
+  const uint64_t keep = ~(1ull << (slot % 64));
+  for (auto& q : g->procs) q.watchers[slot / 64] &= keep;
 }
 
 // Where iOS has the apps that are installed, its own and others', each with its extensions.
@@ -1031,7 +1028,6 @@ bool watch_proc(int32_t pid, uint32_t* execs, uint32_t* forks, bool* exited, int
   Proc* p = event_state_locked(pid, execs, forks, exited, status, watch);
   if (!p) return false;
   p->watchers[g_self / 64] |= 1ull << (g_self % 64);
-  self().watched_any = true;
   return true;
 }
 
@@ -2955,7 +2951,6 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     slot = ipc::task_create_for_spawn(pid, self().task);
     if (slot < 0) return trap::Sys::fail(d::EAGAIN_);
     Proc& p = g->procs[pslot];
-    const bool had_watches = p.watched_any;
     memset(static_cast<void*>(&p), 0, sizeof p);
     p.used = true;
     p.pid = pid;
@@ -2983,7 +2978,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     }
     p.has_container.store(p.container[0] != '\0', std::memory_order_release);
     if (have_persona) adopt_persona(p, persona);
-    if (had_watches) reset_watch_slot(pslot);
+    reset_watch_slot(pslot);
     self().forks++;
     fork_wakes.add_watchers(self());  // NOTE_FORK for the processes that follow this one
     fork_wakes.bump();
@@ -3212,15 +3207,11 @@ trap::Sys fork() {
     slot = ipc::task_create_for_spawn(pid, self().task, /*inherit_vm=*/true);
     if (slot < 0) return trap::Sys::fail(d::EAGAIN_);
     Proc& p = g->procs[pslot];
-    const bool had_watches = p.watched_any;
     memset(static_cast<void*>(&p), 0, sizeof p);
     p.used = true;
     p.pid = pid;
     p.ppid = self().pid;
     p.parent_slot = g_self;
-    // A fork child does not run posix_spawn's dyld readiness handshake, so mark it published
-    // upfront to avoid a spurious futex_wake_all(&spawn_state) in on_exit().
-    p.spawn_state.store(1, std::memory_order_relaxed);
     p.pgid = self().pgid ? self().pgid : kProcessGroup;
     p.sid = self().sid ? self().sid : kProcessGroup;
     p.host_pgid = self().host_pgid;
@@ -3248,7 +3239,7 @@ trap::Sys fork() {
     p.argc = self().argc;
     p.args_len = self().args_len;
     memcpy(p.args, self().args, self().args_len);
-    if (had_watches) reset_watch_slot(pslot);
+    reset_watch_slot(pslot);
     self().forks++;
     fork_wakes.add_watchers(self());  // NOTE_FORK for the processes that follow this one
     fork_wakes.bump();
@@ -4010,7 +4001,7 @@ trap::Sys wait_child(int32_t selector, int options, int& st, ThreadHost* thread,
   int64_t exit_retry_ns = kExitRetryNs;
   for (;;) {
     uint32_t ev = self().child_events.load(std::memory_order_acquire);
-    bool live = false, exiting = false;
+    bool live = false, exiting = false, posted = false;
     pid_t wait_host = 0;
     int slot = -1;
     int task = -1;
@@ -4051,10 +4042,7 @@ trap::Sys wait_child(int32_t selector, int options, int& st, ThreadHost* thread,
           if (!info.si_pid) {
             live = true;
             exiting |= p.exit_reported;
-            if (selector > 0) {
-              wait_host = p.host_pid;
-              break;
-            }
+            if (selector > 0) wait_host = p.host_pid;
             continue;
           }
           if (report) {
@@ -4136,10 +4124,7 @@ trap::Sys wait_child(int32_t selector, int options, int& st, ThreadHost* thread,
         if (!host) {
           live = true;
           exiting |= p.exit_reported;
-          if (selector > 0) {
-            wait_host = p.host_pid;
-            break;
-          }
+          if (selector > 0) wait_host = p.host_pid;
           continue;
         }
         pid = p.pid;
@@ -4154,10 +4139,7 @@ trap::Sys wait_child(int32_t selector, int options, int& st, ThreadHost* thread,
           p.readers_stopped = true;
           p.exited = true;
           p.status = st;
-          if (!p.sigchld_posted && self().sig_watched) {
-            self().sig_posted[20 /*SIGCHLD*/]++;
-            reaped.add(self());
-          }
+          posted = !p.sigchld_posted;
           slot = static_cast<int>(&p - g->procs);
           retire(p);
           task = p.task;
@@ -4168,6 +4150,7 @@ trap::Sys wait_child(int32_t selector, int options, int& st, ThreadHost* thread,
       }
     }
     if (pid) {
+      if (posted) post_signal(self_pid(), 20 /*SIGCHLD*/);
       if (task >= 0) finish_cleanup(slot, task, pid);
       if (WIFEXITED(st) || WIFSIGNALED(st)) {
         torch::release_process(host);

@@ -50,9 +50,6 @@ class Lock {
       errno = saved_errno;
     }
   }
-  void reset_after_fork() {
-    if (s_.load(std::memory_order_relaxed) != 0) s_.store(0, std::memory_order_relaxed);
-  }
 
  private:
   std::atomic<int> s_{0};

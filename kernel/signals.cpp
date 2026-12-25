@@ -1159,14 +1159,11 @@ void thread_retire() {
 void threads_retired_reset() {
   // After fork: the list's lock may have been held by a thread that is not here. The
   // blocks listed are threads' of the parent, gone here: the next new threads take them.
-  g_retired_lock.reset_after_fork();
+  new (&g_retired_lock) Lock();
   // The threads of the parent but this one are not here.
-  for (auto& slot : g_live) {
-    ThreadHost* cur = slot.load(std::memory_order_relaxed);
-    if (cur && cur != g_tls_th) slot.store(nullptr, std::memory_order_relaxed);
-  }
-  if (g_unregistered.load(std::memory_order_relaxed))
-    g_unregistered.store(0, std::memory_order_relaxed);
+  for (auto& slot : g_live)
+    if (slot.load() != g_tls_th) slot.store(nullptr);
+  g_unregistered.store(0);
   if (g_tls_th && !live_has(g_tls_th)) live_add(g_tls_th);
 }
 
