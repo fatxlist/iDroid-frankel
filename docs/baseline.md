@@ -385,6 +385,38 @@
   - На скриншоте `p4b_home.png` (Clock → Choose a City) отмечен косметический нюанс рендера: полупрозрачная плашка `Search` снизу слабо размывает текст строки `Algiers, Algeria`.
 - **Вердикт:** **оставить `032eed72`**. Регрессий и крашей нет, `jetsam:` и коалесцинг ADPF работают чисто, `MemAvailable` вырос с `1.6` до `2.7 GiB`, а `settings_scroll` (`70.3 FPS`, `p95 = 25.2 ms`) и `home_drag` (`28.5 FPS`, `p95 = 83.2 ms`) заметно быстрее `v0_base` даже на более горячем устройстве.
 
+## 15. Фаза 4C: Оценка аудио (`AudioTrack` vs `AAudio` на Pixel 10)
+
+Дата снятия: `2026-12-25`, ветка `plan/pixel10`, Pixel 10 (`frankel`), Android 17 (`CP4A.261205.008.B3`).
+Апстрим `tiann/iDroid`: `0` открытых или закрытых issues/PR по `AAudio` / `AudioTrack` / `audio latency`.
+
+### Возможности аудио-HAL на `frankel` (`getprop` + `dumpsys media.audio_flinger`)
+- `aaudio.mmap_policy = 2` (`AAUDIO_POLICY_AUTO`), `aaudio.mmap_exclusive_policy = 2` (`AAUDIO_POLICY_AUTO`).
+- Выходные потоки `AudioFlinger`:
+
+| Поток | Флаги | Частота | `HAL frame count` | `Normal frame count` | `latencyMs` (standby) | `FastMixer` |
+| :--- | :--- | ---: | ---: | ---: | ---: | :--- |
+| **`AudioOut_D`** | `PRIMARY\|FAST` (`0x6`) | 48 000 Гц | **480 (10 мс)** | 960 (20 мс) | **20 мс** | **да** |
+| `AudioOut_15` | `DEEP_BUFFER` (`0x8`) | 48 000 Гц | 1920 (40 мс) | 1920 (40 мс) | 70 мс | нет |
+| `AudioOut_25` | `NONE` (`0x0`) | 48 000 Гц | 480 (10 мс) | 960 (20 мс) | 1 мс | да |
+| `AudioOut_2D` | `FAST\|RAW` (`0x104`) | 48 000 Гц | **240 (5 мс)** | 960 (20 мс) | 1 мс | да |
+
+### Живой трек `dev.idroid.panel` (`AudioLink.java`)
+- `logcat`:
+  - `AudioFlinger: Client defaulted notificationFrames to 480 for frameCount 2886`
+  - `AudioTrack: createTrack_l(0): AUDIO_OUTPUT_FLAG_FAST successful; frameCount 2886 -> 2886`
+- `dumpsys media.audio_flinger` (`AudioOut_D`, слот **`F7`**):
+  - `pid/uid = 31115/10409`, `SRate = 48000 Гц`, `Format = PCM_16_BIT` (`0x1`), stereo (`0x3`), **`FrmCnt = 2886` (60.1 мс)**, **`Underruns = 0`**.
+  - Во всей истории сессии (`13:56`–`15:38`, 8 последовательных жизненных циклов трека) `dev.idroid.panel` стабильно получал **`F7` (`AUDIO_OUTPUT_FLAG_FAST`)** с **`0` underruns**.
+- Системные звуки Android на том же `AudioOut_D` `FastMixer` (`F1`, `F2`, `F3`) показывают `Latency = 60.00 t` (полная задержка по timestamp).
+
+### Оценка выигрыша от перехода `AudioTrack` → `AAudio` (MMAP)
+- Гостевой пол в `AudioLink.java` фиксирован: `TARGET_MS = 25 мс` (под цикл `audiomxd` **21.3 мс** = 1024 фрейма при 48 кГц), `BUFFER_MS = 60 мс`, `IDLE_MS = 50 мс`.
+- Текущая задержка хоста на `AudioOut_D` `FastMixer`: **~20 мс HAL** (`HAL frame count = 480`, `notificationFrames = 480`) → суммарно **~45 мс** от записи в сокет до динамика (`25 мс` буфер гостя + `~20 мс` HAL).
+- Теоретический предел `AAudio MMAP` на `frankel` (ориентир по `AudioOut_2D`: `HAL frame count = 240` = 5 мс): **~5–10 мс HAL** → экономия **не более ~10–15 мс** на аудио-хвосте, без влияния на FPS интерфейса.
+- Стоимость переноса: переписывание `AudioLink.java` (634 строки) на нативный C++/JNI `libaaudio.so` с повторной реализацией `AudioFocus`, `AudioIdlePolicy`, компенсации дрейфа часов, `HapticLink.outputLatencyMs()` и переподключения `audio.sock`.
+- **Вердикт (no-go):** **`AudioTrack` остаётся.** Он уже гарантированно попадает в `AUDIO_OUTPUT_FLAG_FAST` (`F7`, `0` underruns) на `AudioOut_D`, а основной пол задержки задаёт гостевой цикл `audiomxd` (`21.3 мс`). Перенос на `AAudio` не оправдан в рамках цели плана.
+
 
 
 
