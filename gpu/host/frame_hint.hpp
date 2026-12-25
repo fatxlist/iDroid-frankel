@@ -326,8 +326,18 @@ class FrameHint {
     if (unsupported_) return;
     // iOS's threads keep a clock of their own: this process's, once due, can wait frames on end
     // for a placement scan's snapshot, and theirs are not read again at each of those frames.
-    if (guests_changed_ || guests_at_ < 0 || now - guests_at_ >= kThreadRefreshNs) {
+    // Coalesce bursts of non-compositor guest additions to at most one /proc scan and Binder
+    // setThreads per kGuestBurstNs, while still applying initial creation, compositor promotions,
+    // and isolated app launches immediately.
+    const bool guest_periodic = guests_at_ < 0 || now - guests_at_ >= kThreadRefreshNs;
+    const bool guest_urgent =
+        guest_compositor_changed_ || (!guest_session_ && !guest_refused_ && guests_changed_) ||
+        (guests_changed_ &&
+         (last_guest_change_at_ < 0 || now - last_guest_change_at_ >= kGuestBurstNs));
+    if (guest_periodic || guest_urgent) {
+      const bool by_change = guests_changed_;
       update_guests(now);
+      if (by_change) last_guest_change_at_ = now;
       if (seams_.guest_runtime) {
         std::vector<int32_t> apps;
         for (const auto& g : guests_)
@@ -415,11 +425,13 @@ class FrameHint {
       guests_.erase(app != guests_.end() ? app : guests_.begin());
     }
     guests_changed_ = true;
+    if (compositor) guest_compositor_changed_ = true;
   }
 
  private:
   static constexpr int64_t kSecondNs = 1000000000;
   static constexpr int64_t kThreadRefreshNs = 2 * kSecondNs;
+  static constexpr int64_t kGuestBurstNs = 250000000;
   static constexpr int64_t kIdleGapNs = 250000000;
   static constexpr size_t kTimes = 256;  // the frames of a second the summary's median is of
   // The most ids a session is ever handed (see the header): below MediaTek's `>= 32` check and
@@ -986,6 +998,7 @@ class FrameHint {
   // session there is as for a first. Refused down to one, the session there was stays.
   void update_guests(int64_t now) {
     guests_changed_ = false;
+    guest_compositor_changed_ = false;
     guests_at_ = now;
     prune_guests();
     std::vector<int32_t> ranked = ranked_guests();
@@ -1091,6 +1104,8 @@ class FrameHint {
   };
   std::vector<Guest> guests_;         // iOS's threads that carry the frame, oldest named first
   bool guests_changed_ = false;       // named since the guest's session was last brought up to date
+  bool guest_compositor_changed_ = false;  // a compositor thread changed since last update
+  int64_t last_guest_change_at_ = -1; // when a change-triggered guest update last ran
   int64_t guests_at_ = -1;            // when it was last brought up to date
   void* guest_session_ = nullptr;     // the session over them
   std::vector<int32_t> guest_tids_;   // its threads, sorted

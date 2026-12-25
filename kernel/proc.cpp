@@ -1867,6 +1867,7 @@ bool is_protected_daemon(const char* path) {
   static constexpr std::string_view kProtectedPaths[] = {
       "/usr/libexec/idroid-installd",
       "/usr/libexec/idroid-dns",
+      "/usr/libexec/idroid-location",
       "/usr/libexec/cameracaptured",
   };
   const std::string_view p(path);
@@ -1888,7 +1889,7 @@ bool is_protected_daemon(const char* path) {
       "syslogd",              "bluetoothd",          "wifid",            "WirelessRadioManager",
       "PerfPowerServices",    "seld",                "aonsensed",        "dhcp6d",
       "sntpd",                "ClarityBoard",        "checkerboard",     "idroid-installd",
-      "idroid-dns",           "cameracaptured",
+      "idroid-dns",           "idroid-location",     "cameracaptured",
       // macOS core session, input, display, directory, and sandbox daemons.
       "WindowServer",         "hidd",                "opendirectoryd",   "diskarbitrationd",
       "logind",               "loginwindow",         "coreaudiod",       "iconservicesd",
@@ -1948,15 +1949,28 @@ ShedLevels shed_levels(long total_kb) {
   return l;
 }
 
-int shed_tier(const char* path, long pct, const ShedLevels& levels, bool busy) {
+bool shed_daemons_for_swap(long total_kb, long avail_kb, long swap_total_kb, long swap_free_kb) {
+  if (total_kb <= 0 || avail_kb < 0 || swap_total_kb <= swap_free_kb || swap_free_kb < 0)
+    return false;
+  const long pct = static_cast<long>(static_cast<__int128>(avail_kb) * 100 / total_kb);
+  const long swap_pct =
+      static_cast<long>(static_cast<__int128>(swap_total_kb - swap_free_kb) * 100 / total_kb);
+  const ShedLevels levels = shed_levels(total_kb);
+  const long high_swap_pct = std::min(34L, std::max(levels.ondemand_pct + 4, 16L));
+  return (swap_pct >= 50 && pct < high_swap_pct) || (swap_pct >= 35 && pct < levels.ondemand_pct);
+}
+
+int shed_tier(const char* path, long pct, const ShedLevels& levels, bool busy,
+              bool swap_daemons, bool allow_early_appex) {
   if (!path) return -1;
   const std::string_view gp(path);
   if (gp.find(".appex/") != std::string_view::npos) {
     if (is_webkit_helper(gp)) return pct < levels.severe_pct ? 1 : -1;
-    if (is_early_shed_appex(path)) return 0;  // on-demand: restarted when asked again
+    if (is_early_shed_appex(path)) return allow_early_appex ? 0 : -1;  // on-demand: restarted when asked again
     return pct < levels.interactive_pct ? 0 : -1;
   }
-  if (pct < levels.severe_pct && !is_protected_daemon(path) && gp.find(".app/") == std::string_view::npos &&
+  if ((pct < levels.severe_pct || swap_daemons) && !is_protected_daemon(path) &&
+      gp.find(".app/") == std::string_view::npos &&
       (gp.starts_with("/usr/libexec/") || gp.starts_with("/System/Library/"))) {
     // a non-core system daemon binary, never an app or protected daemon
     if (!busy) return 1;
@@ -1965,6 +1979,25 @@ int shed_tier(const char* path, long pct, const ShedLevels& levels, bool busy) {
   return -1;
 }
 
+namespace {
+
+int excess_appex_budget(long total_kb, long avail_kb, long swap_total_kb, long swap_free_kb,
+                        int early_appex) {
+  if (total_kb <= 0 || avail_kb < 0) return 0;
+  const long pct = static_cast<long>(static_cast<__int128>(avail_kb) * 100 / total_kb);
+  if (pct >= 35 || early_appex <= 16) return 0;
+  // Above the low-memory threshold, shed only the excess. With 17 live
+  // extensions and high swap use, one brings the count back to 16. A full
+  // batch would give chronod up to seven more extensions to restart.
+  const long used =
+      swap_total_kb > swap_free_kb && swap_free_kb >= 0 ? swap_total_kb - swap_free_kb : 0;
+  const int limit =
+      static_cast<long>(static_cast<__int128>(used) * 100 / total_kb) >= 25 ? 16 : 32;
+  return std::clamp(early_appex - limit, 0, 8);
+}
+
+}  // namespace
+
 int shed_budget(long total_kb, long avail_kb, long swap_total_kb, long swap_free_kb,
                 int early_appex) {
   if (total_kb <= 0) return 0;
@@ -1972,15 +2005,10 @@ int shed_budget(long total_kb, long avail_kb, long swap_total_kb, long swap_free
   const ShedLevels levels = shed_levels(total_kb);
   if (pct < levels.severe_pct) return 16;
   if (pct < levels.ondemand_pct) return 8;
-  if (pct >= 35 || early_appex <= 16) return 0;
-
-  // Above the low-memory threshold, shed only the excess. With 17 live
-  // extensions and high swap use, one brings the count back to 16. A full
-  // batch would give chronod up to seven more extensions to restart.
-  const long used = swap_total_kb > swap_free_kb && swap_free_kb >= 0
-                        ? swap_total_kb - swap_free_kb : 0;
-  const int limit = used * 100 / total_kb >= 25 ? 16 : 32;
-  return std::clamp(early_appex - limit, 0, 8);
+  const bool swap_daemons = shed_daemons_for_swap(total_kb, avail_kb, swap_total_kb, swap_free_kb);
+  const int appex_budget =
+      excess_appex_budget(total_kb, avail_kb, swap_total_kb, swap_free_kb, early_appex);
+  return std::max(appex_budget, swap_daemons ? 8 : 0);
 }
 
 uint64_t ShedHistory::hash(const char* path) {
@@ -2023,11 +2051,13 @@ namespace {
 // taken a request, exited or become another program. A process needs g->lock to say that it is
 // at work (dirty_control), and this looks and kills in one hold of it, so one that has said so
 // is not killed as an idle one. Returns whether it was killed.
-bool shed_picked(int32_t pid, pid_t host, int tier, long pct, const ShedLevels& levels, int64_t now) {
+bool shed_picked(int32_t pid, pid_t host, int tier, long pct, const ShedLevels& levels, int64_t now,
+                 bool swap_daemons, bool allow_early_appex) {
   shm::Hold h(g->lock);
   Proc* p = by_pid(pid);
   if (!p || p->exited || p->host_pid != host) return false;
-  const int still = shed_tier(p->path, pct, levels, p->dirty.busy(now));
+  const int still =
+      shed_tier(p->path, pct, levels, p->dirty.busy(now), swap_daemons, allow_early_appex);
   if (still < 0 || still > tier) return false;
   const int32_t before = p->killed_by;
   p->killed_by = kKilledByJetsam;  // first, as sigkill_from
@@ -2089,6 +2119,13 @@ void shed_under_pressure() {
   const int budget = shed_budget(total_kb, avail_kb, swap_total_kb, swap_free_kb, early_appex);
   g->pressure.store({static_cast<int16_t>(budget && pct >= 20 ? 20 : pct), false});
   if (!budget) return;
+  const bool swap_daemons =
+      shed_daemons_for_swap(total_kb, avail_kb, swap_total_kb, swap_free_kb);
+  const int appex_cap =
+      pct < levels.ondemand_pct
+          ? budget
+          : excess_appex_budget(total_kb, avail_kb, swap_total_kb, swap_free_kb, early_appex);
+  const bool allow_early_appex = appex_cap > 0;
 
   struct Victim {
     int32_t pid;
@@ -2102,7 +2139,8 @@ void shed_under_pressure() {
     shm::Hold h(g->lock);
     for (auto& p : g->procs) {
       if (!p.used || p.exited || p.host_pid <= 0 || p.pid == 1) continue;
-      const int tier = shed_tier(p.path, pct, levels, p.dirty.busy(now));
+      const int tier =
+          shed_tier(p.path, pct, levels, p.dirty.busy(now), swap_daemons, allow_early_appex);
       if (tier < 0) continue;
       victims[n].pid = p.pid;
       victims[n].host = p.host_pid;
@@ -2118,11 +2156,16 @@ void shed_under_pressure() {
   const bool severe = pct < levels.severe_pct;
   int killed = 0;
   for (int tier = 0; tier <= 2 && killed < budget; ++tier) {
-    for (int i = 0; i < n && killed < budget; ++i) {
+    const int tier_cap = tier == 0 ? appex_cap : budget;
+    int tier_killed = 0;
+    for (int i = 0; i < n && killed < budget && tier_killed < tier_cap; ++i) {
       if (victims[i].tier != tier) continue;
       if (!history.may_shed(victims[i].path, now, severe)) continue;
-      if (!shed_picked(victims[i].pid, victims[i].host, tier, pct, levels, now)) continue;
+      if (!shed_picked(victims[i].pid, victims[i].host, tier, pct, levels, now, swap_daemons,
+                       allow_early_appex))
+        continue;
       ++killed;
+      ++tier_killed;
       history.shed(victims[i].path, now);
       logf("ikernel: jetsam: pid %d (%s, host %d) shed at memory level %d (available %ld of %ld kB)%s",
            victims[i].pid, victims[i].path, victims[i].host, memorystatus_level(), avail_kb, total_kb,

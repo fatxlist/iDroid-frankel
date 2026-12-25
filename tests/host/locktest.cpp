@@ -558,6 +558,7 @@ int main() {
       "/usr/libexec/xpcproxy",
       "/usr/sbin/coreaudiod",
       "/usr/libexec/idroid-dns",
+      "/usr/libexec/idroid-location",
   };
   for (const char* p : must_protect) {
     if (!proc::is_protected_daemon(p)) {
@@ -677,6 +678,55 @@ int main() {
     // A 16 GB host still keeps WebKit until 6%.
     if (proc::shed_tier(webkit, 8, big) != -1 || proc::shed_tier(webkit, 5, big) != 1) {
       printf("shed_tier(16 GB, WebKit at 8%% and 5%%): FAILED\n");
+      failures++;
+    }
+    // ZRAM-swap-aware non-core daemon shedding on a 12 GB phone.
+    const long mid_total = 11409992;
+    const long mid_14 = (mid_total * 14 + 99) / 100;
+    const long mid_16 = (mid_total * 16 + 99) / 100;
+    const long mid_11 = (mid_total * 11 + 99) / 100;
+    const long swap_tot = 12582908;
+    const long swap_free_60 = swap_tot - (mid_total * 60 + 99) / 100;
+    const long swap_free_40 = swap_tot - (mid_total * 40 + 99) / 100;
+    const long swap_free_20 = swap_tot - (mid_total * 20 + 99) / 100;
+    const proc::ShedLevels mid12 = proc::shed_levels(mid_total);
+    if (!proc::shed_daemons_for_swap(mid_total, mid_14, swap_tot, swap_free_60) ||
+        proc::shed_budget(mid_total, mid_14, swap_tot, swap_free_60, 5) != 8) {
+      printf("shed_daemons_for_swap(12 GB, 14%% avail, 60%% swap): FAILED\n");
+      failures++;
+    }
+    const char* loc = "/usr/libexec/idroid-location";
+    if (proc::shed_tier(daemon, 14, mid12, false, true, false) != 1 ||
+        proc::shed_tier(webkit, 14, mid12, false, true, false) != -1 ||
+        proc::shed_tier(share, 14, mid12, false, true, false) != -1 ||
+        proc::shed_tier(photosPoster, 14, mid12, false, true, false) != -1 ||
+        proc::shed_tier(widget, 14, mid12, false, true, false) != -1 ||
+        proc::shed_tier(app, 14, mid12, false, true, false) != -1 ||
+        proc::shed_tier(loc, 14, mid12, false, true, false) != -1) {
+      printf("shed_tier(12 GB, 14%% avail, swap_daemons=true, allow_early_appex=false): FAILED\n");
+      failures++;
+    }
+    if (proc::shed_daemons_for_swap(mid_total, mid_14, swap_tot, swap_free_20) ||
+        proc::shed_budget(mid_total, mid_14, swap_tot, swap_free_20, 5) != 0) {
+      printf("shed_daemons_for_swap(12 GB, 14%% avail, 20%% swap): FAILED\n");
+      failures++;
+    }
+    if (proc::shed_daemons_for_swap(mid_total, mid_16, swap_tot, swap_free_60) ||
+        proc::shed_budget(mid_total, mid_16, swap_tot, swap_free_60, 5) != 0) {
+      printf("shed_daemons_for_swap(12 GB, 16%% avail, 60%% swap): FAILED\n");
+      failures++;
+    }
+    if (!proc::shed_daemons_for_swap(mid_total, mid_11, swap_tot, swap_free_40)) {
+      printf("shed_daemons_for_swap(12 GB, 11%% avail, 40%% swap): FAILED\n");
+      failures++;
+    }
+    const long tiny_total = 3700000;
+    const long tiny_35 = tiny_total * 35 / 100;
+    const long tiny_swap_tot = 4000000;
+    const long tiny_swap_free_60 = tiny_swap_tot - tiny_total * 60 / 100;
+    if (proc::shed_daemons_for_swap(tiny_total, tiny_35, tiny_swap_tot, tiny_swap_free_60) ||
+        proc::shed_budget(tiny_total, tiny_35, tiny_swap_tot, tiny_swap_free_60, 5) != 0) {
+      printf("shed_daemons_for_swap(4 GB, 35%% avail, 60%% swap): FAILED\n");
       failures++;
     }
     // A daemon at work stays below the severe level, and goes last once memory is critical;

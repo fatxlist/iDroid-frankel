@@ -4479,8 +4479,9 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         threads::g_reg.tsd_offset = tsd_off;
         threads::g_reg.mach_thread_self_offset = mts_off;
         // An app's main thread draws its frames: the GPU's host gives it the frame's
-        // performance hint (gpu.h).
-        if (app) gpu::frame_thread();
+        // performance hint (gpu.h). Headless extensions (.appex/) also spawn with
+        // app proc type but do not own a foreground app window.
+        if (app && !strstr(g_exe_path, ".appex/")) gpu::frame_thread();
       }
       threads::registered();
       // FINEPRIO | BSDTHREADCTL | SETSELF | QOS_MAINTENANCE | DISPATCHFUNC | KEVENT |

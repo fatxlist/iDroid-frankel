@@ -262,7 +262,11 @@ ShedLevels shed_levels(long total_kb);
 // then 1, then 2), or -1 when it is not shed at that level. busy: a daemon in the middle of
 // its work, which goes last and only once memory is critical. Its client would lose the
 // request (akd, a sign-in), and launchd starts it again for the client's next one.
-int shed_tier(const char* path, long pct, const ShedLevels& levels, bool busy = false);
+int shed_tier(const char* path, long pct, const ShedLevels& levels, bool busy = false,
+              bool swap_daemons = false, bool allow_early_appex = true);
+// True when swap usage and available memory together warrant shedding non-core daemons
+// before ZRAM thrashing forces kswapd to swap out active UI and GPU host pages.
+bool shed_daemons_for_swap(long total_kb, long avail_kb, long swap_total_kb, long swap_free_kb);
 // Maximum processes to shed this tick given host memory and the live count of
 // restartable widget, poster and wallpaper extensions. Zero leaves them alone.
 int shed_budget(long total_kb, long avail_kb, long swap_total_kb, long swap_free_kb,

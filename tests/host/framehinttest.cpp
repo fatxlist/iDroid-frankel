@@ -1102,6 +1102,7 @@ void test_guest_compositor_stays() {
     fake.guests[tid] = "app";
     hint.add_guest(tid);
   }
+  fake.now += 250000000;
   hint.report(5000000, 8000000);
   std::vector<int32_t> want = {400};
   for (int32_t tid = 510; tid < 540; ++tid) want.push_back(tid);
@@ -1736,6 +1737,7 @@ void test_guest_prioritizes_springboard_without_starving_apps() {
     fake.guests[tid] = "app";
     hint.add_guest(tid);
   }
+  fake.now += 250000000;
   hint.report(5000000, 8000000);
   check(fake.sets == 1 && fake.set_to.back().size() == 31, "session updates after roster churn");
   const auto& after = fake.set_to.back();
@@ -1933,7 +1935,7 @@ void test_guest_reprunes_on_transient_exit() {
     fake.guests[509] = "LiveApp";
     hint.add_guest(508);
     hint.add_guest(509);
-    fake.now += 10000000;
+    fake.now += 250000000;
     hint.report(4000000, 8000000);
     std::vector<int32_t> want10 = {400, 500, 501, 502, 503, 504, 505, 506, 507, 509};
     check(fake.sets == 2 && fake.set_to.back() == want10,
@@ -1943,7 +1945,7 @@ void test_guest_reprunes_on_transient_exit() {
     // existing 10-thread session and avoids an extra setThreads call.
     fake.guests[510] = "BriefApp";
     hint.add_guest(510);
-    fake.now += 10000000;
+    fake.now += 250000000;
     hint.report(4000000, 8000000);
     check(fake.sets == 3, "re-prune matching current guest session skips redundant setThreads");
   }
@@ -2284,6 +2286,55 @@ void test_no_import_workers_and_fresh_other_priority() {
   }
 }
 
+void test_guest_burst_coalescing() {
+  Fake fake;
+  g = &fake;
+  fake.threads = {101};
+  fake.guests = {{500, "SpringBoard"}};
+  FrameHint hint(seam_say, test_seams(), &fake);
+  hint.add_guest(500);
+  hint.report(5000000, 8000000);
+  check(fake.made.size() == 1 || fake.made.size() == 2,
+        "burst test creates initial guest session");
+  const int initial_sets = fake.sets;
+  fake.now += 300000000;  // past kGuestBurstNs
+
+  for (int i = 0; i < 10; ++i) {
+    const int32_t tid = 600 + i;
+    fake.guests[tid] = "app" + std::to_string(i);
+    hint.add_guest(tid);
+    fake.now += 10000000;
+    hint.report(5000000, 8000000);
+    if (i == 0) {
+      check(fake.sets == initial_sets + 1 &&
+                fake.set_to.back() == std::vector<int32_t>({500, 600}),
+            "first guest after cooldown joins immediately");
+    }
+  }
+  check(fake.sets == initial_sets + 1,
+        "rapid non-compositor guest burst coalesces inside 250 ms window");
+
+  fake.now += 260000000;
+  hint.report(5000000, 8000000);
+  check(fake.sets == initial_sets + 2 && fake.set_to.back().size() == 11,
+        "pending burst guests apply together after cooldown");
+
+  fake.guests[700] = "appX";
+  hint.add_guest(700);
+  fake.now += 10000000;
+  hint.report(5000000, 8000000);
+  check(fake.sets == initial_sets + 2,
+        "non-compositor guest waits inside fresh cooldown");
+  fake.guests[701] = "backboardd";
+  hint.add_guest(701, true);
+  fake.now += 10000000;
+  hint.report(5000000, 8000000);
+  check(fake.sets == initial_sets + 3 &&
+            std::find(fake.set_to.back().begin(), fake.set_to.back().end(), 701) !=
+                fake.set_to.back().end(),
+        "compositor promotion bypasses guest burst cooldown");
+}
+
 int main() {
   test_frame_policy();
   test_timeout_samples();
@@ -2329,6 +2380,7 @@ int main() {
   test_guest_reprunes_on_transient_exit();
   test_live_proc_drops_vanished_host_tid();
   test_no_import_workers_and_fresh_other_priority();
+  test_guest_burst_coalescing();
   if (failures) {
     fprintf(stderr, "%d failed\n", failures);
     return 1;
