@@ -646,6 +646,10 @@ void test_display_refresh_filter() {
   check(!filter.on_refresh(k120Hz, 3500 * kMs, &deferred) && !deferred &&
             filter.active_period_ns() == k120Hz && filter.pending_period_ns() == 0,
         "recovery to 120 Hz clears deferred drop silently");
+  for (int i = 0; i < kDisplayFlowFrames; ++i) {
+    check(!filter.on_frame(3600 * kMs + i * 16 * kMs),
+          "frames after cleared pending drop do not latch stale 60 Hz");
+  }
 
   // Sustained cap started while idle promotes once 6 frames flow at >= 40 fps.
   check(!filter.on_refresh(k60Hz, 4000 * kMs, &deferred) && deferred,
@@ -711,6 +715,283 @@ void test_display_refresh_filter() {
         "reset clears filter state");
 }
 
+void test_sustained_flow_and_state_hysteresis() {
+  constexpr int64_t kMs = 1000000LL;
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+
+  // 1. Brief 6-frame gesture-start burst (<= 125 ms, frames_flowing=1, sustained_flow=0) with
+  // capped=0 keeps 120 Hz instead of latching 60 Hz.
+  {
+    DisplayRefreshState st{};
+    int switched = 0;
+    int64_t t = 1000 * kMs;
+    check(display_flow_sustained(t, t + 83 * kMs, t + 93 * kMs) == 0,
+          "6-frame 83 ms burst is not sustained flow");
+    check(display_update_refresh_state_at(&st, 0, 120.0f, 60.0f, 0, 1, 0, t, &switched) ==
+                  120.0f &&
+              switched == 1,
+          "initial gesture-start burst keeps 120 Hz");
+    t += 100 * kMs;
+    check(display_update_refresh_state_at(&st, 0, 120.0f, 60.0f, 0, 1, 0, t, &switched) ==
+                  120.0f &&
+              switched == 0,
+          "follow-up gesture-start burst (frames_flowing=1, sustained=0) keeps 120 Hz");
+    t += 600 * kMs;
+    check(display_update_refresh_state_at(&st, 0, 120.0f, 60.0f, 0, 1, 0, t, &switched) ==
+                  120.0f &&
+              switched == 0,
+          "uncapped drop without sustained_flow keeps 120 Hz even after 600 ms");
+  }
+
+  // 2. Intermittent 200-350 ms bursts separated by > 100 ms idle gaps fail display_flow_sustained
+  // and keep 120 Hz.
+  {
+    DisplayRefreshState st{};
+    int switched = 0;
+    int64_t t = 2000 * kMs;
+    check(display_update_refresh_state_at(&st, 0, 120.0f, 120.0f, 0, 0, 0, t, &switched) ==
+              120.0f,
+          "initialize 120 Hz panel for intermittent bursts");
+
+    int64_t streak_start = 0;
+    int64_t last_frame = 0;
+    auto push_frame = [&](int64_t frame_ns) {
+      if (last_frame <= 0 || (frame_ns - last_frame) > kDisplayFlowGapMaxNs)
+        streak_start = frame_ns;
+      last_frame = frame_ns;
+    };
+
+    bool any_sustained = false;
+    for (int burst = 0; burst < 4; ++burst) {
+      const int frames = (burst % 2 == 0) ? 14 : 21;  // ~224 ms and ~336 ms at 16 ms/frame
+      for (int i = 0; i < frames; ++i) {
+        t += 16 * kMs;
+        push_frame(t);
+        any_sustained |= (display_flow_sustained(streak_start, last_frame, t) != 0);
+      }
+      const int sust = display_flow_sustained(streak_start, last_frame, t);
+      check(display_update_refresh_state_at(&st, 0, 120.0f, 60.0f, 0, 1, sust, t, &switched) ==
+                120.0f,
+            "intermittent 200-350 ms burst keeps 120 Hz");
+      t += 120 * kMs;  // > kDisplayFlowGapMaxNs (100 ms) resets flow streak
+      check(display_flow_sustained(streak_start, last_frame, t) == 0,
+            "idle gap > 100 ms fails recency check in display_flow_sustained");
+    }
+    check(!any_sustained, "200-350 ms bursts with > 100 ms gaps never satisfy display_flow_sustained");
+    check(display_flow_sustained(0, t, t) == 0 &&
+              display_flow_sustained(t + 10 * kMs, t, t + 10 * kMs) == 0 &&
+              display_flow_sustained(t, t + 10 * kMs, t) == 0,
+          "display_flow_sustained rejects zero or non-monotonic timestamps");
+  }
+
+  // 3. mode_hz upgrade (60 -> 120 Hz with capped=0) immediately restores 120 Hz.
+  {
+    DisplayRefreshState st{};
+    int switched = 0;
+    int64_t t = 5000 * kMs;
+    check(display_update_refresh_state_at(&st, 0, 60.0f, 60.0f, 0, 0, 0, t, &switched) == 60.0f &&
+              switched == 1,
+          "initial 60 Hz mode sets 60 Hz");
+    t += 500 * kMs;
+    check(display_update_refresh_state_at(&st, 0, 120.0f, 60.0f, 0, 0, 0, t, &switched) ==
+                  120.0f &&
+              switched == 0,
+          "mode_hz upgrade 60 -> 120 Hz with capped=0 immediately restores 120 Hz");
+  }
+
+  // 4. Invalid !mode_ok (NaN / < 30 Hz) clears drop_since_ns and capped_since_ns, and
+  // non-monotonic now_ns <= drop_since_ns / now_ns <= capped_since_ns never trigger false drops
+  // or recovery probes.
+  {
+    DisplayRefreshState st{};
+    int switched = 0;
+    int64_t t = 10000 * kMs;
+    display_update_refresh_state_at(&st, 0, 120.0f, 120.0f, 0, 0, 0, t, &switched);
+
+    // Arm drop_since_ns at t + 100 ms.
+    t += 100 * kMs;
+    check(display_update_refresh_state_at(&st, 0, 120.0f, 60.0f, 0, 1, 0, t, &switched) ==
+                  120.0f &&
+              st.drop_since_ns == t,
+          "drop_since_ns arms on uncapped flowing 60 Hz");
+
+    // Non-monotonic timestamps (<= drop_since_ns) must not trigger false drop even if sustained=1.
+    check(display_update_refresh_state_at(&st, 0, 120.0f, 60.0f, 0, 1, 1, t, &switched) == 120.0f,
+          "equal now_ns == drop_since_ns does not trigger false drop");
+    check(display_update_refresh_state_at(&st, 0, 120.0f, 60.0f, 0, 1, 1, t - 50 * kMs,
+                                          &switched) == 120.0f,
+          "non-monotonic now_ns < drop_since_ns does not trigger false drop");
+
+    // Invalid NaN mode clears drop_since_ns so subsequent sustained poll must wait full half-window.
+    check(display_update_refresh_state_at(&st, 0, nan, nan, 0, 1, 1, t + 1000 * kMs,
+                                          &switched) == 0.0f &&
+              st.drop_since_ns == 0 && st.capped_since_ns == 0,
+          "NaN mode clears drop_since_ns and capped_since_ns");
+    t += 2000 * kMs;
+    check(display_update_refresh_state_at(&st, 0, 120.0f, 60.0f, 0, 1, 1, t, &switched) ==
+                  120.0f &&
+              st.drop_since_ns == t,
+          "recovery after NaN mode restarts drop_since_ns cleanly instead of latching immediately");
+
+    // Invalid < 30 Hz mode clears both drop_since_ns and capped_since_ns.
+    t += kDisplaySustainedDropNs / 2;
+    check(display_update_refresh_state_at(&st, 0, 120.0f, 60.0f, 0, 1, 1, t, &switched) ==
+                  60.0f &&
+              st.capped_since_ns == t,
+          "sustained drop sets capped_since_ns before invalid mode check");
+
+    // Non-monotonic timestamps (<= capped_since_ns) must not trigger false recovery probe.
+    check(display_update_refresh_state_at(&st, 0, 120.0f, 60.0f, 0, 0, 0, t, &switched) == 60.0f,
+          "equal now_ns == capped_since_ns does not trigger recovery probe");
+    check(display_update_refresh_state_at(&st, 0, 120.0f, 60.0f, 0, 0, 0, t - 50 * kMs,
+                                          &switched) == 60.0f,
+          "non-monotonic now_ns < capped_since_ns does not trigger recovery probe");
+
+    check(display_update_refresh_state_at(&st, 0, 24.0f, 24.0f, 0, 0, 0, t + 100 * kMs,
+                                          &switched) == 0.0f &&
+              st.drop_since_ns == 0 && st.capped_since_ns == 0,
+          "< 30 Hz invalid mode clears drop_since_ns and capped_since_ns");
+    check(display_update_refresh_state_at(&st, 0, nan, 60.0f, 0, 1, 1, t + 200 * kMs,
+                                          &switched) == 60.0f &&
+              st.drop_since_ns == 0 && st.capped_since_ns == 0,
+          "NaN mode with valid 60 Hz live rate also clears drop_since_ns and capped_since_ns");
+  }
+
+  // 5. capped=1 accepts 60 Hz immediately, and lifting 1 -> 0 (even at live_hz=60) immediately
+  // restores 120 Hz.
+  {
+    DisplayRefreshState st{};
+    int switched = 0;
+    int64_t t = 30000 * kMs;
+    display_update_refresh_state_at(&st, 0, 120.0f, 120.0f, 0, 0, 0, t, &switched);
+
+    t += 100 * kMs;
+    check(display_update_refresh_state_at(&st, 0, 120.0f, 60.0f, 1, 0, 0, t, &switched) == 60.0f &&
+              st.was_capped == 1 && st.capped_since_ns == 0,
+          "explicit capped=1 accepts 60 Hz immediately");
+
+    t += 100 * kMs;
+    check(display_update_refresh_state_at(&st, 0, 120.0f, 60.0f, 0, 0, 0, t, &switched) ==
+                  120.0f &&
+              st.was_capped == 0,
+          "lifting cap 1 -> 0 immediately restores 120 Hz even while live_hz=60");
+  }
+
+  // 6 & 7. Genuine sustained uncapped drop (frames_flowing=1 && sustained_flow=1 after
+  // >= kDisplaySustainedDropNs / 2) transitions to 60 Hz, and periodic recovery probe after
+  // kDisplayRecoveryProbeNs resets 60 -> 120 Hz.
+  {
+    DisplayRefreshState st{};
+    int switched = 0;
+    int64_t t = 50000 * kMs;
+    display_update_refresh_state_at(&st, 0, 120.0f, 120.0f, 0, 0, 0, t, &switched);
+
+    // Continuous 60 fps stream over >= kDisplaySustainedDropNs passes display_flow_sustained.
+    const int64_t streak_start = t;
+    const int64_t newest = streak_start + kDisplaySustainedDropNs;
+    check(display_flow_sustained(streak_start, newest, newest + 16 * kMs) == 1,
+          "continuous >= 1.0 s stream passes display_flow_sustained");
+
+    const int64_t drop_start = t + 100 * kMs;
+    check(display_update_refresh_state_at(&st, 0, 120.0f, 60.0f, 0, 1, 0, drop_start,
+                                          &switched) == 120.0f &&
+              st.drop_since_ns == drop_start,
+          "uncapped drop starts hysteresis window at drop_start");
+
+    check(display_update_refresh_state_at(
+              &st, 0, 120.0f, 60.0f, 0, 1, 1,
+              drop_start + kDisplaySustainedDropNs / 2 - 1 * kMs, &switched) == 120.0f,
+          "just before kDisplaySustainedDropNs / 2 stays at 120 Hz");
+
+    const int64_t cap_at = drop_start + kDisplaySustainedDropNs / 2;
+    check(display_update_refresh_state_at(&st, 0, 120.0f, 60.0f, 0, 1, 1, cap_at, &switched) ==
+                  60.0f &&
+              st.capped_since_ns == cap_at,
+          "sustained uncapped drop >= kDisplaySustainedDropNs / 2 transitions to 60 Hz");
+
+    check(display_update_refresh_state_at(
+              &st, 0, 120.0f, 60.0f, 0, 0, 0,
+              cap_at + kDisplayRecoveryProbeNs - 1 * kMs, &switched) == 60.0f,
+          "just before kDisplayRecoveryProbeNs keeps 60 Hz");
+
+    check(display_update_refresh_state_at(&st, 0, 120.0f, 60.0f, 0, 0, 0,
+                                          cap_at + kDisplayRecoveryProbeNs, &switched) == 120.0f &&
+              st.capped_since_ns == 0 && st.drop_since_ns == 0,
+          "periodic recovery probe at kDisplayRecoveryProbeNs restores 60 -> 120 Hz");
+
+    // Re-latch and verify recovery probe also restores 120 Hz even when frames are flowing.
+    const int64_t drop2 = cap_at + kDisplayRecoveryProbeNs + 100 * kMs;
+    display_update_refresh_state_at(&st, 0, 120.0f, 60.0f, 0, 1, 0, drop2, &switched);
+    const int64_t cap2 = drop2 + kDisplaySustainedDropNs / 2;
+    check(display_update_refresh_state_at(&st, 0, 120.0f, 60.0f, 0, 1, 1, cap2, &switched) ==
+              60.0f,
+          "second sustained uncapped drop latches 60 Hz");
+    check(display_update_refresh_state_at(&st, 0, 120.0f, 60.0f, 0, 1, 1,
+                                          cap2 + kDisplayRecoveryProbeNs, &switched) == 120.0f,
+          "recovery probe restores 120 Hz even while frames are flowing");
+  }
+}
+
+void test_boundary_regressions() {
+  constexpr int64_t kMax = std::numeric_limits<int64_t>::max();
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+
+  // 1. Transient invalid mode_hz (NaN / 0 / < 30 Hz) while idle at live_hz=60 must not overwrite
+  // st.rate_hz and latch 60 Hz when valid 120 Hz mode_hz returns.
+  for (float bad_mode : {nan, 0.0f, 24.0f}) {
+    DisplayRefreshState st{};
+    int switched = 0;
+    int64_t t = 1000000000LL;
+    check(display_update_refresh_state_at(&st, 0, 120.0f, 120.0f, 0, 0, 0, t, &switched) == 120.0f,
+          "boundary: init 120 Hz before invalid mode");
+    t += 100000000LL;
+    display_update_refresh_state_at(&st, 0, bad_mode, 60.0f, 0, 0, 0, t, &switched);
+    t += 100000000LL;
+    check(display_update_refresh_state_at(&st, 0, 120.0f, 60.0f, 0, 0, 0, t, &switched) == 120.0f,
+          "boundary: returning to 120 Hz mode after transient invalid mode restores 120 Hz");
+  }
+
+  // 2. Negative now_ns must not permanently poison capped_since_ns against the 10s recovery probe.
+  {
+    DisplayRefreshState st{};
+    int switched = 0;
+    display_update_refresh_state(&st, 0, 120.0f, 120.0f, 0, 0, &switched);
+    check(display_update_refresh_state(&st, 0, 120.0f, 60.0f, 0, 1, &switched) == 60.0f &&
+              st.capped_since_ns == 0,
+          "boundary: legacy wrapper accepts 60 Hz at now_ns=0 without arming capped_since_ns");
+    check(display_update_refresh_state_at(&st, 0, 120.0f, 60.0f, 0, 0, 0, -500, &switched) ==
+                  60.0f &&
+              st.capped_since_ns == 0,
+          "boundary: negative now_ns leaves capped_since_ns at 0");
+    check(display_update_refresh_state_at(&st, 0, 120.0f, 60.0f, 0, 0, 0, 20000000000LL,
+                                          &switched) == 60.0f &&
+              st.capped_since_ns == 20000000000LL,
+          "boundary: first positive now_ns arms capped_since_ns cleanly");
+    check(display_update_refresh_state_at(&st, 0, 120.0f, 60.0f, 0, 0, 0,
+                                          20000000000LL + kDisplayRecoveryProbeNs, &switched) ==
+                  120.0f &&
+              st.capped_since_ns == 0,
+          "boundary: 10s recovery probe fires after positive arming");
+  }
+
+  // 3. INT64_MAX timestamp boundary checks without signed overflow.
+  {
+    check(display_flow_sustained(kMax - kDisplaySustainedDropNs, kMax, kMax) == 1,
+          "boundary: display_flow_sustained exact 1s at INT64_MAX");
+    check(display_flow_sustained(kMax - kDisplaySustainedDropNs + 1, kMax, kMax) == 0,
+          "boundary: display_flow_sustained 1ns short at INT64_MAX");
+    DisplayRefreshState st{};
+    int switched = 0;
+    const int64_t t0 = kMax - 2000000000LL;
+    display_update_refresh_state_at(&st, 0, 120.0f, 120.0f, 0, 0, 0, t0, &switched);
+    display_update_refresh_state_at(&st, 0, 120.0f, 60.0f, 0, 1, 0, t0 + 100, &switched);
+    check(display_update_refresh_state_at(&st, 0, 120.0f, 60.0f, 0, 1, 1, kMax, &switched) == 60.0f,
+          "boundary: sustained drop at INT64_MAX");
+    check(display_update_refresh_state_at(&st, 0, 120.0f, 60.0f, 0, 0, 0, kMax, &switched) == 60.0f,
+          "boundary: equal INT64_MAX does not trigger probe");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -723,6 +1004,8 @@ int main() {
   test_display_pace();
   test_late_frame_and_throttle_helpers();
   test_display_refresh_filter();
+  test_sustained_flow_and_state_hysteresis();
+  test_boundary_regressions();
   if (failures) {
     fprintf(stderr, "%d failed\n", failures);
     return 1;

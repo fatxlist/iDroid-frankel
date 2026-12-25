@@ -107,6 +107,11 @@ enum {
   kDisplayFlowSpanMaxNs = 125000000,  // 5 gaps <= 125 ms (>= 40 fps): excludes 24/30 fps video
 };
 
+// 64-bit duration constants kept outside `enum` for -std=gnu11 compatibility.
+static const int64_t kDisplaySustainedDropNs = 1000000000LL;   // 1.0 s continuous flow before uncapped drop
+static const int64_t kDisplayFlowGapMaxNs = 100000000LL;       // 100 ms max gap within a flow streak
+static const int64_t kDisplayRecoveryProbeNs = 10000000000LL;  // 10 s dwell before probing recovery
+
 struct DisplayPacket {
   uint32_t magic;
   uint32_t a, b, c, d;  // as the message's kind says, in its order
@@ -124,6 +129,15 @@ static inline int display_frames_flowing(int64_t oldest_ns, int64_t newest_ns, i
   return oldest_ns > 0 && newest_ns >= oldest_ns && now_ns >= newest_ns &&
          (now_ns - newest_ns) <= (int64_t)kDisplayFlowRecencyNs &&
          (newest_ns - oldest_ns) <= (int64_t)kDisplayFlowSpanMaxNs;
+}
+
+// True when an active stream has flowed continuously (gaps <= kDisplayFlowGapMaxNs) for
+// at least kDisplaySustainedDropNs and the newest frame is still recent.
+static inline int display_flow_sustained(int64_t streak_start_ns, int64_t newest_ns,
+                                         int64_t now_ns) {
+  return streak_start_ns > 0 && newest_ns >= streak_start_ns && now_ns >= newest_ns &&
+         (now_ns - newest_ns) <= (int64_t)kDisplayFlowRecencyNs &&
+         (newest_ns - streak_start_ns) >= kDisplaySustainedDropNs;
 }
 
 // Picks the refresh rate to report to ADPF from the active display mode, live presented rate,
@@ -148,7 +162,88 @@ struct DisplayRefreshState {
   int32_t display_id;
   int has_display;
   float rate_hz;
+  float mode_hz;            // last valid mode_hz seen for display_id
+  int was_capped;           // previous capped state for display_id
+  int64_t drop_since_ns;    // mono_ns when continuous uncapped live_hz < mode_hz started (0: none)
+  int64_t capped_since_ns;  // mono_ns when uncapped cap was accepted (for recovery probe)
 };
+
+// Time-aware refresh-selection state update with sustained uncapped drop gating, mode-upgrade
+// and cap-lift recovery, and periodic recovery probing.
+static inline float display_update_refresh_state_at(struct DisplayRefreshState* st,
+                                                    int32_t display_id, float mode_hz,
+                                                    float live_hz, int capped,
+                                                    int frames_flowing, int sustained_flow,
+                                                    int64_t now_ns, int* switched) {
+  const int changed = !st->has_display || st->display_id != display_id;
+  if (switched) *switched = changed;
+  const int mode_ok = display_refresh_period_ns(mode_hz) > 0;
+  const int live_ok = display_refresh_period_ns(live_hz) > 0;
+  const int is_capped = capped ? 1 : 0;
+  if (changed) {
+    st->display_id = display_id;
+    st->has_display = 1;
+    st->rate_hz = 0.0f;
+    st->mode_hz = 0.0f;
+    st->was_capped = 0;
+    st->drop_since_ns = 0;
+    st->capped_since_ns = 0;
+  }
+
+  float prev_hz = st->rate_hz;
+  const int flowing = changed ? 0 : (frames_flowing ? 1 : 0);
+  const int sustained = changed ? 0 : (sustained_flow ? 1 : 0);
+
+  if (!changed && !is_capped && mode_ok && st->mode_hz > 0.0f && mode_hz > st->mode_hz) {
+    prev_hz = 0.0f;
+    st->drop_since_ns = 0;
+    st->capped_since_ns = 0;
+  }
+  if (!changed && st->was_capped && !is_capped) {
+    prev_hz = 0.0f;
+    st->drop_since_ns = 0;
+    st->capped_since_ns = 0;
+  }
+  if (!changed && !is_capped && mode_ok && prev_hz > 0.0f && prev_hz < mode_hz &&
+      st->capped_since_ns > 0 && now_ns > st->capped_since_ns &&
+      (now_ns - st->capped_since_ns) >= kDisplayRecoveryProbeNs) {
+    prev_hz = 0.0f;
+    st->drop_since_ns = 0;
+    st->capped_since_ns = 0;
+  }
+
+  int flow_ok = 0;
+  if (!mode_ok) {
+    st->drop_since_ns = 0;
+    st->capped_since_ns = 0;
+  } else if (is_capped || !live_ok || live_hz >= mode_hz || !flowing) {
+    st->drop_since_ns = 0;
+  } else {
+    if (st->drop_since_ns == 0 && now_ns > 0) st->drop_since_ns = now_ns;
+    if (sustained &&
+        (now_ns == 0 || (st->drop_since_ns > 0 && now_ns > st->drop_since_ns &&
+                         (now_ns - st->drop_since_ns) >= kDisplaySustainedDropNs / 2))) {
+      flow_ok = 1;
+    }
+  }
+
+  const float hz = display_choose_refresh_hz(mode_hz, live_hz, prev_hz, is_capped, flow_ok);
+  if (mode_ok) {
+    if (display_refresh_period_ns(hz) > 0) st->rate_hz = hz;
+    st->mode_hz = mode_hz;
+  }
+  st->was_capped = is_capped;
+  if (!mode_ok) {
+    st->rate_hz = 0.0f;
+    st->drop_since_ns = 0;
+    st->capped_since_ns = 0;
+  } else if (hz < mode_hz && !is_capped) {
+    if (st->capped_since_ns == 0 && now_ns > 0) st->capped_since_ns = now_ns;
+  } else {
+    st->capped_since_ns = 0;
+  }
+  return hz;
+}
 
 // Updates refresh-selection state for the active physical display. Switching displays discards
 // the previous display's accepted rate and ignores stale frame-flow state so a slower external
@@ -156,18 +251,8 @@ struct DisplayRefreshState {
 static inline float display_update_refresh_state(struct DisplayRefreshState* st, int32_t display_id,
                                                  float mode_hz, float live_hz, int capped,
                                                  int frames_flowing, int* switched) {
-  const int changed = !st->has_display || st->display_id != display_id;
-  if (switched) *switched = changed;
-  const float prev_hz = changed ? 0.0f : st->rate_hz;
-  const int flowing = changed ? 0 : frames_flowing;
-  const float hz = display_choose_refresh_hz(mode_hz, live_hz, prev_hz, capped, flowing);
-  if (changed) {
-    st->display_id = display_id;
-    st->has_display = 1;
-    st->rate_hz = 0.0f;
-  }
-  if (display_refresh_period_ns(hz) > 0) st->rate_hz = hz;
-  return hz;
+  return display_update_refresh_state_at(st, display_id, mode_hz, live_hz, capped, frames_flowing,
+                                         frames_flowing, 0, switched);
 }
 
 static inline struct DisplayPacket display_make_refresh_packet(int64_t period_ns) {

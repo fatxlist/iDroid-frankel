@@ -190,9 +190,9 @@ static void hint_init_for_tid(int32_t tid) {
 }
 
 // The layer's frame rate goes with the next transaction where it changed (g_lock held).
-// Prefer Android 12's ASurfaceTransaction_setFrameRateWithChangeStrategy with FIXED_SOURCE
-// compatibility when requesting a positive rate so non-ARR/LTPO refresh selectors keep the
-// guest's cadence (e.g. 120 Hz) instead of dropping to divisors (60 Hz) or 90 Hz mid-motion;
+// Prefer Android 12's ASurfaceTransaction_setFrameRateWithChangeStrategy with DEFAULT
+// compatibility so Android ARR/LTPO refresh selectors keep the panel free to return to
+// the guest's cadence (e.g. 120 Hz) rather than latching at a divisor (60 Hz) between bursts;
 // fall back to Android 11's call.
 static void set_rate(ASurfaceTransaction* t) {
   static void (*set_strategy)(ASurfaceTransaction*, ASurfaceControl*, float, int8_t, int8_t);
@@ -206,8 +206,7 @@ static void set_rate(ASurfaceTransaction* t) {
         dlsym(RTLD_DEFAULT, "ASurfaceTransaction_setFrameRate");
   }
   if (!g_layer || g_rate == g_rate_set) return;
-  const int8_t compat = g_rate > 0.0f ? 1 /* ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_FIXED_SOURCE */
-                                      : 0 /* ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT */;
+  const int8_t compat = 0;  // ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT
   if (set_strategy) {
     set_strategy(t, g_layer->control, g_rate, compat,
                  1 /* ANATIVEWINDOW_CHANGE_FRAME_RATE_ALWAYS */);
@@ -268,11 +267,17 @@ static struct DisplayRefreshState g_display_state;  // active display refresh se
 static int64_t g_display_sent_ns;                   // last kDisplayRefresh period sent on g_client (g_client_lock)
 static int64_t g_frame_times[kDisplayFlowFrames];   // recent frame arrival timestamps (g_client_lock)
 static int g_frame_idx;                             // next slot in g_frame_times (g_client_lock)
+static int64_t g_flow_streak_start_ns;              // start of continuous active frame streak (g_client_lock)
+static int64_t g_last_flow_frame_ns;                // newest frame in current flow streak (g_client_lock)
 
 static int frames_flowing_locked(int64_t now_ns) {  // g_client_lock held
   const int64_t newest = g_frame_times[(g_frame_idx + kDisplayFlowFrames - 1) % kDisplayFlowFrames];
   const int64_t oldest = g_frame_times[g_frame_idx];
   return display_frames_flowing(oldest, newest, now_ns);
+}
+
+static int sustained_flowing_locked(int64_t now_ns) {  // g_client_lock held
+  return display_flow_sustained(g_flow_streak_start_ns, g_last_flow_frame_ns, now_ns);
 }
 
 static void send_display_refresh_locked(void) {  // g_client_lock held
@@ -1093,6 +1098,8 @@ static void serve(int fd) {
   g_display_sent_ns = 0;
   memset(g_frame_times, 0, sizeof g_frame_times);
   g_frame_idx = 0;
+  g_flow_streak_start_ns = 0;
+  g_last_flow_frame_ns = 0;
   pthread_mutex_unlock(&g_client_lock);
   g_on_screen = 0;
   g_layer_shown = 0;
@@ -1237,6 +1244,10 @@ static void serve(int fd) {
       if (had_frame) {
         g_frame_times[g_frame_idx] = t0;
         g_frame_idx = (g_frame_idx + 1) % kDisplayFlowFrames;
+        if (g_last_flow_frame_ns <= 0 || (t0 - g_last_flow_frame_ns) > kDisplayFlowGapMaxNs) {
+          g_flow_streak_start_ns = t0;
+        }
+        g_last_flow_frame_ns = t0;
       }
       send_display_refresh_locked();
       pthread_mutex_unlock(&g_client_lock);
@@ -1260,6 +1271,8 @@ static void serve(int fd) {
   g_display_sent_ns = 0;
   memset(g_frame_times, 0, sizeof g_frame_times);
   g_frame_idx = 0;
+  g_flow_streak_start_ns = 0;
+  g_last_flow_frame_ns = 0;
   // Wake the release worker if it holds a duplicate of this socket.
   shutdown(fd, SHUT_RDWR);
   pthread_mutex_unlock(&g_client_lock);
@@ -1744,12 +1757,15 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setDisplayRefreshRate(
   (void)cls;
   pthread_mutex_lock(&g_client_lock);
   int switched = 0;
-  const float hz = display_update_refresh_state(&g_display_state, display_id, mode_hz, live_hz,
-                                                capped ? 1 : 0, frames_flowing_locked(mono_ns()),
-                                                &switched);
+  const int64_t now_ns = mono_ns();
+  const float hz = display_update_refresh_state_at(
+      &g_display_state, display_id, mode_hz, live_hz, capped ? 1 : 0,
+      frames_flowing_locked(now_ns), sustained_flowing_locked(now_ns), now_ns, &switched);
   if (switched) {
     memset(g_frame_times, 0, sizeof g_frame_times);
     g_frame_idx = 0;
+    g_flow_streak_start_ns = 0;
+    g_last_flow_frame_ns = 0;
   }
   if (display_refresh_period_ns(hz) > 0) {
     atomic_store_explicit(&g_display_rate, hz, memory_order_relaxed);
