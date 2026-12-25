@@ -267,6 +267,20 @@ int shed_tier(const char* path, long pct, const ShedLevels& levels, bool busy = 
 // True when swap usage and available memory together warrant shedding non-core daemons
 // before ZRAM thrashing forces kswapd to swap out active UI and GPU host pages.
 bool shed_daemons_for_swap(long total_kb, long avail_kb, long swap_total_kb, long swap_free_kb);
+// Whether path is an app that may be shed while pid_suspend holds it: one that left the screen,
+// which iOS's own jetsam takes before any daemon, and which starts again when opened.
+bool may_shed_suspended(const char* path);
+// How much RAM and swap the suspended apps are to give back: what is missing to the interactive
+// level, and to 15% of the swap. Zero while there is enough.
+struct SuspendedNeed {
+  long ram_kb = 0, swap_kb = 0;
+};
+SuspendedNeed suspended_need(long total_kb, long avail_kb, long swap_total_kb, long swap_free_kb);
+// The oom_score_adj a guest process runs with, for where the host runs out before jetsam has
+// acted. Left alike, the largest process goes, which is the GPU's host, and all of iOS with it.
+// 0 (as the app and that host have) for what iOS cannot run without; then, in the order they go:
+// the app in use and WebKit's helpers, other daemons, extensions, suspended apps.
+int oom_score_adj(const char* path, bool suspended);
 // Maximum processes to shed this tick given host memory and the live count of
 // restartable widget, poster and wallpaper extensions. Zero leaves them alone.
 int shed_budget(long total_kb, long avail_kb, long swap_total_kb, long swap_free_kb,

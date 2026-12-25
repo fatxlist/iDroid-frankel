@@ -675,6 +675,47 @@ int main() {
         failures++;
       }
     }
+    // Suspended apps: only they, and as much as is missing. On 8 GB with 3.75 GB of swap.
+    if (!proc::may_shed_suspended(app) || proc::may_shed_suspended(share) || proc::may_shed_suspended(daemon) ||
+        proc::may_shed_suspended("/System/Library/CoreServices/SpringBoard.app/SpringBoard") ||
+        proc::may_shed_suspended(nullptr)) {
+      printf("may_shed_suspended: FAILED\n");
+      failures++;
+    }
+    const auto plenty = proc::suspended_need(7504588, 1500000, 3752288, 2000000);
+    const auto low = proc::suspended_need(7504588, 620000, 3752288, 2000000);
+    const auto swap = proc::suspended_need(7504588, 1200000, 3752288, 300000);
+    const auto idle = proc::suspended_need(7504588, 3000000, 3752288, 300000);
+    const auto none = proc::suspended_need(7504588, 1200000, 0, 0);
+    // One app's 200 MB brings the RAM over a quarter: the swap, still as low, asks for no other.
+    const auto near = proc::suspended_need(7504588, 1801101, 3752288, 300000);
+    const auto over = proc::suspended_need(7504588, 1801101 + 204800, 3752288, 300000);
+    if (plenty.ram_kb || plenty.swap_kb || low.ram_kb < 270000 || low.ram_kb > 300000 || low.swap_kb ||
+        swap.ram_kb || swap.swap_kb < 250000 || swap.swap_kb > 270000 || idle.ram_kb || idle.swap_kb ||
+        none.ram_kb || none.swap_kb || near.swap_kb <= 0 || over.ram_kb || over.swap_kb) {
+      printf("suspended_need: FAILED\n");
+      failures++;
+    }
+    // The host's own choice, where it runs out first: never what iOS cannot run without, and a
+    // suspended app before the one in use.
+    const int order[] = {
+        proc::oom_score_adj("/sbin/launchd", false),
+        proc::oom_score_adj(app, false),
+        proc::oom_score_adj(daemon, false),
+        proc::oom_score_adj(widget, false),
+        proc::oom_score_adj(app, true),
+    };
+    bool ordered = order[0] == 0 && order[4] <= 1000 && proc::oom_score_adj("", false) == 0 &&
+                   proc::oom_score_adj("/usr/libexec/backboardd", false) == 0 &&
+                   proc::oom_score_adj(webkit, false) == order[1] &&
+                   proc::oom_score_adj("/System/Library/Frameworks/WebKit.framework/Versions/A/XPCServices/"
+                                       "com.apple.WebKit.GPU.xpc/Contents/MacOS/com.apple.WebKit.GPU",
+                                       false) == order[1];
+    for (size_t i = 1; i < sizeof order / sizeof *order; ++i) ordered &= order[i - 1] < order[i];
+    if (!ordered) {
+      printf("oom_score_adj: FAILED\n");
+      failures++;
+    }
     // A 16 GB host still keeps WebKit until 6%.
     if (proc::shed_tier(webkit, 8, big) != -1 || proc::shed_tier(webkit, 5, big) != 1) {
       printf("shed_tier(16 GB, WebKit at 8%% and 5%%): FAILED\n");

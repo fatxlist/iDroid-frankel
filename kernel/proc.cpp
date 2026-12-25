@@ -174,6 +174,7 @@ struct Proc {
   int32_t suspend_count;          // > 0: held before entering guest code
   std::atomic<uint32_t> suspend_seq;
   TaskHold hold;                  // pid_suspend: its guest threads stand still (signals.h)
+  int64_t held_at_ns;             // steady_clock, when that hold began
   std::atomic<uint32_t> spawn_state;  // 0: loading, 1: dyld published, 2: failed/exited
   int32_t spawn_err;                  // Darwin errno when spawn_state == 2
   bool spawn_pending;                 // START_SUSPENDED parent exclusively owns slot/reap until commit
@@ -1055,6 +1056,19 @@ int task_of_pid(int32_t pid) {
   return p && !p->exited ? p->task : -1;
 }
 
+// Gives the process at `host` the oom_score_adj of what it runs. Raising it needs no privilege, nor
+// does lowering it again as far as what the app was started with; where Android refuses, it stays.
+static void set_oom_score_adj(pid_t host, const char* path, bool suspended) {
+  if (host <= 0) return;
+  char file[48], value[16];
+  snprintf(file, sizeof file, "/proc/%d/oom_score_adj", host);
+  const int fd = open(file, O_WRONLY | O_CLOEXEC);
+  if (fd < 0) return;
+  const int n = snprintf(value, sizeof value, "%d", oom_score_adj(path, suspended));
+  (void)!write(fd, value, static_cast<size_t>(n));
+  close(fd);
+}
+
 void record_exec_image(const char* gpath, char* canonical_out, size_t canonical_cap, int argc,
                        const char* const* argv) {
   ExecImage img = {};
@@ -1094,6 +1108,8 @@ void record_exec_image(const char* gpath, char* canonical_out, size_t canonical_
       me.args_len = static_cast<uint16_t>(me.args_len + n);
       ++me.argc;
     }
+    // Here, for pid_suspend may already hold this process, and sets this under the same lock.
+    set_oom_score_adj(getpid(), stored, me.hold.held);
   }
   if (canonical_out && canonical_cap) snprintf(canonical_out, canonical_cap, "%s", stored);
 }
@@ -2002,6 +2018,33 @@ int excess_appex_budget(long total_kb, long avail_kb, long swap_total_kb, long s
 
 }  // namespace
 
+bool may_shed_suspended(const char* path) {
+  if (!path || is_protected_daemon(path)) return false;
+  const std::string_view gp(path);
+  return gp.find(".app/") != std::string_view::npos && gp.find(".appex/") == std::string_view::npos;
+}
+
+SuspendedNeed suspended_need(long total_kb, long avail_kb, long swap_total_kb, long swap_free_kb) {
+  SuspendedNeed need;
+  if (total_kb <= 0 || avail_kb < 0) return need;
+  const long floor_kb = total_kb / 100 * shed_levels(total_kb).interactive_pct;
+  if (avail_kb < floor_kb) need.ram_kb = floor_kb - avail_kb;
+  // lmkd acts on any app, the one in use too, once less than a tenth of the swap is free.
+  const long swap_floor_kb = swap_total_kb / 100 * 15;
+  if (swap_free_kb >= 0 && swap_free_kb < swap_floor_kb && avail_kb < total_kb / 4)
+    need.swap_kb = swap_floor_kb - swap_free_kb;
+  return need;
+}
+
+int oom_score_adj(const char* path, bool suspended) {
+  if (!path || !*path || is_protected_daemon(path)) return 0;
+  const std::string_view gp(path);
+  if (is_webkit_helper(gp)) return 200;  // on macOS in an .xpc, not an extension
+  if (gp.find(".appex/") != std::string_view::npos) return 500;
+  if (gp.find(".app/") != std::string_view::npos) return suspended ? 600 : 200;
+  return 300;
+}
+
 int shed_budget(long total_kb, long avail_kb, long swap_total_kb, long swap_free_kb,
                 int early_appex) {
   if (total_kb <= 0) return 0;
@@ -2070,6 +2113,56 @@ bool shed_picked(int32_t pid, pid_t host, int tier, long pct, const ShedLevels& 
   return false;
 }
 
+// Sheds the apps suspended the longest until no more is needed of them, going by what each gives
+// back: its own pages and its swap. Picked and killed in one hold of g->lock, which pid_resume
+// needs, so an app on its way back to the screen is not taken. The one just left stays for a while
+// unless memory is already at the severe level.
+int shed_suspended_apps(int64_t now, long pct, const ShedLevels& levels, long total_kb, long avail_kb,
+                        long swap_total_kb, long swap_free_kb) {
+  constexpr int64_t kJustLeftNs = 10000000000LL;
+  constexpr int kMost = 8;  // a tick
+  int killed = 0;
+  while (killed < kMost) {
+    const SuspendedNeed need = suspended_need(total_kb, avail_kb, swap_total_kb, swap_free_kb);
+    if (need.ram_kb <= 0 && need.swap_kb <= 0) break;
+    int32_t pid = 0, host = 0;
+    char path[256];
+    Memory its = {};
+    bool measured;
+    {
+      shm::Hold h(g->lock);
+      Proc* oldest = nullptr;
+      for (auto& p : g->procs) {
+        if (!p.used || p.exited || p.killed || p.host_pid <= 0 || p.pid == 1 || !p.hold.held) continue;
+        if (p.killed_by == kKilledByJetsam || !may_shed_suspended(p.path)) continue;
+        if (pct >= levels.severe_pct && now - p.held_at_ns < kJustLeftNs) continue;
+        if (!oldest || p.held_at_ns < oldest->held_at_ns) oldest = &p;
+      }
+      if (!oldest) break;
+      measured = memory(oldest->host_pid, its);
+      const int32_t before = oldest->killed_by;
+      oldest->killed_by = kKilledByJetsam;  // first, as sigkill_from
+      if (::kill(oldest->host_pid, SIGKILL) != 0) {
+        oldest->killed_by = before;
+        break;
+      }
+      pid = oldest->pid;
+      host = oldest->host_pid;
+      snprintf(path, sizeof path, "%s", oldest->path);
+    }
+    ++killed;
+    const long swap_kb = static_cast<long>(its.swap / 1024);
+    const long ram_kb = static_cast<long>(its.anon / 1024) + swap_kb / 3;  // zram keeps it compressed in RAM
+    logf("ikernel: jetsam: pid %d (%s, host %d) shed at memory level %ld (available %ld of %ld kB), suspended, "
+         "gives %ld kB and %ld kB of swap",
+         pid, path, host, pct, avail_kb, total_kb, ram_kb, swap_kb);
+    if (!measured) break;  // the next tick measures what it gave
+    avail_kb += ram_kb;
+    if (swap_free_kb >= 0) swap_free_kb += swap_kb;
+  }
+  return killed;
+}
+
 void shed_under_pressure() {
   static std::atomic<int64_t> last_ns{0};
   const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -2122,6 +2215,13 @@ void shed_under_pressure() {
   }
   const int budget = shed_budget(total_kb, avail_kb, swap_total_kb, swap_free_kb, early_appex);
   g->pressure.store({static_cast<int16_t>(budget && pct >= 20 ? 20 : pct), false});
+  const bool critical = pct < levels.critical_pct;
+  // One suspended app gives back more than a batch of daemons does, so they go first, and at once
+  // as many as are needed: memory can go from here to nothing in a few seconds. Daemons go only
+  // once no such app is left, or while memory is critical.
+  if (!identity::mac() &&
+      shed_suspended_apps(now, pct, levels, total_kb, avail_kb, swap_total_kb, swap_free_kb) && !critical)
+    return;
   if (!budget) return;
   const bool swap_daemons =
       shed_daemons_for_swap(total_kb, avail_kb, swap_total_kb, swap_free_kb);
@@ -4613,10 +4713,15 @@ trap::Sys pid_suspend_resume(int32_t pid, bool suspend) {
     if (!may_access_role(*p)) return trap::Sys::fail(d::EPERM_);
     if (suspend) {
       if (p->hold.held) return trap::Sys::fail(d::EPERM_);
+      p->held_at_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                          std::chrono::steady_clock::now().time_since_epoch())
+                          .count();
       __atomic_store_n(&p->hold.held, 1, __ATOMIC_RELEASE);
+      set_oom_score_adj(p->host_pid, p->path, true);
       return trap::Sys::ok();
     }
     if (p->hold.held) {
+      set_oom_score_adj(p->host_pid, p->path, false);
       __atomic_store_n(&p->hold.held, 0, __ATOMIC_RELEASE);
       shm::wake_all(&p->hold.seq);
       return trap::Sys::ok();
