@@ -233,6 +233,44 @@
 - **Температурные рамки:** поздние сцены `v1_360pt` (`35.9–36.4 °C`), `v2_no_adapt` (`settings_scroll` `36.4–36.7 °C`) и `v3_no_direct` (`36.0–36.7 °C`) немного превысили порог `36.0 °C` на `0.1–0.7 °C`.
 - **Стабильность и очистка:** `0` крашей во всех 4 вариантах (`48/48` прогонов, PID `libgpuhost.so` неизменен в каждом варианте). После замеров устройство возвращено в чистые дефолты (`files/ikernel.args` и `files/gpu-host.args` удалены, `files/display-direct` восстановлен, временные файлы в `/data/local/tmp/p2*` и `/storage/emulated/0/Download/p2_*` удалены, `dev.idroid.panel` остановлен).
 
+## 11. Фаза 3.1: трассировка ожиданий `4/0x107` (`#671`)
+
+Дата снятия: `2026-12-25`, ветка `plan/pixel10`, APK `dev.idroid.panel` `0.9-922-g878858a9`, Pixel 10 (`frankel`), PowerVR `26.1@6967606`.
+
+- **Статус апстрима:** issue `tiann/iDroid#671` **открыт**, фикса/PR в `upstream` нет.
+- **Методика:**
+  - **Probe 1:** `files/gpu-host.args` = `-v`, `--trace` + `kill -USR1 <libgpuhost pid>` (дамп колец и очередей) в 4 окнах: `W1 Home idle` (8 с), `W2 Keyboard UP idle` (10 с), `W3 Keyboard dismissed idle` (8 с), `W4 Active home_drag + typing`.
+  - **Probe 2:** `files/gpu-host.args` = `-v`, `--env REIMS_VGPU_LOG=warn,reims_vgpu::trip=debug` в окнах `T1 Keyboard UP idle` (6 с) и `T2 Active home_drag` (6 с).
+
+### Probe 1: метрики по окнам (`backboardd`)
+
+| Окно | `the display` FPS | `the GPU` (CB/с, мс/с, passes, draws, longest) | `delivery` (`p50 / p95 / p99`, макс. мс) | `4/0x107` | Блокирующие вызовы `4/0x8` / `6/0` |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **`W1 Home idle`** | 9.9–10.0 | 11–12 cb/с, 63–68 мс/с (1 pass/cb, 73 draws/cb, longest 7.4 мс) | `0 / 0–2 / 0–2` (макс. 2) | 34–37× ~990 мс | — |
+| **`W2 Keyboard UP idle`** | 8.1–9.8 | 10–11 cb/с, 117–139 мс/с (1 pass/cb, 159 draws/cb, longest 13.0 мс) | `0 / 1–3 / 1` (макс. 16) | 27–34× ~985 мс | — |
+| **`W3 Keyboard dismissed`** | 9.9–11.2 | 12–13 cb/с, 70–74 мс/с (1 pass/cb, longest 7.4 мс) | `0 / 0–1 / 0–1` (макс. 1) | 37–49× ~990 мс | `4/0x8`: 325 мс, `6/0`: 51 мс (переходный момент) |
+| **`W4 Active drag + typing`** | 7.9–13.4 | **28–38 cb/с, 552–765 мс/с** (**449–824 render passes/с** ≈ 18–26 passes/cb, 2467–6228 draws/с, longest **25.4–30.6 мс**) | **`0–3 / 75–114 / 79–138`** (верхняя граница на разбитых CB под нагрузкой) | 20–70× 222–1067 мс | **`4/0x8`: 370–771 мс/с**, **`6/0`: 40–457 мс/с** |
+
+- **Дамп колец (`kill -USR1` в `W2`):** все кольца полностью вычитаны — `control ring: posted 845752 == taken 845752 (idle 1)`, `answers 149720 == taken 149720 (armed 1)`; `backboardd queue 0x10000000002: posted 8186496 == taken 8186496 (idle 1)`, `answers 98152 == taken 98152 (armed 1)`. Зависших записей в кольцах нет.
+
+### Probe 2: `reims_vgpu::trip=debug`
+
+- **`T1 Keyboard UP idle`:** `takes=9/s`, `woken=9/s`, `completions=9/s`; `shared_flushed_bytes` ≈ **0.2 МБ/с**, `shared_invalidated_bytes` ≈ **0 МБ/с**.
+- **`T2 Active home_drag`:** массовый оборот shared-памяти за 2 с (`1798191635 → 1798191636 → 1798191637`):
+  - `shared_flushed_bytes`: `719.8 → 941.6 → 1255.1 МБ` (**+222..+314 МБ/с**)
+  - `shared_invalidated_bytes`: `942.2 → 1203.6 → 1701.4 МБ` (**+261..+498 МБ/с**)
+  - Суммарно **483–811 МБ/с** flush/invalidate (согласуется с профилем 0.3 `simpleperf`: `__memmove_aarch64_simd` 5.59%, `PVRSRVCacheOpExec` 0.99%, 100% отказ dma-buf/pointer import на PowerVR).
+
+### Вывод по 3.1
+- Гипотеза `#671` («GPU простаивает, а completion доставляются поздно») **не воспроизводится как узкое место** на Pixel 10 PowerVR: в покое `delivery p50 = 0 мс` (`p99 = 1–2 мс`), кольца пусты, а `4/0x107` — штатный сон потока ожидания (`gpu/README.md:302-304`).
+- Настоящие причины лагов в **активном UI** на Pixel 10:
+  1. Нагрузка GPU **552–765 мс/с** из-за **449–824 render passes/с** (~18–26 pass'ов на command buffer, `longest 25–31 мс`).
+  2. Синхронные ожидания control ring: **`4/0x8`** (`kRgfxAccelMethodTakeAnswers` / ответы control ring, **370–771 мс/с**) и **`6/0`** (`kEventExport`, **40–457 мс/с**).
+  3. **483–811 МБ/с** flush/invalidate shared-памяти во время `home_drag`.
+- По правилу плана («фикс выбирать по трассе, причина из отчёта не доказана») искусственный патч на `4/0x107` **не вносится**.
+- По окончании `files/gpu-host.args` и `files/ikernel.args` удалены, временные файлы в `/storage/emulated/0/Download/p31_*` очищены, `dev.idroid.panel` остановлен (`DEVICE_CLEAN_OK`).
+
+
 
 
 
