@@ -147,4 +147,19 @@
 - **Главные горячие точки по `simpleperf`:** гостевой UI-код в `dyld_shared_cache`, трансляция/рантайм в `libreims_vgpu.so` (11.53%) и копирование памяти `__memmove_aarch64_simd` (5.59%) на фоне 100% отказа `dma-buf`/pointer import на PowerVR (`31/31`).
 - Ограничение без root: `simpleperf` позволяет профилировать только user-space события (`:u`), kernel-часть `SIGSYS`/seccomp напрямую не видна.
 
+## 8. Проверка 1.1: Control Center (100 открытий)
+
+Дата снятия: `2026-12-25`, APK `dev.idroid.panel` `0.9-920-gb78c27c6` (`versionCode=1627`, коммит `b78c27c6` с портом PR `#4545`), Pixel 10 (`frankel`), PowerVR `26.1@6967606`.
+
+- **Метод (в обход жестов Android):** `--panel-port 27042` в `plan/pixel10` отключён (`kernel/hostlink.cpp:464`: `const int ls_tcp = -1;`), поэтому использован временный нативный клиент `cc_panel` (`IDTC` через `AF_UNIX` `files/panel.sock` под `run-as dev.idroid.panel`, `peer_is_self(fd) == true`). Открытие: свайп `(0.90, 0.01) → (0.90, 0.45)` (200 мс, пауза 450 мс); закрытие: тап `(0.50, 0.92)` (40 мс, пауза 350 мс).
+- **Визуальное подтверждение цикла 1:** по скриншотам подтверждён чистый **iOS Control Center** без шторки Android (`cc_open_real.png`) и возврат на чёткий **iOS Home Screen** (`cc_closed_real2.png`), без глитчей и артефактов.
+- **Результат стресс-теста:** **`100/100` открытий и закрытий без краша** (`CYCLES_DONE=100`).
+  - `libgpuhost.so` PID: `20779 → 20779` (неизменен).
+  - `mCurrentFocus`: остался `dev.idroid.panel/dev.idroid.panel.MainActivity`.
+  - `VIRTUAL-SKIN`: `31.1 °C → 37.9 °C` (`Current temperatures from HAL:`).
+  - `logcat`: `0` строк `FATAL` / `SIGSEGV` / `SIGABRT` / `RGXKickTA` / `QueueSubmit` / `tombstone`.
+  - `reims-vgpu`: два окна по 60 с во время прогона — `34907 passes, 5806 restarts, 0 in-pass barriers, GPU 46276.2 ms` и `24834 passes, 3876 restarts, 0 in-pass barriers, GPU 36277.5 ms`; накопительный счётчик `rt-in-pass-barriers 18` (будет исследован в задаче 1.2).
+  - По окончании временный бинарник `files/dev/cc_panel` и логи удалены (`CLEANUP=OK`), приложение остановлено.
+
+
 
