@@ -93,3 +93,58 @@
 - Прогон `cold_settings` #3 стартовал на границе порога (`36.01 °C`, окончание `35.99 °C`). Прогон с `-v` выполнялся последовательно после прогрева (`35.7 → 37.2 °C`) и использовался исключительно для оценки `4/0x107`.
 - По окончании замеров `files/gpu-host.args` удалён (`CLEANUP_ARGS=OK`), `dev.idroid.panel` остановлен.
 
+## 7. Пробы (0.3)
+
+Дата снятия: `2026-12-25`, ветка `plan/pixel10`, Pixel 10 (`frankel`), PowerVR `26.1@6967606` (Vulkan `1.4.344`), без root (`rish` / `simpleperf :u`).
+
+### 7.1 `vkjson`: возможности драйвера
+
+| Расширение / свойство | Статус / значение |
+| :--- | :--- |
+| `VK_EXT_graphics_pipeline_library` | `graphicsPipelineLibrary = 1`, `graphicsPipelineLibraryFastLinking = 0`, `graphicsPipelineLibraryIndependentInterpolationDecoration = 0` (`VK_KHR_pipeline_library` v1 присутствует) |
+| `VK_KHR_pipeline_binary` | `pipelineBinaries = 1`, `pipelineBinaryInternalCache = 1`, `pipelineBinaryInternalCacheControl = 1`, `pipelineBinaryPrefersInternalCache = 0`, `pipelineBinaryPrecompiledInternalCache = 0`, `pipelineBinaryCompressedData = 0` |
+| `VK_EXT_shader_tile_image` | color/depth/stencil read = `1`, `shaderTileImageCoherentReadAccelerated = 1`, `ReadFromHelperInvocation = 0`, `ReadSampleFromPixelRateInvocation = 0` |
+| `VK_EXT_attachment_feedback_loop_layout` | `1` |
+| `VK_EXT_attachment_feedback_loop_dynamic_state` | `1` |
+| `VK_EXT_host_image_copy` | `1` (`copyDstLayoutCount = 20`) |
+| `VK_EXT_external_memory_dma_buf` | присутствует |
+| `VK_EXT_pipeline_creation_cache_control` | присутствует |
+| `VK_KHR_dynamic_rendering` / `VK_KHR_dynamic_rendering_local_read` | присутствуют |
+
+### 7.2 `gpu-probe.log`, `gpu-host.log` и кэш пайплайнов
+
+- **Режим surfaces:** `surfaces: in place, cached (surface RAM 1024 MiB, linear textures' rows aligned to 8 bytes)`.
+- **Zero-copy dma-heap:** `dma-heap zero-copy: /dev/dma_heap/system (cap 128 MiB)`.
+- **Импорт на PowerVR (`degradation counts` из `gpu-host.log`):** `rt-imports 31`, `rt-imports-copied 31`, `rt-imports-dma-buf-and-pointer-refused 31`, `rt-imports-refused 31`, `rt-shape-downloads-refused-no-import 358` — **100% отказ импорта** (идёт копирование).
+- **Кэш на диске (`files/gpu/`):** `precompile/blobs/` — **42 MiB** (805 файлов), `precompile/entries/` — **3.3 MiB** (27 файлов); `rt-pipeline-cache-bytes-most 7753`, `rt-pipeline-cache-hits 2`.
+- **Счётчик `rt-in-pass-barriers`:** в прогоне 0.2 встречался в `gpu-host.log` (из более ранней сессии перед 0.3: `rt-in-pass-barriers 7`, `1 in-pass barriers` за 60 с; в последней короткой сессии 0.3 счётчик не попал в срез `degradation counts`).
+
+### 7.3 `fast-svc`, `svc` на кадр и профиль `simpleperf` (доля CPU на `SIGSYS`)
+
+- **Важное расхождение с планом:** переписывание `svc #0x80` в userspace-трамплины **`fast-svc` уже реализовано и активно** в `plan/pixel10` (`kernel/entry.S`, `kernel/loader.cpp`). При загрузке (`--log load`, флаг затем сразу удалён) зафиксировано:
+  - `fast-svc: patched 685 svc + 58 tpidr_el0 sites in shared cache`
+  - `fast-svc: patched 164 svc sites in dyld @0x104164000`
+  - На `SIGSYS` оставлены только `sigreturn (184)` и indirect `syscall (0)`.
+- **`simpleperf stat` (10.00 с, top-12 PID `libikernel.so` + `libgpuhost.so` во время `home_drag`, события `:u`):**
+  - `raw-exc-svc:u`: **725 255** (20.80 K/с на поток, ~72.5 K/с суммарно); за пересекающееся окно доставки (`11.25 с`, 92 кадра, ~8.2 FPS) — ориентир ~**7.9 тыс. userspace `svc`/кадр** (включая хостовые syscall'ы `libc.so`/`libikernel.so`/`libgpuhost.so`, не только гостевые `svc #0x80`).
+  - `cpu-cycles:u`: `41 503 134 642` (1.22 GHz), `instructions:u`: `18 394 556 943` (IPC ≈ **0.44**).
+- **`simpleperf record -e cpu-clock:u -f 1000` (10.03 с, 19 929 сэмплов, 0 потерь, во время `home_drag`):**
+  - `dyld_shared_cache_arm64e.01`: **36.86%** (`.03` 4.08%, `.17` 2.84%, `.11` 2.47%, `.38` 1.17%)
+  - `libreims_vgpu.so`: **11.53%**
+  - `libc.so` `__memmove_aarch64_simd`: **5.59%**
+  - `reims-graphics` (guest bundle): **3.21%**
+  - `vulkan.powervr.so` `CalculateNPOTTwiddleSparsePageMap`: **1.06%** (`QueueSubmit`: 0.24%)
+  - `libsrv_um.so` `PVRSRVCacheOpExec`: **0.99%**, `DevmemXUnmapVirtualRange`: **0.73%**
+  - `libikernel.so` `serve_client`: **0.85%**, `ipc::receive`: **0.76%**, `syscall`: **0.74%**, `kevent::collect`: **0.64%**, `shm::Lock::lock`: **0.61%**, `shm::spin_for_change`: **0.60%**
+  - **Путь `fast-svc`:** `idroid_fast_svc_entry` **0.56%**, `idroid::trap::dispatch` **0.23%**, `idroid_fast_svc_dispatch` **0.15%** (в сумме **0.94%**)
+  - `libgpuhost.so`: **0.46%**
+  - **`SIGSYS` / `sig_handler` / `rt_sigreturn`:** отсутствуют в топе (`< 0.15%` CPU каждый, т.к. `fast-svc` уже обходит `SIGSYS`).
+
+### 7.4 Выводы для следующих фаз
+- **3.2 (переписывание `svc #0x80`):** уже реализовано в форке (`fast-svc`); доля `SIGSYS` ниже порога из плана (`> 1 мс/кадр`), переписывать с нуля не нужно.
+- **3.4 (GPL + `pipeline_binary`):** `VK_EXT_graphics_pipeline_library` есть, но `FastLinking = 0`; `VK_KHR_pipeline_binary` поддерживается полностью (`PrefersInternalCache = 0`), при этом `files/gpu/precompile/blobs/` уже занимает 42 MiB.
+- **1.2 (`rt-in-pass-barriers`):** драйвер поддерживает `VK_EXT_shader_tile_image` с `CoherentReadAccelerated = 1` и `VK_KHR_dynamic_rendering_local_read`.
+- **Главные горячие точки по `simpleperf`:** гостевой UI-код в `dyld_shared_cache`, трансляция/рантайм в `libreims_vgpu.so` (11.53%) и копирование памяти `__memmove_aarch64_simd` (5.59%) на фоне 100% отказа `dma-buf`/pointer import на PowerVR (`31/31`).
+- Ограничение без root: `simpleperf` позволяет профилировать только user-space события (`:u`), kernel-часть `SIGSYS`/seccomp напрямую не видна.
+
+
