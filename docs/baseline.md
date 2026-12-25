@@ -270,6 +270,23 @@
 - По правилу плана («фикс выбирать по трассе, причина из отчёта не доказана») искусственный патч на `4/0x107` **не вносится**.
 - По окончании `files/gpu-host.args` и `files/ikernel.args` удалены, временные файлы в `/storage/emulated/0/Download/p31_*` очищены, `dev.idroid.panel` остановлен (`DEVICE_CLEAN_OK`).
 
+## 12. Фаза 3.2–3.4: аудит реализации в `plan/pixel10` (закрытие Фазы 3)
+
+Дата аудита: `2026-12-25`, ветка `plan/pixel10`, Pixel 10 (`frankel`), PowerVR `26.1@6967606`.
+
+- **3.2 (`svc #0x80`):** **уже реализовано и активно (`fast-svc`)** (`kernel/entry.S`, `kernel/loader.cpp`: пропатчено `685 svc + 58 tpidr_el0` в `dyld_shared_cache` и `164 svc` в `dyld`). По профилю `0.3` (`simpleperf`) доля `SIGSYS` / `rt_sigreturn` `< 0.15%` CPU (ниже порога плана `> 1 мс/кадр`). **Пропущено по критерию плана.**
+- **3.3 (ADPF):** **все 3 требования плана уже реализованы и активны** в `gpu/host/frame_hint.hpp` и `gpu/host/gpu-host.cpp`:
+  - `APerformanceHint_notifyWorkloadReset` после паузы `100 мс` (`frame_hint.hpp:112,258,279-280,438-439`, API 36+, `cpu=true, gpu=false`);
+  - `APerformanceHint_notifyWorkloadSpike` перед компиляцией пайплайнов с cooldown `100 мс` (`frame_hint.hpp:301-308`, вызов в `gpu-host.cpp:2433-2434`);
+  - `AWorkDuration_setActualGpuDurationNanos` явно не вызывается (`frame_hint.hpp:188`: Pixel PowerHAL отбрасывает подсказки при `gpu_ns > cpu_ns`), используется `reportActualWorkDuration2` (`start`/`total`/`cpu`).
+  - На Pixel 10 в `gpu-host.log` активны обе сессии: `the session takes 32 of the 41 threads` и `a session of iOS's 5 threads`.
+- **3.4 (`GPL + pipeline_binary`):** **уже реализованы и активны с лимитами кэша**:
+  - `VK_EXT_graphics_pipeline_library` (`floor.rs:2368-2369`, `device.rs:1061-1063`) корректно требует `graphicsPipelineLibraryFastLinking == VK_TRUE`; PowerVR `26.1@6967606` отдаёт `FastLinking = 0`, поэтому GPL штатно отключён.
+  - `VK_KHR_pipeline_binary` (`pipeline_binary.rs`, `device.rs:1118-1130`) активен с `disable_internal_cache = VK_TRUE` (`InternalCacheControl = 1 && PrefersInternalCache = 0`).
+  - Двухпоколенный кэш с лимитами (`cache.rs:98-172`): `DEFAULT_CAP = 128 MiB`, `PENDING_BYTES = 8 MiB`, `PIPELINE_CACHE_BOUND = 256 MiB`. На устройстве: `files/gpu/.cache/reims-vgpu-rt` **28 MiB**, `reims-vgpu-pipeline-answers` **896 KiB** (`878 from earlier runs, 878 kept`), `files/gpu/precompile` **46 MiB**.
+- **Итог Фазы 3:** закрыта без дополнительных патчей (3.1 закрыта по трассе, 3.2–3.4 уже присутствуют и активны в `plan/pixel10`).
+
+
 
 
 
