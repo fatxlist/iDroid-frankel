@@ -115,3 +115,4 @@ feat-perf-runtime-restore-VK_EXT_host_image_copy-VK_.patch
 perf-runtime-flush-only-dirty-host-write-ranges-on-P.patch
 perf-runtime-add-Buffer-host_writes_done-and-wrote_s.patch
 perf-fix-metal2vulkan-runtime-restore-Wave-4-tile-im.patch
+Runtime-record-a-render-pass-object-s-begins-and-end.patch

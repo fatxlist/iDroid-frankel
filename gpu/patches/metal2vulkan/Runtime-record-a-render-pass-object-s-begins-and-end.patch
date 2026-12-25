@@ -1,0 +1,342 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fatxlist <fatxlist@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 11:55:46 +0400
+Subject: [PATCH] Runtime: record a render pass object's begins and ends one at
+ a time
+
+Port of upstream tiann/iDroid PR #4545 adapted to plan/pixel10 render_pass.rs and pass.rs (Begun::end serializes vkCmdEndRenderPass2 with begin_with via Object::recording).
+---
+ crates/metal2vulkan-runtime/src/pass.rs       |   6 +-
+ .../metal2vulkan-runtime/src/render_pass.rs   |  28 ++-
+ .../metal2vulkan-runtime/src/tests/labels.rs  |   1 +
+ .../src/tests/render_pass.rs                  | 184 +++++++++++++++++-
+ 4 files changed, 212 insertions(+), 7 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
+index e991646709e5b856989777c1ac882ec15b3e9727..a527ae5802456bff9c949827c247f317f89e3843 100644
+--- a/crates/metal2vulkan-runtime/src/pass.rs
++++ b/crates/metal2vulkan-runtime/src/pass.rs
+@@ -1512,11 +1512,9 @@ impl Pass {
+     ///
+     /// `command` is inside the pass's rendering, which [`begin`](Self::begin) began.
+     pub(crate) unsafe fn end(&self, device: &ash::Device, command: vk::CommandBuffer) {
+-        match self.objects {
++        match &self.objects {
+             // SAFETY: as the caller states.
+-            Some(_) => unsafe {
+-                device.cmd_end_render_pass2(command, &vk::SubpassEndInfo::default())
+-            },
++            Some(objects) => unsafe { objects.end(device, command) },
+             // SAFETY: as the caller states.
+             None => unsafe { device.cmd_end_rendering(command) },
+         }
+diff --git a/crates/metal2vulkan-runtime/src/render_pass.rs b/crates/metal2vulkan-runtime/src/render_pass.rs
+index 73d79f3d366d00249fd2e1358f0df59a8058d4f7..2644525bf45a6af8d0b4c605944ecdff45e7c463 100644
+--- a/crates/metal2vulkan-runtime/src/render_pass.rs
++++ b/crates/metal2vulkan-runtime/src/render_pass.rs
+@@ -448,6 +448,7 @@ impl Shape {
+             barrier_flags: self_dependency
+                 .map_or(vk::DependencyFlags::BY_REGION, |(_, flags)| flags),
+             granularity,
++            recording: Mutex::new(()),
+         }))
+     }
+ }
+@@ -467,6 +468,11 @@ pub(crate) struct Object {
+     /// An in-subpass barrier must use the self-dependency's exact flags (VUID 07889).
+     barrier_flags: vk::DependencyFlags,
+     granularity: vk::Extent2D,
++    /// Held over the command that begins the object ([`Begun::begin_with`]) and over the one that
++    /// ends it ([`Begun::end`]), whichever command buffer records them. Vulkan asks for no such
++    /// order, but drivers that keep subpass load/end state on `VkRenderPass` without a lock race
++    /// when two threads record begins/ends of the same object concurrently (PR #4545).
++    recording: Mutex<()>,
+ }
+ 
+ impl Object {
+@@ -844,6 +850,9 @@ pub(crate) struct BegunHeld {
+     /// An uninterrupted pass may omit the final stores of these memoryless attachments.
+     discard: Option<(Arc<Object>, DiscardMask)>,
+     framebuffer: Arc<Framebuffer>,
++    /// The object of the rendering begun and not yet ended, which [`Begun::end`] ends: `begin`,
++    /// `resume`, or `discard`.
++    open: Mutex<Option<Arc<Object>>>,
+ }
+ 
+ impl Begun {
+@@ -988,12 +997,26 @@ impl Begun {
+         mask
+     }
+ 
++    /// Records `vkCmdEndRenderPass2` for the rendering currently open on this pass, serializing
++    /// against concurrent begins/ends of the same [`Object`].
++    ///
++    /// # Safety
++    ///
++    /// As for [`Pass::end`].
++    pub(crate) unsafe fn end(&self, device: &ash::Device, command: vk::CommandBuffer) {
++        let object = lock(&self.held.open).take();
++        debug_assert!(object.is_some(), "the end of a rendering that began");
++        let _recording = object.as_ref().map(|object| lock(&object.recording));
++        // SAFETY: as the caller states.
++        unsafe { device.cmd_end_render_pass2(command, &vk::SubpassEndInfo::default()) };
++    }
++
+     unsafe fn begin_with(
+         &self,
+         device: &ash::Device,
+         command: vk::CommandBuffer,
+         pass: &Pass,
+-        object: &Object,
++        object: &Arc<Object>,
+         discard: DiscardMask,
+         contents: vk::SubpassContents,
+     ) {
+@@ -1009,6 +1032,8 @@ impl Begun {
+             .render_area(area)
+             .clear_values(&self.clears);
+         let contents = vk::SubpassBeginInfo::default().contents(contents);
++        *lock(&held.open) = Some(Arc::clone(object));
++        let _recording = lock(&object.recording);
+         // SAFETY: as the caller states; the framebuffer was made with a render pass object
+         // compatible with both, of the pass's views; the render area is the framebuffer's.
+         unsafe {
+@@ -1255,6 +1280,7 @@ fn begun_form(
+             resume: OnceLock::new(),
+             discard,
+             framebuffer,
++            open: Mutex::new(None),
+         }),
+         clears: laid.iter().map(|l| l.clear).collect(),
+         inputs,
+diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
+index 490ab4c7a49326b2592729fc5f93bec879a07f6a..3c04bed29c76a869d2326535025c0903548e2456 100644
+--- a/crates/metal2vulkan-runtime/src/tests/labels.rs
++++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
+@@ -933,6 +933,7 @@ labels! {
+     RenderAnsweredEarly = "render_answered_early",
+     RenderPassFormatsInline = "render_pass_formats_inline",
+     RenderPassObjects = "render_pass_objects",
++    RenderPassRecording = "render_pass_recording",
+     RenderPassRefusals = "render_pass_refusals",
+     RenderPassTwin = "render_pass_twin",
+     RenderPasses = "render_passes",
+diff --git a/crates/metal2vulkan-runtime/src/tests/render_pass.rs b/crates/metal2vulkan-runtime/src/tests/render_pass.rs
+index a5917248c45fdbb6529be896c2175a72ed66f99f..b1df471ac65f5623fb9a6e63d9177d17a1d98482 100644
+--- a/crates/metal2vulkan-runtime/src/tests/render_pass.rs
++++ b/crates/metal2vulkan-runtime/src/tests/render_pass.rs
+@@ -24,6 +24,9 @@
+ //! - The begin's twin that loads every attachment is made at the encoder's first early end of its
+ //!   rendering, not as the pass begins.
+ 
++//! - Two threads never record a begin or an end of one render pass object at once: the pass's
++//!   own, its twin and the one that omits stores; those of two objects may meet.
++
+ use crate::pass::DiscardMask;
+ use crate::render_pass::{Form, Kept, Shape, KEPT};
+ use ash::vk;
+@@ -348,8 +351,9 @@ fn the_device_hands_back_what_it_stops_keeping() {
+ #[cfg(any(m2v_gpu, m2v_cpu_icd))]
+ mod on_device {
+     use crate::device::Core;
++    use crate::pass::Pass;
+     use crate::reaper::Job;
+-    use crate::render_pass::KEPT;
++    use crate::render_pass::{begun, Begun, KEPT};
+     use crate::tests::command::on_device::{each_device, finished, shared_event, within, PATIENCE};
+     use crate::tests::draw::on_device::{
+         descriptor, examples, library, pass, read, run, state, target, texels, vertices, Buffers,
+@@ -359,9 +363,14 @@ mod on_device {
+     use crate::texture::TextureObject;
+     use crate::{
+         ClearColor, CommandBuffer, CommandBufferStatus, CommandQueue, CullMode, Device, Error,
+-        PixelFormat, PrimitiveType, Texture, TextureUsage,
++        LoadAction, PixelFormat, PrimitiveType, StorageMode, StoreAction, Texture,
++        TextureDescriptor, TextureType, TextureUsage,
+     };
++    use ash::vk::{self, Handle};
++    use std::ffi::c_void;
+     use std::sync::{mpsc, Arc};
++    use std::time::Duration;
++    use std::{ptr, thread};
+ 
+     /// The framebuffers this thread's passes made (`crate::render_pass::FRAMEBUFFERS_MADE`).
+     fn made() -> u64 {
+@@ -766,6 +775,177 @@ mod on_device {
+         });
+     }
+ 
++    /// What a command buffer of [`stopping`]'s device is: a handle to this, whose begins and ends
++    /// say that a thread is in them, then wait for the test to let go of the other side of `go`.
++    struct Stop {
++        entered: mpsc::Sender<()>,
++        go: mpsc::Receiver<()>,
++    }
++
++    impl Stop {
++        fn new() -> (Stop, mpsc::Receiver<()>, mpsc::Sender<()>) {
++            let (entered, entries) = mpsc::channel();
++            let (hold, go) = mpsc::channel();
++            (Stop { entered, go }, entries, hold)
++        }
++
++        fn command(&self) -> vk::CommandBuffer {
++            vk::CommandBuffer::from_raw(ptr::from_ref(self) as u64)
++        }
++
++        /// # Safety
++        ///
++        /// `command` is the handle of a stop that lives, on the thread that has it.
++        unsafe fn wait(command: vk::CommandBuffer) {
++            // SAFETY: the caller's.
++            let stop = unsafe { &*(command.as_raw() as *const Stop) };
++            let _ = stop.entered.send(());
++            let _ = stop.go.recv();
++        }
++    }
++
++    unsafe extern "system" fn stopping_begin(
++        command: vk::CommandBuffer,
++        _: *const vk::RenderPassBeginInfo<'_>,
++        _: *const vk::SubpassBeginInfo<'_>,
++    ) {
++        // SAFETY: the test records into its stops' handles alone.
++        unsafe { Stop::wait(command) }
++    }
++
++    unsafe extern "system" fn passing_next(
++        _: vk::CommandBuffer,
++        _: *const vk::SubpassBeginInfo<'_>,
++        _: *const vk::SubpassEndInfo<'_>,
++    ) {
++    }
++
++    unsafe extern "system" fn stopping_end(
++        command: vk::CommandBuffer,
++        _: *const vk::SubpassEndInfo<'_>,
++    ) {
++        // SAFETY: as in `stopping_begin`.
++        unsafe { Stop::wait(command) }
++    }
++
++    fn stopping() -> ash::Device {
++        let begin: vk::PFN_vkCmdBeginRenderPass2 = stopping_begin;
++        let next: vk::PFN_vkCmdNextSubpass2 = passing_next;
++        let end: vk::PFN_vkCmdEndRenderPass2 = stopping_end;
++        // SAFETY: each entry is of its name's type, and a null one ash loads as a stub that panics.
++        unsafe {
++            ash::Device::load_with(
++                |name| match name.to_bytes() {
++                    b"vkCmdBeginRenderPass2" => begin as *const c_void,
++                    b"vkCmdNextSubpass2" => next as *const c_void,
++                    b"vkCmdEndRenderPass2" => end as *const c_void,
++                    _ => ptr::null(),
++                },
++                vk::Device::null(),
++            )
++        }
++    }
++
++    /// Two passes of one shape, each on a thread of its own, share their render pass objects. While
++    /// one is in a begin or an end of an object, the other enters neither of that object, and
++    /// enters both of another: so an end takes the object its rendering began with.
++    #[test]
++    fn every_device_records_the_begins_and_ends_of_a_render_pass_object_one_at_a_time() {
++        #[derive(Clone, Copy, Debug, PartialEq)]
++        enum Through {
++            Own,
++            Twin,
++            Discard,
++        }
++        const EACH: [Through; 3] = [Through::Own, Through::Twin, Through::Discard];
++        const ENTERS: Duration = Duration::from_millis(50);
++        each_device(Label::RenderPassRecording, |name, _, device| {
++            let core = device.core();
++            let table = stopping();
++            let checked = || {
++                let mut scratch = TextureDescriptor::new(
++                    TextureType::Type2D,
++                    PixelFormat::RGBA8Unorm,
++                    SIDE,
++                    SIDE,
++                );
++                scratch.usage = TextureUsage::RENDER_TARGET;
++                scratch.storage_mode = StorageMode::Memoryless;
++                let mut d = pass(&color(&device), None);
++                d.color_attachments[1].texture =
++                    Some((device.new_texture_for_views(&scratch)).expect("a memoryless texture"));
++                d.color_attachments[1].load_action = LoadAction::Clear;
++                d.color_attachments[1].store_action = StoreAction::DontCare;
++                let mut checked = Pass::default();
++                checked.check(core, &d).expect("a pass");
++                assert!(!checked.discard.is_empty(), "{name}: a store to omit");
++                let objects = begun(core, &checked).expect("its objects");
++                objects.resume(core).expect("its twin");
++                (checked, objects)
++            };
++            let passes = [checked(), checked()];
++            let record = |(pass, objects): &(Pass, Begun), through, end, stop: &Stop| {
++                let fresh = (through == Through::Discard)
++                    .then(|| begun(core, pass).expect("its objects"));
++                let objects = fresh.as_ref().unwrap_or(objects);
++                let begin = |command| {
++                    // SAFETY: the table's commands take the handle of a stop alone.
++                    unsafe {
++                        match through {
++                            Through::Own => objects.begin(&table, command, pass, false),
++                            Through::Twin => objects.begin(&table, command, pass, true),
++                            Through::Discard => {
++                                let omitted = objects.begin_inline_discard(&table, command, pass);
++                                assert_eq!(
++                                    omitted, pass.discard,
++                                    "the object that omits the stores"
++                                );
++                            }
++                        }
++                    }
++                };
++                if end {
++                    let (free, _, go) = Stop::new();
++                    drop(go);
++                    begin(free.command());
++                    // SAFETY: as above, after the begin.
++                    unsafe { objects.end(&table, stop.command()) };
++                } else {
++                    begin(stop.command());
++                }
++            };
++            for (first, second) in EACH.into_iter().flat_map(|a| EACH.map(|b| (a, b))) {
++                for (first_end, second_end) in
++                    [(false, false), (false, true), (true, false), (true, true)]
++                {
++                    let (one, one_in, one_go) = Stop::new();
++                    let (two, two_in, two_go) = Stop::new();
++                    drop(two_go);
++                    let same = first == second;
++                    let met = thread::scope(|scope| {
++                        let [a, b] = &passes;
++                        let record = &record;
++                        scope.spawn(move || record(a, first, first_end, &one));
++                        (one_in.recv_timeout(PATIENCE)).expect("the first thread in the command");
++                        scope.spawn(move || record(b, second, second_end, &two));
++                        let wait = if same { ENTERS } else { PATIENCE };
++                        let met = two_in.recv_timeout(wait).is_ok();
++                        drop(one_go);
++                        if !met {
++                            (two_in.recv_timeout(PATIENCE)).expect("the second thread after it");
++                        }
++                        met
++                    });
++                    assert_eq!(
++                        met, !same,
++                        "{name}: {second:?} (end: {second_end}) during {first:?} (end: {first_end})"
++                    );
++                }
++            }
++            drop(passes);
++        });
++    }
++
+     /// On `adreno_two_subpasses`, inline single-sample colour passes defer choosing the
+     /// two-subpass `own_inputs` form until a draw actually reads an attachment in place:
+     /// - a plain non-fetching pass stays in single-subpass `no_inputs` with 0 interrupts,
