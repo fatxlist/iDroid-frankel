@@ -194,9 +194,12 @@ void reserve_all() {
   if (identity::mac()) g_guest_hi = kGuestHiMac;
   void* r = mmap(reinterpret_cast<void*>(kGuestLo), g_guest_hi - kGuestLo, PROT_NONE,
                  MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
-  if (r != reinterpret_cast<void*>(kGuestLo))
+  if (r != reinterpret_cast<void*>(kGuestLo)) {
+    // Linux 4.14 ignores MAP_FIXED_NOREPLACE and may map elsewhere as a hint.
+    if (r != MAP_FAILED) munmap(r, g_guest_hi - kGuestLo);
     fatal("cannot reserve the guest range %#llx..%#llx: %s", (unsigned long long)kGuestLo,
           (unsigned long long)g_guest_hi, strerror(errno));
+  }
   // Keep the commpage nesting area out of the allocator.
   set_range((kNestingStart - kGuestLo) / kPage, (kNestingEnd - kNestingStart) / kPage, true);
   memobj::bump_maps_gen();

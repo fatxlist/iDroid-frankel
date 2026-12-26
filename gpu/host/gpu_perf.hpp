@@ -199,17 +199,18 @@ inline GpuPlan gpu_plan(const std::vector<GpuPolicy>& policies, const std::vecto
     return plan;
   }
   // Hardware topology floor: chips built with fewer than four performance cores (such as 2P+6E
-  // or 3P+5E layouts) stay unpinned so frame threads do not contend on two or three fast cores.
-  if (hw_p_set.size() < 4) {
+  // or 3P+5E layouts) stay unpinned unless IDROID_GPU_PIN_2P=1 opts in for A/B testing.
+  const char* pin_2p = getenv("IDROID_GPU_PIN_2P");
+  const bool allow_2p = pin_2p && strcmp(pin_2p, "1") == 0;
+  if (hw_p_set.size() < (allow_2p ? 2u : 4u)) {
     snprintf(line, sizeof line, "none (the P set is %zu of %zu CPUs: fewer than four)",
              hw_p_set.size(), hw_cpus.size());
     plan.why = line;
     return plan;
   }
   // Live floor: on a 4+-P-core SoC, tolerate a single excluded or hotplugged-offline prime core
-  // (leaving at least three live P cores), but stop pinning if fewer than three live P cores
-  // remain so frame threads do not oversubscribe one or two cores.
-  if (p_set.size() < 3) {
+  // (leaving at least three live P cores); with IDROID_GPU_PIN_2P=1 allow two live P cores.
+  if (p_set.size() < (allow_2p ? 2u : 3u)) {
     snprintf(line, sizeof line, "none (the live P set is %zu of %zu CPUs: fewer than three)",
              p_set.size(), total);
     plan.why = line;

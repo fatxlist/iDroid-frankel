@@ -99,18 +99,7 @@ if [ -f build/gpu/host/bin/gpu-host ] && { [ -d build/gpu/bundle/reims-graphics.
   "$STRIP" -o "$O/lib/arm64-v8a/libreims_vgpu.so" build/gpu/host/lib/libreims_vgpu.so
   "$STRIP" -o "$O/lib/arm64-v8a/libreims_vgpu_compile.so" build/gpu/host/bin/reims-vgpu-compile
   GPU_ASSETS=""
-  if [ -d build/gpu/bundle/reims-graphics.bundle ]; then
-    mkdir -p "$O/assets/gpu"
-    cp -R build/gpu/bundle/reims-graphics.bundle "$O/assets/gpu/"
-    GPU_ASSETS="$GPU_ASSETS assets/gpu"
-  fi
-  # The watch's (build-gpu.sh bundle), where it is built.
-  if [ -d build/gpu/bundle-watch/reims-graphics.bundle ]; then
-    mkdir -p "$O/assets/gpu-watch"
-    cp -R build/gpu/bundle-watch/reims-graphics.bundle "$O/assets/gpu-watch/"
-    GPU_ASSETS="$GPU_ASSETS assets/gpu-watch"
-  fi
-  # macOS Metal bundle (Contents/MacOS layout), where it is built.
+  # macOS-only branch: pack only the macOS Metal bundle.
   if [ -d build/gpu/bundle-mac/reims-graphics.bundle ]; then
     mkdir -p "$O/assets/gpu-mac"
     cp -R build/gpu/bundle-mac/reims-graphics.bundle "$O/assets/gpu-mac/"
