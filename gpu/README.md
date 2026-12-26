@@ -477,8 +477,10 @@ shows `?` for that interval. Each colour lists its slot, texture index, format, 
 Metal load and store, then initial Vulkan load and store numbers. For example
 `DontCare+DontCare>1+0~6@0` means clear and initially store, final discard mask 0x6
 (slots 1 and 2), no interruptions. The mask and interruption count apply to the whole
-render encoder. Each interval includes preceding GPU stalls. A sample fits 256 intervals
-and reports truncation. Leave the variable unset for frame-rate comparisons.
+render encoder. For example, `~6@2` means two interruptions preserved both
+scratch colours and the final rendering discarded them. Each interval includes
+preceding GPU stalls. A sample fits 256 intervals and reports truncation.
+Leave the variable unset for frame-rate comparisons.
 
 For a device loss, use `--trace-pipelines` to log the guest pipeline IDs and their
 shader names at creation. Match a pipeline state ID in the driver's outstanding work
@@ -675,6 +677,16 @@ every retained colour, one sample, and no resolve, depth or stencil attachment.
 The area expands to tile boundaries. A visible clear, late store change or
 interruption keeps full coverage of the clear.
 
+For the framebuffer-fetch restarts below, a single-sample colour pass with
+discardable memoryless scratch can also defer the resumed draws. The first
+rendering still stores the full clear. Each resume loads every attachment
+but limits its render area to the tile-aligned bounds of the scissors actually
+recorded since that restart. This is safe even at an intermediate store,
+since a resume has no clears or resolves and the preceding rendering
+preserved the pixels outside those scissors. Only the last rendering may
+discard the scratch. A late store request keeps it, and a failed secondary
+allocation falls back to a full inline load and store.
+
 For ARM Mali drivers that report `VK_EXT_robustness2::nullDescriptor` (tested on
 Mali-G715 `v1.r54p3` / Pixel 9a and Mali-G2 Ultra NX `v1.r56p0` / MT6995),
 `gpu/patches/metal2vulkan` makes five optional features per-device instead of part of the
@@ -750,16 +762,21 @@ instances' and triangles' writes. Core Animation clears, fills and blits a path'
 coverage with instanced strips that read it in place: drawn whole, their instances
 race, and the magnifying glass of a Liquid Glass search field vanishes from whole
 frames.
+Where the pass began without inputs, its first required fetch restart also
+switches to the input-attachment subpass. This keeps the initial load, global
+barrier and reload, avoiding a second restart with no draws between them.
 The restart is left out where the draw before, in the same rendering instance,
 was itself a split draw that fetched all the colours this one fetches.
 The in-pass barrier orders the first piece just as it orders later pieces.
 The `reims-vgpu: passes over` line in the GPU host's log counts skipped
 restarts.
 
-After the first split, a 4 × 8 grid tracks the union of the scissors of
-intervening ordinary colour draws. A later split can skip the restart when
-it shares no grid cell with those draws. Their cells stay marked across
-disjoint splits. A possible overlap or an untracked draw requires a restart.
+After the first split, the runtime tracks the pixel bounds and a 4 × 8 grid
+of cells covered by intervening ordinary colour draws. A later split can
+skip the restart if its scissors fall outside those bounds or share no
+marked cell. The bounds separate adjacent controls inside one cell. The
+grid catches gaps between distant writes. Both are retained across disjoint
+splits. A possible overlap or an untracked draw requires a restart.
 The new split must also fetch only colours the preceding split fetched.
 Each piece still has its original in-pass barrier.
 
