@@ -35,7 +35,7 @@ jobs:
           go-version-file: tools/fwprep/go.mod
           cache-dependency-path: tools/fwprep/go.sum
 
-      - name: Extract v0.12.0 prebuilt macOS assets and Turnip driver
+      - name: Extract v0.12.0 prebuilt macOS assets, reims-vgpu, and Turnip driver
         run: |
           curl -fL -o /tmp/v012.apk "https://github.com/tiann/iDroid/releases/download/v0.12.0/iDroid-v0.12.0.apk"
           mkdir -p /tmp/v012
@@ -48,43 +48,26 @@ jobs:
           if [ -d /tmp/v012/assets/share ]; then
             cp -R /tmp/v012/assets/share build/guest-installer/share
           fi
+          cp /tmp/v012/lib/arm64-v8a/libreims_vgpu.so build/gpu/dist/lib/
+          cp /tmp/v012/lib/arm64-v8a/libreims_vgpu_compile.so build/gpu/dist/bin/reims-vgpu-compile
           for f in libidroid_vulkan.so libvulkan_freedreno.so libvulkan_panfrost.so libhook_impl.so libmain_hook.so libgsl_alloc_hook.so libfile_redirect_hook.so; do
             [ -f "/tmp/v012/lib/arm64-v8a/$f" ] && cp "/tmp/v012/lib/arm64-v8a/$f" build/gpu/driver/
           done
+          echo "prebuilt from iDroid v0.12.0" > build/gpu/dist/LICENSES.txt
           echo "prebuilt from iDroid v0.12.0" > build/gpu/driver/LICENSES.txt
           rm -rf /tmp/v012 /tmp/v012.apk
-
-      - name: Rust toolchain
-        run: |
-          if ! command -v rustup >/dev/null; then
-            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
-            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-          fi
-          export PATH="$HOME/.cargo/bin:$PATH"
-          scripts/gpu-sources.sh reims-vgpu metal2vulkan
-          python3 - <<'PY'
-          p = "work/src/metal2vulkan/crates/metal2vulkan-runtime/src/device.rs"
-          with open(p, "r") as f:
-              s = f.read()
-          old = "&& (arm_proprietary || driver == vk::DriverId::MESA_PANVK);"
-          new = "&& (arm_proprietary || matches!(driver, vk::DriverId::MESA_PANVK | vk::DriverId::MESA_TURNIP));"
-          assert s.count(old) == 1, f"expected 1 match for non_coherent_host_import gate, found {s.count(old)}"
-          with open(p, "w") as f:
-              f.write(s.replace(old, new, 1))
-          print("patched", p)
-          PY
-          TC=$(cat work/src/reims-vgpu/rust-toolchain.toml 2>/dev/null | sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' || true)
-          [ -n "$TC" ] || TC=stable
-          rustup toolchain install "$TC" --profile minimal --target aarch64-linux-android
-          rustup target add aarch64-linux-android --toolchain "$TC"
 
       - name: ikernel
         run: scripts/build.sh
 
-      - name: GPU lib and host (Turnip non-coherent import + IDROID_GPU_PIN_2P=1)
+      - name: GPU host (with IDROID_GPU_PIN_2P=1)
         run: |
-          export PATH="$HOME/.cargo/bin:$PATH"
-          scripts/build-gpu.sh lib host
+          scripts/gpu-sources.sh reims-vgpu
+          mkdir -p build/gpu/dist/include/kext
+          cp work/src/reims-vgpu/crates/reims-vgpu-c/include/reims_vgpu.h build/gpu/dist/include/
+          cp work/src/reims-vgpu/crates/reims-vgpu-graphics/include/*.h build/gpu/dist/include/
+          cp work/src/reims-vgpu/guest/kext/src/*.hpp build/gpu/dist/include/kext/
+          scripts/build-gpu.sh host
 
       - name: Build macOS-only APK
         run: |
