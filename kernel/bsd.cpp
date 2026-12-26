@@ -4749,10 +4749,28 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         threads::g_reg.tsd_offset = tsd_off;
         threads::g_reg.mach_thread_self_offset = mts_off;
         // An app's main thread draws its frames: the GPU's host gives it the frame's
-        // performance hint (gpu.h). Headless extensions (.appex/) also spawn with
-        // app proc type but do not own a foreground app window. Cold-launching
-        // foreground apps already registered in exec_image_impl before dyld ran.
-        if (app && !strstr(g_exe_path, ".appex/") && !proc::frame_thread_sent()) gpu::frame_thread();
+        // performance hint (gpu.h). Skip background extensions, XPC services, system
+        // helpers, and non-UI daemons (e.g. PrivateFrameworks *.app/ helpers, kbd,
+        // identityservicesd, trustd) from the capped guest ADPF session without altering
+        // main_qos. Cold-launching foreground apps already registered in exec_image_impl
+        // before dyld ran.
+        auto is_frame_hint_eligible = [](std::string_view path) -> bool {
+          const auto slash = path.rfind('/');
+          const auto name = slash == path.npos ? path : path.substr(slash + 1);
+          if (name == "SpringBoard" || name == "backboardd" || name == "FrontBoard" ||
+              name == "frontboard" || name == "frontboardd" || name == "runningboardd" ||
+              name == "WindowServer" || name == "hidd" || name == "audiomxd" ||
+              name.starts_with("com.apple.WebKit."))
+            return true;
+          if (name == "identityservicesd" || name == "trustd" || name == "kbd")
+            return false;
+          if (path.find(".appex/") != path.npos || path.find(".xpc/") != path.npos ||
+              path.starts_with("/usr/libexec/") || path.starts_with("/usr/sbin/") ||
+              path.starts_with("/System/Library/PrivateFrameworks/"))
+            return false;
+          return true;
+        };
+        if (app && !proc::frame_thread_sent() && is_frame_hint_eligible(g_exe_path)) gpu::frame_thread();
       }
       threads::registered();
       // FINEPRIO | BSDTHREADCTL | SETSELF | QOS_MAINTENANCE | DISPATCHFUNC | KEVENT |
