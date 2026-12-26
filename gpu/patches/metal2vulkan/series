@@ -94,3 +94,4 @@ Runtime-select-input-attachments-at-the-fetch-restar.patch
 Runtime-reuse-a-bounded-set-of-fetch-secondaries.patch
 Runtime-avoid-writing-unchanged-scratch-on-a-resumed.patch
 Runtime-skip-unused-memoryless-colours-across-restar.patch
+Runtime-order-framebuffer-fetches-in-drawing-subpass.patch

@@ -649,9 +649,11 @@ the copy-form reference from about 73,662 differing pixels to zero.
   On ARM's proprietary Mali driver every pipeline of an ordered own-inputs subpass takes the
   rasterization-order flag, so no later read needs a barrier after a draw that reads nothing
   ([in-place attachment reads](../docs/gpu/in-place-attachment-reads.md)).
-- On Qualcomm proprietary drivers, use two subpasses for single-sample passes with at least
-  one colour attachment. This avoids the Adreno FlexRender direct-mode and GMEM mismatch
-  that also affects `VK_KHR_dynamic_rendering_local_read`.
+- Where the driver needs separate input stores, a single-sample pass that
+  uses its own colour inputs keeps them in a final, input-only subpass.
+  This avoids the Adreno FlexRender direct-mode and GMEM mismatch that also
+  affects `VK_KHR_dynamic_rendering_local_read`. The drawing subpasses before
+  it can also order successive framebuffer fetches as described below.
 
 An uninterrupted pass with a stored or resolved output can omit the final
 write-back of cleared or `DontCare`-loaded `Memoryless` colour, depth, and
@@ -768,46 +770,56 @@ the full root-cause breakdown, standalone Vulkan reproducer table, compatibility
 invariants, and performance analysis.
 
 On devices without rasterization ordering, eligible single-sample draws that use
-`[[color(n)]]`, or whose extended-range blend is computed in the shader, restart
-the render pass once, then draw one instance at a time and, in a triangle list,
-one triangle at a time. An in-pass barrier lets in-place reads see earlier
-instances' and triangles' writes. Core Animation clears, fills and blits a path's
+`[[color(n)]]`, or whose extended-range blend is computed in the shader, start
+a new drawing subpass or restart the render pass, then draw
+one instance at a time and, in a triangle list, one triangle at a time.
+An in-pass barrier lets in-place reads see earlier instances' and triangles'
+writes. Core Animation clears, fills and blits a path's
 coverage with instanced strips that read it in place: drawn whole, their instances
 race, and the magnifying glass of a Liquid Glass search field vanishes from whole
 frames.
-Where the pass began without inputs, its first required fetch restart also
-switches to the input-attachment subpass. This keeps the initial load, global
-barrier and reload, avoiding a second restart with no draws between them.
-The restart is left out where the draw before, in the same rendering instance,
-was itself a split draw that fetched all the colours this one fetches.
-The in-pass barrier orders the first piece just as it orders later pieces.
-The `reims-vgpu: passes over` line in the GPU host's log counts skipped
-restarts.
 
-After the first split, the runtime tracks the pixel bounds and a 4 × 8 grid
-of cells covered by intervening ordinary colour draws. A later split can
-skip the restart if its scissors fall outside those bounds or share no
+Where the pass began without inputs, switching to the input-attachment form
+already supplies the first restart. The initial load, global barrier and
+reload suffice. Later splits that read only colours already fetched can
+continue in the same subpass. Each piece still orders its input reads
+after earlier writes. The `reims-vgpu: passes over` log counts skipped restarts.
+
+After a split, the runtime tracks the pixel bounds and a 4 × 8 grid of
+cells covered by intervening ordinary colour draws. A later split can
+stay in the subpass if its scissors fall outside those bounds or share no
 marked cell. The bounds separate adjacent controls inside one cell. The
-grid catches gaps between distant writes. Both are retained across disjoint
-splits. A possible overlap or an untracked draw requires a restart.
-The new split must also fetch only colours the preceding split fetched.
-Each piece still has its original in-pass barrier.
+grid catches gaps between distant writes. Both survive disjoint splits.
 
-An eligible fetch recorded whole, such as a single triangle, still restarts
-after an ordinary draw, even across a disjoint split. On the Adreno 750 the
-in-pass barrier alone does not always show it what that draw wrote.
+A possible overlap, an untracked draw or fetching an additional colour
+requires a fresh ordering boundary. A whole fetch, such as one triangle
+after an ordinary draw, needs the boundary even across a disjoint split.
+On Adreno 750 the in-pass barrier alone can leave an input stale. For
+example, Core Animation reads colour 0 to populate colour 1 and then reads
+both. Missing the second dependency hides the Back arrow in Settings.
 
-Both split and whole draws restart when they begin fetching another colour.
-For example, Core Animation fetches colour 0 to populate colour 1, then
-fetches both. On Adreno 750, the in-pass barrier alone can leave the first
-read of colour 1 stale, hiding the Back arrow in Settings.
+Single-sample colour passes with several targets and separate input stores
+can group up to twelve drawing subpasses before the final stores. This
+requires a deferred rendering with discardable memoryless scratch, no
+rasterization order or feedback loop, and no depth, stencil or resolves.
+A by-region dependency orders the previous subpass's attachment accesses at
+each pixel. The new subpass inherits the same framebuffer, without another
+store and load. Each later pipeline is created only on first use. The
+render area and written colours include all draws in the group.
 
-In the Settings transition on Adreno 750, a single pass can restart ten
-or more times. After GPU completion and a successful pool reset, a warm
-recorder that used a secondary for a restart keeps up to ten extra secondary
-command buffers. The limit follows the last recording's demand. Ordinary
-resolve passes retain the original limit of one per cached primary. The
-device-wide idle trim still counts the extras.
+A full group, a dependency beyond the pixel or failure to allocate the next
+secondary falls back to a rendering restart. Shader memory writes, indirect
+executions and texture buffer variants use the original subpass-zero
+pipelines. If an extra pipeline runs out of memory the encoder keeps earlier
+draws and restarts with its original pipeline. A failed secondary end
+invalidates the command buffer.
+
+In the Settings transition on Adreno 750 a pass can need ten or more of
+these boundaries. After GPU completion and a successful pool reset, a warm
+recorder that used a secondary for a restart or a later drawing subpass
+keeps up to ten extra secondary command buffers. The limit follows the last
+recording's demand. Ordinary resolve passes retain the original limit of
+one per cached primary. The device-wide idle trim still counts the extras.
 
 Draws with visibility results are excluded from both splitting and this restart
 workaround. A non-indexed draw whose vertex shader reads draw bases stays whole,
