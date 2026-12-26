@@ -677,18 +677,28 @@ every retained colour, one sample, and no resolve, depth or stencil attachment.
 The area expands to tile boundaries. A visible clear, late store change or
 interruption keeps full coverage of the clear.
 
+The decoder also checks the pipelines of every draw for accesses to
+discardable colours, including reads through a colour input with no write
+mask. Only a complete pass can prove a slot unused. A draw with an unknown
+pipeline, an indirect command buffer, tile dispatch or late resolve or store
+change rules that out. In single-sample colour passes with render pass
+objects, the runtime can then skip both the load and the store of a
+confirmed unused memoryless colour, including on every restart. It keeps
+the attachment and its format for pipeline compatibility. An ordinary
+untouched interval between two uses is insufficient for this optimisation.
+
 For the framebuffer-fetch restarts below, a single-sample colour pass with
 discardable memoryless scratch can also defer the resumed draws. The first
-rendering still stores the full clear. Each resume loads every attachment
-but limits its render area to the tile-aligned bounds of the scissors actually
-recorded since that restart. This is safe even at an intermediate store,
-since a resume has no clears or resolves and the preceding rendering
-preserved the pixels outside those scissors. An intermediate rendering
-that writes no components of a scratch colour can keep its contents with
-`LOAD` and `STORE_OP_NONE`. Otherwise it stores them for subsequent readers.
-Only the last rendering may discard the scratch. A late store request
-keeps it, and a failed secondary allocation falls back to a full inline
-load and store.
+rendering still stores the full clear of each live colour. Each resume
+loads those colours but limits its render area to the tile-aligned bounds
+of the scissors actually recorded since that restart. This is safe even
+at an intermediate store, since a resume has no clears or resolves and
+the preceding rendering preserved the pixels outside those scissors.
+An intermediate rendering that writes no components of a live scratch
+colour can keep its contents with `LOAD` and `STORE_OP_NONE`. Otherwise
+it stores them for subsequent readers. Only the last rendering may discard
+live scratch. A late store request keeps it, and a failed secondary
+allocation falls back to a full inline load and store.
 
 For ARM Mali drivers that report `VK_EXT_robustness2::nullDescriptor` (tested on
 Mali-G715 `v1.r54p3` / Pixel 9a and Mali-G2 Ultra NX `v1.r56p0` / MT6995),
