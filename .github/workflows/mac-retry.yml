@@ -24,7 +24,7 @@ jobs:
     # A pull request's branch may be called main as well.
     if: >-
       github.event_name != 'workflow_run'
-      || (github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'failure')
+      || ((github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'workflow_dispatch') && github.event.workflow_run.conclusion == 'failure')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -37,8 +37,8 @@ jobs:
         run: |
           api="repos/$GITHUB_REPOSITORY"
           for workflow in apk.yml test.yml; do
-            newest=$(gh api "$api/actions/workflows/$workflow/runs?branch=main&event=push&per_page=1" \
-              --jq '.workflow_runs[] | "\(.id) \(.run_attempt) \(.conclusion)"')
+            newest=$(gh api "$api/actions/workflows/$workflow/runs?branch=main&per_page=5" \
+              --jq '[.workflow_runs[] | select(.event == "push" or .event == "workflow_dispatch")][0] | "\(.id) \(.run_attempt) \(.conclusion)"')
             read -r run attempt conclusion <<< "$newest"
             echo "$workflow: run $run, attempt $attempt: $conclusion"
             [ "$conclusion" = failure ] && [ "$attempt" -lt "$MAX_ATTEMPTS" ] || continue
