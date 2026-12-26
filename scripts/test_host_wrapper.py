@@ -82,6 +82,7 @@ EXPECTED_HOST_ORDER = [
     "keventservicetest",
     "vulkanadapttest",
     "vulkanshimtest",
+    "glassperftest",
     "gpuperftest",
     "memwarmtest",
     "readaheadtest",
