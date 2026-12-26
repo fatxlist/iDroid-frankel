@@ -683,9 +683,12 @@ rendering still stores the full clear. Each resume loads every attachment
 but limits its render area to the tile-aligned bounds of the scissors actually
 recorded since that restart. This is safe even at an intermediate store,
 since a resume has no clears or resolves and the preceding rendering
-preserved the pixels outside those scissors. Only the last rendering may
-discard the scratch. A late store request keeps it, and a failed secondary
-allocation falls back to a full inline load and store.
+preserved the pixels outside those scissors. An intermediate rendering
+that writes no components of a scratch colour can keep its contents with
+`LOAD` and `STORE_OP_NONE`. Otherwise it stores them for subsequent readers.
+Only the last rendering may discard the scratch. A late store request
+keeps it, and a failed secondary allocation falls back to a full inline
+load and store.
 
 For ARM Mali drivers that report `VK_EXT_robustness2::nullDescriptor` (tested on
 Mali-G715 `v1.r54p3` / Pixel 9a and Mali-G2 Ultra NX `v1.r56p0` / MT6995),
