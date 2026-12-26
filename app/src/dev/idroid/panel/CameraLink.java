@@ -256,18 +256,40 @@ final class CameraLink implements Closeable {
         }
     }
 
+    private static final int ACCEPT_RETRIES = 3;
+    private static final long ACCEPT_RETRY_MS = 100;
+
     private void serve(LocalSocket socket, LocalServerSocket server) {
+        int failures = 0;
         try {
             while (!closed) {
-                LocalSocket peer = server.accept();
+                LocalSocket peer;
+                try {
+                    peer = server.accept();
+                    failures = 0;
+                } catch (IOException e) {
+                    if (closed) break;
+                    if (++failures > ACCEPT_RETRIES) {
+                        Log.w("iDroidCamera", "Capture listener closed", e);
+                        break;
+                    }
+                    Log.w("iDroidCamera", "Capture accept failed, retrying", e);
+                    synchronized (this) {
+                        if (closed) break;
+                        try { wait(ACCEPT_RETRY_MS); }
+                        catch (InterruptedException ie) {
+                            Thread.currentThread().interrupt();
+                            break;
+                        }
+                    }
+                    continue;
+                }
                 if (closed) {
                     try { peer.close(); } catch (IOException ignored) {}
                     break;
                 }
                 new Thread(() -> handleClient(peer), "camera-peer").start();
             }
-        } catch (IOException e) {
-            if (!closed) Log.w("iDroidCamera", "Capture listener closed", e);
         } finally {
             synchronized (this) {
                 if (bound == socket) bound = null;
@@ -1890,6 +1912,7 @@ final class CameraLink implements Closeable {
             for (LocalSocket zoomPeer : zoomPeers) disconnect(zoomPeer);
             shutdown(bound);  // wake accept(); the listener thread owns the descriptors
             bound = null;
+            notifyAll();
         }
         if (peer != null) disconnect(peer.socket);
         CameraManager manager = activity.getSystemService(CameraManager.class);

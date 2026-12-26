@@ -276,6 +276,8 @@ STUBS = {
     "android.net.LocalServerSocket": """
         public static volatile java.io.IOException failConstruct;
         public static volatile java.io.IOException spontaneousAcceptError;
+        public static volatile int transientAcceptErrors;
+        public static volatile LocalSocket queuedPeer;
         public static final java.util.Map<java.io.FileDescriptor, LocalServerSocket> byFd =
                 new java.util.concurrent.ConcurrentHashMap<>();
         public static volatile LocalServerSocket lastCreated;
@@ -307,6 +309,15 @@ STUBS = {
             LocalSocket sock = android.system.Os.socketFor(fd);
             if (sock != null) sock.ownerAcceptThread = acceptThread;
             inAccept.countDown();
+            if (transientAcceptErrors > 0) {
+                --transientAcceptErrors;
+                throw new java.io.IOException("transient EMFILE");
+            }
+            LocalSocket nextPeer = queuedPeer;
+            if (nextPeer != null) {
+                queuedPeer = null;
+                return nextPeer;
+            }
             if (spontaneousAcceptError != null) throw spontaneousAcceptError;
             synchronized (this) {
                 while (!woken) {
@@ -554,6 +565,8 @@ public class CameraLinkLifecycleTest {
         LocalSocket.lastCreated = null;
         LocalServerSocket.failConstruct = null;
         LocalServerSocket.spontaneousAcceptError = null;
+        LocalServerSocket.transientAcceptErrors = 0;
+        LocalServerSocket.queuedPeer = null;
         LocalServerSocket.lastCreated = null;
         LocalServerSocket.byFd.clear();
         Os.sockets.clear();
@@ -629,26 +642,46 @@ public class CameraLinkLifecycleTest {
         newSrv.acceptThread.join(2000);
         check(!newSrv.acceptThread.isAlive(), "newLink thread exited");
 
-        // 3. Spontaneous accept() IOException exits serve() immediately (no spin loop),
-        //    clears bound before closing, and later close() does not shutdown the closed fd.
+        // 3a. One-shot transient accept() IOException retries after a bounded delay and
+        //     continues accepting subsequent guest connections without spinning or closing.
+        resetStubs();
+        Activity a3a = new Activity();
+        LocalSocket recoveredPeer = new LocalSocket();
+        LocalServerSocket.transientAcceptErrors = 1;
+        LocalServerSocket.queuedPeer = recoveredPeer;
+        CameraLink link3a = new CameraLink(a3a);
+        LocalSocket sock3a = LocalSocket.lastCreated;
+        LocalServerSocket srv3a = LocalServerSocket.lastCreated;
+        check(recoveredPeer.closedLatch.await(2, TimeUnit.SECONDS),
+                "listener recovered after one-shot accept error and handled next peer");
+        check(srv3a.acceptCalls >= 2 && srv3a.closeCount == 0 && sock3a.closeCount == 0,
+                "listener stayed open after recovering from transient accept error");
+        link3a.close();
+        check(srv3a.closedLatch.await(2, TimeUnit.SECONDS), "recovered srv3a closed on close()");
+        check(sock3a.closedLatch.await(2, TimeUnit.SECONDS), "recovered sock3a closed on close()");
+        srv3a.acceptThread.join(2000);
+        check(!srv3a.acceptThread.isAlive(), "recovered listener thread exited on close()");
+
+        // 3b. Persistent accept() IOException stops after bounded retries (no spin loop),
+        //     clears bound before closing, and later close() does not shutdown the closed fd.
         resetStubs();
         Activity a3 = new Activity();
-        LocalServerSocket.spontaneousAcceptError = new IOException("spontaneous listener failure");
+        LocalServerSocket.spontaneousAcceptError = new IOException("persistent listener failure");
         CameraLink link3 = new CameraLink(a3);
         LocalSocket sock3 = LocalSocket.lastCreated;
         LocalServerSocket srv3 = LocalServerSocket.lastCreated;
-        check(srv3.closedLatch.await(2, TimeUnit.SECONDS), "spontaneous error closed srv3");
-        check(sock3.closedLatch.await(2, TimeUnit.SECONDS), "spontaneous error closed sock3");
+        check(srv3.closedLatch.await(2, TimeUnit.SECONDS), "persistent error closed srv3");
+        check(sock3.closedLatch.await(2, TimeUnit.SECONDS), "persistent error closed sock3");
         srv3.acceptThread.join(2000);
         check(!srv3.acceptThread.isAlive(), "camera-link thread exited without spinning");
-        check(srv3.acceptCalls == 1, "accept() called once before exiting, got " + srv3.acceptCalls);
-        check(srv3.closeCount == 1 && sock3.closeCount == 1, "both sockets closed once on spontaneous exit");
+        check(srv3.acceptCalls == 4, "accept() stopped after 1 + 3 bounded retries, got " + srv3.acceptCalls);
+        check(srv3.closeCount == 1 && sock3.closeCount == 1, "both sockets closed once on persistent exit");
         check(!srv3.closedOutsideAcceptThread && !sock3.closedOutsideAcceptThread,
-                "spontaneous exit closed sockets on accept thread");
+                "persistent exit closed sockets on accept thread");
 
         link3.close();
         check(Os.shutdownCount.get() == 0 && !Os.shutdownOnClosedFd,
-                "close() after spontaneous exit must not call Os.shutdown on closed fd");
+                "close() after persistent exit must not call Os.shutdown on closed fd");
 
         // 4a. Constructor failure during bind() closes socket without leaking threads.
         resetStubs();
