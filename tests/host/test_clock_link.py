@@ -92,7 +92,7 @@ public class ClockLinkStopTest {
         ClockLink link2 = new ClockLink(new Context(), "clock.sock") {
             @Override void sync(HostSocket p, HostSocket w) throws InterruptedException {
                 inSync.countDown();
-                releaseSync.await(2, TimeUnit.SECONDS);
+                releaseSync.await();
             }
         };
         Thread t2 = new Thread(link2, "clock-link-2");
