@@ -219,9 +219,7 @@ final class AndroidFolder {
         JSONObject item = new JSONObject().put("name", "Android").put("folder", true);
         for (int i = 0; i < path.length(); i++) {
             String child = path.getString(i);
-            JSONArray found = children(resolver, tree, id, child);
-            if (found.length() == 0) throw new FileNotFoundException();
-            item = found.getJSONObject(0);
+            item = children(resolver, tree, id, child).getJSONObject(0);
             id = child;
         }
         JSONObject result = new JSONObject().put("item", item);

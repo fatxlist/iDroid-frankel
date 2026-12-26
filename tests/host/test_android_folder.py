@@ -65,12 +65,14 @@ STUBS = {
         public static volatile java.util.List<android.content.UriPermission> grants =
                 new java.util.ArrayList<>();
         public static volatile boolean openInputStreamCalled;
+        public static volatile boolean queryCalled;
         public java.util.List<android.content.UriPermission> getPersistedUriPermissions() {
             return grants;
         }
         public void takePersistableUriPermission(android.net.Uri u, int f) {}
         public void releasePersistableUriPermission(android.net.Uri u, int f) {}
         public android.database.Cursor query(android.net.Uri u, String[] proj, String s, String[] a, String o) {
+            queryCalled = true;
             return new android.database.Cursor();
         }
         public java.io.InputStream openInputStream(android.net.Uri u) throws java.io.FileNotFoundException {
@@ -139,7 +141,9 @@ STUBS = {
         public java.io.FileDescriptor getFileDescriptor() { return fd; }
         public Credentials getPeerCredentials() throws java.io.IOException { return new Credentials(peerUid); }
         public void setSoTimeout(int ms) throws java.io.IOException {}
+        public volatile boolean inputStreamCalled;
         public java.io.InputStream getInputStream() throws java.io.IOException {
+            inputStreamCalled = true;
             return new java.io.ByteArrayInputStream(inputBytes);
         }
         public java.io.OutputStream getOutputStream() throws java.io.IOException {
@@ -330,12 +334,14 @@ public class AndroidFolderLifecycleTest {
         check(srv != null && bound != null, "listener started");
         check(srv.inAccept.await(2, TimeUnit.SECONDS), "listener entered accept()");
 
-        // 1. Foreign UID peer is rejected without reading or replying.
+        // 1. Foreign UID peer is rejected before reading the request or querying the provider.
         LocalSocket foreign = new LocalSocket();
         foreign.peerUid = 2000;
         foreign.inputBytes = frameRequest("{\\"op\\":\\"get\\",\\"path\\":[\\"missing-doc\\"]}");
         LocalServerSocket.peers.offer(foreign);
         check(foreign.closedLatch.await(2, TimeUnit.SECONDS), "foreign peer closed");
+        check(!foreign.inputStreamCalled, "foreign peer input stream was not read");
+        check(!ContentResolver.queryCalled, "foreign peer did not query ContentResolver");
         check(foreign.output.size() == 0, "foreign peer received no response");
         check(!ContentResolver.openInputStreamCalled, "foreign peer did not open stream");
 
