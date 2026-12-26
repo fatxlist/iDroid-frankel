@@ -1,0 +1,297 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fatxlist <fatxlist@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 23:32:33 +0400
+Subject: [PATCH] Runtime: restore linear filter feature and v1 DRM modifier
+ query on PowerVR 6967606
+
+---
+ crates/metal2vulkan-runtime/src/device.rs     | 28 +++++++
+ .../metal2vulkan-runtime/src/driver_bugs.rs   | 10 +++
+ crates/metal2vulkan-runtime/src/floor.rs      |  5 ++
+ crates/metal2vulkan-runtime/src/surface.rs    | 75 +++++++++++++++++--
+ .../src/tests/driver_bugs.rs                  | 39 ++++++++++
+ 5 files changed, 152 insertions(+), 5 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 73d74779a6edfda4f47e799be85a475594eceba8..29cb3a63d1bd63df74e9a6f356b330237bdbdd35 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -375,6 +375,9 @@ pub(crate) struct Core {
+     /// End and reopen rendering instead of emitting an in-pass `vkCmdPipelineBarrier2`
+     /// (`DriverBug::MidRenderPassBarrier`, PowerVR `#3647`).
+     pub(crate) avoid_in_pass_barriers: bool,
++    /// Restore `SAMPLED_IMAGE_FILTER_LINEAR` on linear tiling and `DRM_FORMAT_MOD_LINEAR`
++    /// features when optimal tiling supports it (`DriverBug::LinearFilterFeature`).
++    pub(crate) linear_filter_feature: bool,
+     /// The driver-bug row `floor::DriverBug::LinearPlanePitch` applies to the device's driver
+     /// (`floor::Capabilities::driver_bugs`): a texture over a dma-buf whose explicit
+     /// `DRM_FORMAT_MOD_LINEAR` plane's pitch the driver misreads is the counted copy
+@@ -1564,6 +1567,8 @@ impl Device {
+             pipeline_libraries: capabilities.pipeline_libraries,
+             avoid_in_pass_barriers: (capabilities.driver_bugs)
+                 .contains(&DriverBug::MidRenderPassBarrier),
++            linear_filter_feature: (capabilities.driver_bugs)
++                .contains(&DriverBug::LinearFilterFeature),
+             linear_plane_pitch: (capabilities.driver_bugs).contains(&DriverBug::LinearPlanePitch),
+             multisample_stencil_copy: (capabilities.driver_bugs)
+                 .contains(&DriverBug::MultisampleStencilCopy),
+@@ -2925,6 +2930,7 @@ impl Core {
+             lock(&self.format_features_cache).insert(format, features);
+             features
+         });
++        let linear = with_linear_filter(linear, optimal, self.linear_filter_feature);
+         // The device tests' stand-in for a device whose linear tiling of the 32-bit integer
+         // formats lacks the image atomic (`linear_atomics_dropped`).
+         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+@@ -2961,6 +2967,28 @@ impl Core {
+         };
+         (three.linear_tiling_features, three.optimal_tiling_features)
+     }
++}
++
++/// Restores `SAMPLED_IMAGE_FILTER_LINEAR` on linear tiling features when the
++/// `DriverBug::LinearFilterFeature` row applies, the linear tiling supports sampling, and
++/// the format's optimal tiling supports linear filtering.
++pub(crate) fn with_linear_filter(
++    features: vk::FormatFeatureFlags2,
++    optimal: vk::FormatFeatureFlags2,
++    restore: bool,
++) -> vk::FormatFeatureFlags2 {
++    type F = vk::FormatFeatureFlags2;
++    if restore
++        && features.contains(F::SAMPLED_IMAGE)
++        && optimal.contains(F::SAMPLED_IMAGE_FILTER_LINEAR)
++    {
++        features | F::SAMPLED_IMAGE_FILTER_LINEAR
++    } else {
++        features
++    }
++}
++
++impl Core {
+ 
+     pub(crate) fn memory_type(&self, class: MemoryClass) -> u32 {
+         match class {
+diff --git a/crates/metal2vulkan-runtime/src/driver_bugs.rs b/crates/metal2vulkan-runtime/src/driver_bugs.rs
+index c5adfb4e03a0ff3d89ab02a87369cac91b43a282..12b30a59334639d2683f2e4a488714f1c88073a1 100644
+--- a/crates/metal2vulkan-runtime/src/driver_bugs.rs
++++ b/crates/metal2vulkan-runtime/src/driver_bugs.rs
+@@ -99,6 +99,16 @@ const ROWS: &[Row] = rows! {
+         versions: 0..,
+         repro: "https://github.com/tiann/iDroid/issues/3647",
+     },
++    // PowerVR DXT 26.1@6967606 omits VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT
++    // from linearTilingFeatures and DRM_FORMAT_MOD_LINEAR despite supporting hardware
++    // bilinear filtering on linear images. Only this build verified.
++    DriverBug {
++        bug: DriverBug::LinearFilterFeature,
++        driver: vk::DriverId::IMAGINATION_PROPRIETARY,
++        versions: 0x006a_5136..0x006a_5137,
++        repro: "https://github.com/fatxlist/iFrankel/blob/main/docs/baseline.md",
++        dies: "linear_filter_feature_bug_range",
++    },
+     // AMD's open-source driver (AMDVLK): a `VkPipeline` linked from graphics pipeline libraries
+     // writes the colour of the fragments its fragment shader demoted where the shader needs the
+     // quad (a derivative, an interpolation at an offset) and a neighbour in the quad lives, and a
+diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
+index aec59329c3518b58064fcbe0f6bb50b9e0b93d8c..6d97ff4e9f0a49bc5976da00055fe8f400bb7ff4 100644
+--- a/crates/metal2vulkan-runtime/src/floor.rs
++++ b/crates/metal2vulkan-runtime/src/floor.rs
+@@ -1483,6 +1483,11 @@ pub enum DriverBug {
+     /// (tiann/iDroid#3647). End and resume the rendering with an out-of-pass memory barrier
+     /// instead of emitting an in-pass barrier.
+     MidRenderPassBarrier,
++    /// PowerVR 26.1@6967606 omits `VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT` from
++    /// `linearTilingFeatures` and `DRM_FORMAT_MOD_LINEAR` even though hardware linear filtering
++    /// works. Restore the bit when the linear tiling has `SAMPLED_IMAGE` and optimal tiling has
++    /// `SAMPLED_IMAGE_FILTER_LINEAR`.
++    LinearFilterFeature,
+ }
+ 
+ /// No Metal counterpart: one item of the floor that a device lacks.
+diff --git a/crates/metal2vulkan-runtime/src/surface.rs b/crates/metal2vulkan-runtime/src/surface.rs
+index a14d010b5080adc64f5dfb687b523ab8a10003b3..c4aa05b50433a5c8b0b912cbfb0c152d35cd3a0a 100644
+--- a/crates/metal2vulkan-runtime/src/surface.rs
++++ b/crates/metal2vulkan-runtime/src/surface.rs
+@@ -399,6 +399,9 @@ struct Query<'a> {
+     handle: ExportHandle,
+     /// The device enabled `linearColorAttachment` (`Core::linear_attachments`).
+     linear_attachments: bool,
++    /// Restore `SAMPLED_IMAGE_FILTER_LINEAR` on linear and `DRM_FORMAT_MOD_LINEAR` features
++    /// when optimal tiling supports it (`Core::linear_filter_feature`).
++    linear_filter_feature: bool,
+ }
+ 
+ impl Query<'_> {
+@@ -409,6 +412,7 @@ impl Query<'_> {
+             physical: core.physical,
+             handle,
+             linear_attachments: core.linear_attachments,
++            linear_filter_feature: core.linear_filter_feature,
+         }
+     }
+ 
+@@ -499,16 +503,23 @@ impl Query<'_> {
+             )
+         };
+         let (linear, optimal) = (three.linear_tiling_features, three.optimal_tiling_features);
++        let linear =
++            crate::device::with_linear_filter(linear, optimal, self.linear_filter_feature);
+         let modifier = (self.modifiers(format).iter())
+             .find(|entry| entry.drm_format_modifier == MOD_LINEAR)
+             .map_or(vk::FormatFeatureFlags2::empty(), |entry| {
+-                entry.drm_format_modifier_tiling_features
++                crate::device::with_linear_filter(
++                    entry.drm_format_modifier_tiling_features,
++                    optimal,
++                    self.linear_filter_feature,
++                )
+             });
+         (TilingFeatures { linear, modifier }, optimal)
+     }
+ 
+     /// The DRM format modifiers the device lists for `format`, each with its memory planes and
+-    /// its tiling features (`VkDrmFormatModifierPropertiesList2EXT`); none for an opaque handle.
++    /// its tiling features (`VkDrmFormatModifierPropertiesList2EXT`, falling back to
++    /// `VkDrmFormatModifierPropertiesListEXT` when v2 reports none); none for an opaque handle.
+     fn modifiers(&self, format: vk::Format) -> Vec<vk::DrmFormatModifierProperties2EXT> {
+         if self.handle != ExportHandle::DmaBuf {
+             return Vec::new();
+@@ -541,7 +552,48 @@ impl Query<'_> {
+         };
+         let written = list.drm_format_modifier_count as usize;
+         entries.truncate(written);
+-        entries
++        if !entries.is_empty() {
++            return entries;
++        }
++        // Some drivers (e.g. PowerVR 26.1@6967606) return count=0 for List2EXT while populating v1.
++        let mut list1 = vk::DrmFormatModifierPropertiesListEXT::default();
++        let mut properties = vk::FormatProperties2::default().push_next(&mut list1);
++        // SAFETY: as above; `VK_EXT_image_drm_format_modifier` defines ListEXT.
++        unsafe {
++            (self.instance).get_physical_device_format_properties2(
++                self.physical,
++                format,
++                &mut properties,
++            )
++        };
++        let mut entries1 = vec![
++            vk::DrmFormatModifierPropertiesEXT::default();
++            list1.drm_format_modifier_count as usize
++        ];
++        let mut list1 = vk::DrmFormatModifierPropertiesListEXT::default()
++            .drm_format_modifier_properties(&mut entries1);
++        let mut properties = vk::FormatProperties2::default().push_next(&mut list1);
++        // SAFETY: as above; `entries1` holds the count the device answered.
++        unsafe {
++            (self.instance).get_physical_device_format_properties2(
++                self.physical,
++                format,
++                &mut properties,
++            )
++        };
++        let written1 = list1.drm_format_modifier_count as usize;
++        entries1.truncate(written1);
++        entries1
++            .into_iter()
++            .map(|e| vk::DrmFormatModifierProperties2EXT {
++                drm_format_modifier: e.drm_format_modifier,
++                drm_format_modifier_plane_count: e.drm_format_modifier_plane_count,
++                drm_format_modifier_tiling_features: vk::FormatFeatureFlags2::from_raw(u64::from(
++                    e.drm_format_modifier_tiling_features.as_raw(),
++                )),
++                ..Default::default()
++            })
++            .collect()
+     }
+ 
+     /// The plane's image in place; `Err` with the copy form's reason.
+@@ -651,7 +703,14 @@ impl Query<'_> {
+             let Some(entry) = listed.iter().find(|e| e.drm_format_modifier == modifier) else {
+                 continue;
+             };
+-            let own = entry.drm_format_modifier_tiling_features;
++            let own = match modifier == MOD_LINEAR {
++                true => crate::device::with_linear_filter(
++                    entry.drm_format_modifier_tiling_features,
++                    optimal,
++                    self.linear_filter_feature,
++                ),
++                false => entry.drm_format_modifier_tiling_features,
++            };
+             let attachments = self.linear_attachments;
+             let usage = held_usage(plan.format, wanted, own, optimal, tiling, attachments);
+             let offered = usage_bits(usage)
+@@ -732,7 +791,13 @@ pub(crate) fn mod_linear_features(
+     (query.modifiers(format).into_iter())
+         .find(|entry| entry.drm_format_modifier == MOD_LINEAR)
+         .filter(|entry| entry.drm_format_modifier_plane_count == 1)
+-        .map(|entry| entry.drm_format_modifier_tiling_features)
++        .map(|entry| {
++            crate::device::with_linear_filter(
++                entry.drm_format_modifier_tiling_features,
++                core.format_features(format).1,
++                core.linear_filter_feature,
++            )
++        })
+ }
+ 
+ /// A format's features in the two tilings a plane's image in place takes ([`InPlaceTiling`]): its
+diff --git a/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs b/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
+index 4019318de1e9cace005e7c89c09609e43b36ed8f..950c18b3e1bcad1ac4e4ef7b7bcd6f115abd394b 100644
+--- a/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
++++ b/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
+@@ -38,6 +38,44 @@ fn multisample_tile_read_bug_range() {
+     ));
+ }
+ 
++#[test]
++fn linear_filter_feature_bug_range() {
++    let driver = vk::DriverId::IMAGINATION_PROPRIETARY;
++    let affected =
++        |id, version| applying_to(id, version, b"").contains(&DriverBug::LinearFilterFeature);
++    assert!(!affected(driver, 0x006a_5135));
++    assert!(affected(driver, 0x006a_5136));
++    assert!(!affected(driver, 0x006a_5137));
++    assert!(!affected(
++        vk::DriverId::IMAGINATION_OPEN_SOURCE_MESA,
++        0x006a_5136
++    ));
++}
++
++#[test]
++fn linear_filter_feature_restores_only_filterable_sampled_formats() {
++    use crate::device::with_linear_filter;
++    type F = vk::FormatFeatureFlags2;
++    let sampled = F::SAMPLED_IMAGE;
++    let filter = F::SAMPLED_IMAGE_FILTER_LINEAR;
++    assert_eq!(
++        with_linear_filter(sampled, sampled | filter, false).as_raw(),
++        sampled.as_raw()
++    );
++    assert_eq!(
++        with_linear_filter(sampled, sampled | filter, true).as_raw(),
++        (sampled | filter).as_raw()
++    );
++    assert_eq!(
++        with_linear_filter(sampled, sampled, true).as_raw(),
++        sampled.as_raw()
++    );
++    assert_eq!(
++        with_linear_filter(F::TRANSFER_SRC, sampled | filter, true).as_raw(),
++        F::TRANSFER_SRC.as_raw()
++    );
++}
++
+ /// Verified-clean ARM Mali r49p1 DDK `driverInfo` builds captured on MediaTek MT6991
+ /// (Mali-G925 MC11) and MediaTek MT6899 (Mali-G720 MC7).
+ const MALI_R49P1_03BET0_VERIFIED: &[&[u8]] = &[
+@@ -112,6 +150,7 @@ fn rows_of(driver: vk::DriverId, version: u32) -> &'static [DriverBug] {
+             DriverBug::MultisampleTileRead,
+             DriverBug::SecondaryInDynamicRendering,
+             DriverBug::MidRenderPassBarrier,
++            DriverBug::LinearFilterFeature,
+         ],
+         vk::DriverId::IMAGINATION_PROPRIETARY => &[
+             DriverBug::MidRenderPassBarrier,
