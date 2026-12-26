@@ -2803,6 +2803,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       if ((e = d::app_bundle_denies(hp, proc::cred().euid, proc::cred().egid, true))) { *out = Sys::fail(e); return true; }
       ILOG(kLoad, "rmdir %s by pid %d", hp, proc::self_pid());
       *out = holds_fold_mount(hp) ? Sys::fail(d::EBUSY_) : host(rmdir(hp));
+      if (!out->err) path::maybe_invalidate_sys_cache_host(hp);
       return true;
     case B_unlink: case B_unlinkat: {
       bool isat = n == B_unlinkat;
@@ -2818,6 +2819,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       if (rmd) ILOG(kLoad, "rmdir %s by pid %d", hp, proc::self_pid());
       if (holds_fold_mount(hp)) { *out = Sys::fail(d::EBUSY_); return true; }
       *out = rmd ? host(rmdir(hp)) : unlink_file(hp);
+      if (!out->err) path::maybe_invalidate_sys_cache_host(hp);
       // A directory is not unlinked: XNU says EPERM of it, where Linux says EISDIR.
       if (!rmd && out->err == d::EISDIR_) *out = Sys::fail(d::EPERM_);
       return true;
@@ -2846,6 +2848,10 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       unsigned lf = (fl & 0x2 ? 2u : 0u) | (fl & 0x4 ? 1u : 0u);
       if (fl & ~(0x6u | 0x10u)) ILOG(kMissing, "renameatx_np flags %#x", fl);
       *out = rename_files(hp, hp2, lf);
+      if (!out->err) {
+        path::maybe_invalidate_sys_cache_host(hp);
+        path::maybe_invalidate_sys_cache_host(hp2);
+      }
       return true;
     }
     case B_symlink: case B_symlinkat: {
@@ -2857,6 +2863,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       VolumePlaces places(hp);
       if (d::is_read_only_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
       *out = host(symlink(gpath, hp));
+      if (!out->err) path::maybe_invalidate_sys_cache_host(hp);
       return true;
     }
     case B_link: case B_linkat: {
@@ -2889,6 +2896,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         e = path::link_fallback(hp, hp2, errno);
         *out = e ? Sys::fail(d::err(e)) : Sys::ok();
       }
+      if (!out->err) path::maybe_invalidate_sys_cache_host(hp2);
       return true;
     }
     case B_chmod_extended: {
