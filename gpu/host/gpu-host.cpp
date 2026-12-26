@@ -633,6 +633,7 @@ class Host {
       gpulink::Reply rp = {};
       struct_out.clear();
       int pass_fd = -1;
+      bool pass_fd_owned = false;
       switch (rq.op) {
         case gpulink::kHello: {
           Record r = {};
@@ -880,7 +881,8 @@ class Host {
             break;
           }
           rp.scalars_out = rq.scalars_out;
-          rp.result = call(*client, fd, peer.get(), rq, packet.data() + sizeof rq, rp, struct_out, &pass_fd);
+          rp.result = call(*client, fd, peer.get(), rq, packet.data() + sizeof rq, rp, struct_out,
+                           &pass_fd, &pass_fd_owned);
           if (rp.result != kIOReturnSuccess)
             VERBOSE("client %llu: op %u selector %#x -> %#x", (unsigned long long)client->id, rq.op,
                     rq.selector, rp.result);
@@ -889,7 +891,9 @@ class Host {
           rp.result = kIOReturnUnsupported;
       }
       rp.struct_out_size = static_cast<uint32_t>(struct_out.size());
-      if (!send_packet(fd, rp, struct_out, pass_fd)) break;
+      const bool sent = send_packet(fd, rp, struct_out, pass_fd);
+      if (pass_fd_owned && pass_fd >= 0) close(pass_fd);
+      if (!sent) break;
     }
     if (peer) {
       {
@@ -1737,6 +1741,7 @@ class Host {
         reclaiming_ += static_cast<uint32_t>(blocks.size());
       }
       for (const auto& [offset, bytes] : blocks) {
+        release_dmabuf(offset);
         zero_block(offset, bytes);
         {
           std::lock_guard<std::mutex> reclaim(blocks_lock_);
@@ -1944,28 +1949,34 @@ class Host {
     if (madvise(at, bytes, MADV_REMOVE) != 0) memset(at, 0, bytes);
   }
 
+  void release_dmabuf(uint64_t offset) {
+    int dmabuf_fd = -1;
+    uint64_t blk_bytes = 0;
+    {
+      std::lock_guard<std::mutex> hold(lock_);
+      auto it = dmabuf_blocks_.find(offset);
+      if (it != dmabuf_blocks_.end()) {
+        dmabuf_fd = it->second.fd;
+        blk_bytes = it->second.bytes;
+        dmabuf_bytes_ = dmabuf_bytes_ >= blk_bytes ? dmabuf_bytes_ - blk_bytes : 0;
+        dmabuf_blocks_.erase(it);
+      }
+    }
+    if (dmabuf_fd >= 0) {
+      rvg_unregister_dmabuf(const_cast<uint8_t*>(region_) + offset, blk_bytes);
+      mmap(const_cast<uint8_t*>(region_) + offset, blk_bytes, PROT_READ | PROT_WRITE,
+           MAP_SHARED | MAP_FIXED, region_fd_, static_cast<off_t>(offset));
+      close(dmabuf_fd);
+    }
+  }
+
   // Zeroes detached pages off blocks_lock_, then returns the range to free_ and wakes waiters.
   void reclaim_block(uint64_t offset, uint64_t bytes) {
     {
       std::lock_guard<std::mutex> hold(blocks_lock_);
       ++reclaiming_;
     }
-    int dmabuf_fd = -1;
-    {
-      std::lock_guard<std::mutex> hold(lock_);
-      auto it = dmabuf_blocks_.find(offset);
-      if (it != dmabuf_blocks_.end()) {
-        dmabuf_fd = it->second.fd;
-        dmabuf_bytes_ = dmabuf_bytes_ >= it->second.bytes ? dmabuf_bytes_ - it->second.bytes : 0;
-        dmabuf_blocks_.erase(it);
-      }
-    }
-    if (dmabuf_fd >= 0) {
-      rvg_unregister_dmabuf(const_cast<uint8_t*>(region_) + offset, bytes);
-      mmap(const_cast<uint8_t*>(region_) + offset, bytes, PROT_READ | PROT_WRITE,
-           MAP_SHARED | MAP_FIXED, region_fd_, static_cast<off_t>(offset));
-      close(dmabuf_fd);
-    }
+    release_dmabuf(offset);
     zero_block(offset, bytes);
     {
       std::lock_guard<std::mutex> hold(blocks_lock_);
@@ -2022,14 +2033,14 @@ class Host {
 
   int32_t call(Client& c, int fd, const PeerWatcher::Watch* peer, const gpulink::Request& rq,
                const uint8_t* struct_in, gpulink::Reply& rp, std::vector<uint8_t>& struct_out,
-               int* pass_fd_out = nullptr) {
+               int* pass_fd_out = nullptr, bool* pass_fd_owned_out = nullptr) {
     {
       std::lock_guard<std::mutex> hold(lock_);
       if (c.closed) return kIOReturnNotOpen;
       c.calls++;
     }
     const auto began = g_verbose ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-    int32_t r = dispatch(c, fd, peer, rq, struct_in, rp, struct_out, pass_fd_out);
+    int32_t r = dispatch(c, fd, peer, rq, struct_in, rp, struct_out, pass_fd_out, pass_fd_owned_out);
     const uint64_t took =
         g_verbose
             ? std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - began).count()
@@ -2087,7 +2098,7 @@ class Host {
 
   int32_t dispatch(Client& c, int fd, const PeerWatcher::Watch* peer, const gpulink::Request& rq,
                    const uint8_t* struct_in, gpulink::Reply& rp, std::vector<uint8_t>& struct_out,
-                   int* pass_fd_out = nullptr) {
+                   int* pass_fd_out = nullptr, bool* pass_fd_owned_out = nullptr) {
     const uint64_t* in = rq.in;
     uint64_t* out = rp.out;
     const uint32_t n_in = rq.scalars_in, n_out = rq.scalars_out;
@@ -2223,16 +2234,8 @@ class Host {
             if (is_gone) return kIOReturnAborted;
           }
         }
-        // Its grant is on the control ring before the process learns of the block.
-        RgfxBlockGrant grant = {};
-        grant.header.type = RGFX_CMD_BLOCK_GRANT;
-        grant.context = c.context;
-        grant.offset = offset;
-        grant.size = bytes;
-        post(bytes_of(grant));
-        out[0] = offset;
-        rp.map_offset = offset;
-        rp.map_size = bytes;
+        // Map and register any dma-buf backing before posting the grant so the device never
+        // observes a block grant against stale region_fd_ pages.
         bool dma_room = false;
         if (pass_fd_out && dma_heap_fd_ >= 0 && bytes >= 65536 && bytes <= (64ull << 20)) {
           std::lock_guard<std::mutex> hold(lock_);
@@ -2258,12 +2261,28 @@ class Host {
                 dmabuf_blocks_[offset] = {static_cast<int>(a.fd), bytes};
                 dmabuf_bytes_ += bytes;
               }
-              *pass_fd_out = static_cast<int>(a.fd);
+              const int dup_fd = fcntl(static_cast<int>(a.fd), F_DUPFD_CLOEXEC, 0);
+              if (dup_fd >= 0) {
+                *pass_fd_out = dup_fd;
+                if (pass_fd_owned_out) *pass_fd_owned_out = true;
+              } else {
+                release_dmabuf(offset);
+              }
             } else {
               close(static_cast<int>(a.fd));
             }
           }
         }
+        // Its grant is on the control ring before the process learns of the block.
+        RgfxBlockGrant grant = {};
+        grant.header.type = RGFX_CMD_BLOCK_GRANT;
+        grant.context = c.context;
+        grant.offset = offset;
+        grant.size = bytes;
+        post(bytes_of(grant));
+        out[0] = offset;
+        rp.map_offset = offset;
+        rp.map_size = bytes;
         return kIOReturnSuccess;
       }
       case kRgfxAccelMethodFree: {

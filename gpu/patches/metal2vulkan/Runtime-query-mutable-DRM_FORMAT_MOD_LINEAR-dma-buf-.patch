@@ -1,0 +1,226 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: iDroid <idroid@localhost>
+Date: Sun, 27 Dec 2026 01:40:23 +0400
+Subject: [PATCH] Runtime: query mutable DRM_FORMAT_MOD_LINEAR dma-buf images
+ on PowerVR
+
+---
+ crates/metal2vulkan-runtime/src/floor.rs   |   3 +-
+ crates/metal2vulkan-runtime/src/texture.rs | 156 +++++++++++++++++++--
+ 2 files changed, 147 insertions(+), 12 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
+index b6005f73e39479bea8684860e56f893542ad35c0..9b4c8299dd21b3f22d47cc3d3fbc8ba349dcba66 100644
+--- a/crates/metal2vulkan-runtime/src/floor.rs
++++ b/crates/metal2vulkan-runtime/src/floor.rs
+@@ -1490,7 +1490,8 @@ pub enum DriverBug {
+     LinearFilterFeature,
+     /// PowerVR 26.1@6967606 reports `externalMemoryFeatures = 0` on `DMA_BUF_EXT` external buffer
+     /// and image format queries (even while `compatibleHandleTypes` lists `DMA_BUF_EXT` for
+-    /// buffers and `vkCreateImage` / `vkAllocateMemory` succeed), and ignores `plane.offset > 0`
++    /// buffers and `vkCreateImage` / `vkAllocateMemory` succeed), rejects `MUTABLE_FORMAT` when
++    /// combined with `ExternalImageFormatInfo(DMA_BUF_EXT)`, and ignores `plane.offset > 0`
+     /// on `DRM_FORMAT_MOD_LINEAR` images. Use non-coherent `dma-buf` import and bind
+     /// `DRM_FORMAT_MOD_LINEAR` images directly in the imported block at `base + at` with
+     /// `plane.offset = 0` (`Explicit::InBlock`).
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 2f627bbb880dd1e709457c3c567497eb60acbc15..ed374cc13a79c2aea7b10c25ec4f1180e1600ed4 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -4747,6 +4747,33 @@ fn laid_extent(core: &Core, shape: &Shape, plan: &Plan, laid: Laid) -> Option<vk
+     .then_some(max)
+ }
+ 
++fn combine_mutable_external_extent(
++    mut_max: vk::Extent3D,
++    per_format: &[(vk::Extent3D, vk::ExternalMemoryFeatureFlags)],
++) -> Option<(vk::Extent3D, vk::ExternalMemoryFeatureFlags)> {
++    if per_format.is_empty() {
++        return None;
++    }
++    let mut min_max = mut_max;
++    let mut importable = true;
++    let mut dedicated_only = false;
++    for &(extent, features) in per_format {
++        min_max.width = min_max.width.min(extent.width);
++        min_max.height = min_max.height.min(extent.height);
++        min_max.depth = min_max.depth.min(extent.depth);
++        importable &= features.contains(vk::ExternalMemoryFeatureFlags::IMPORTABLE);
++        dedicated_only |= features.contains(vk::ExternalMemoryFeatureFlags::DEDICATED_ONLY);
++    }
++    let mut combined = vk::ExternalMemoryFeatureFlags::empty();
++    if importable {
++        combined |= vk::ExternalMemoryFeatureFlags::IMPORTABLE;
++    }
++    if dedicated_only {
++        combined |= vk::ExternalMemoryFeatureFlags::DEDICATED_ONLY;
++    }
++    Some((min_max, combined))
++}
++
+ /// The largest extent of an image of `plan`'s format and linear usage of `shape`'s type, of
+ /// `tiling` (linear, or the explicit `DRM_FORMAT_MOD_LINEAR`'s), made for memory of the import
+ /// `handle`, with what its external query (`VkPhysicalDeviceExternalImageFormatInfo`) answers of
+@@ -4758,13 +4785,27 @@ fn imported_extent(
+     handle: vk::ExternalMemoryHandleTypeFlags,
+     tiling: vk::ImageTiling,
+ ) -> Option<(vk::Extent3D, vk::ExternalMemoryFeatureFlags)> {
++    let extract_external =
++        |answer: &vk::ExternalImageFormatProperties, max: vk::Extent3D| {
++            let memory = answer.external_memory_properties;
++            if core.dma_buf_external_query
++                && handle == vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT
++                && memory.external_memory_features.is_empty()
++                && memory.compatible_handle_types.is_empty()
++            {
++                return Some((max, vk::ExternalMemoryFeatureFlags::IMPORTABLE));
++            }
++            (memory.compatible_handle_types.contains(handle))
++                .then_some((max, memory.external_memory_features))
++        };
++    let flags = plan.flags(shape);
+     let mut list = plan.format_list();
+     let mut info = vk::PhysicalDeviceImageFormatInfo2::default()
+         .format(plan.image_format())
+         .ty(shape.image_type)
+         .tiling(tiling)
+         .usage(plan.linear_usage())
+-        .flags(plan.flags(shape));
++        .flags(flags);
+     if !plan.view_formats.is_empty() {
+         info = info.push_next(&mut list);
+     }
+@@ -4780,25 +4821,82 @@ fn imported_extent(
+     let mut properties = vk::ImageFormatProperties2::default().push_next(&mut answer);
+     // SAFETY: the physical device is the instance's, which is Vulkan 1.3; the handle's extensions
+     // are enabled (the import was made), and where the tiling is a modifier's, that extension too.
+-    unsafe {
++    let result = unsafe {
+         (core.instance.vk()).get_physical_device_image_format_properties2(
+             core.physical,
+             &info,
+             &mut properties,
+         )
++    };
++    if result.is_ok() {
++        let max = properties.image_format_properties.max_extent;
++        return extract_external(&answer, max);
+     }
+-    .ok()?;
+-    let max = properties.image_format_properties.max_extent;
+-    let memory = answer.external_memory_properties;
+-    if core.dma_buf_external_query
++    // PowerVR 26.1@6967606 rejects `MUTABLE_FORMAT` combined with `ExternalImageFormatInfo(DMA_BUF_EXT)`
++    // even though mutable `DRM_FORMAT_MOD_LINEAR` images over dma-bufs create, bind, view and sample.
++    if !(core.dma_buf_external_query
+         && handle == vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT
+-        && memory.external_memory_features.is_empty()
+-        && memory.compatible_handle_types.is_empty()
++        && tiling == vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT
++        && flags.contains(vk::ImageCreateFlags::MUTABLE_FORMAT)
++        && !flags.contains(vk::ImageCreateFlags::EXTENDED_USAGE)
++        && !plan.view_formats.is_empty())
+     {
+-        return Some((max, vk::ExternalMemoryFeatureFlags::IMPORTABLE));
++        return None;
+     }
+-    (memory.compatible_handle_types.contains(handle))
+-        .then_some((max, memory.external_memory_features))
++    let mut mut_list = plan.format_list();
++    let mut mut_modifier = vk::PhysicalDeviceImageDrmFormatModifierInfoEXT::default()
++        .drm_format_modifier(0)
++        .sharing_mode(vk::SharingMode::EXCLUSIVE);
++    let mut_info = vk::PhysicalDeviceImageFormatInfo2::default()
++        .format(plan.image_format())
++        .ty(shape.image_type)
++        .tiling(tiling)
++        .usage(plan.linear_usage())
++        .flags(flags)
++        .push_next(&mut mut_list)
++        .push_next(&mut mut_modifier);
++    let mut mut_properties = vk::ImageFormatProperties2::default();
++    // SAFETY: as above, without `ExternalImageFormatInfo`.
++    unsafe {
++        (core.instance.vk()).get_physical_device_image_format_properties2(
++            core.physical,
++            &mut_info,
++            &mut mut_properties,
++        )
++    }
++    .ok()?;
++    let mut_max = mut_properties.image_format_properties.max_extent;
++    let plain_flags = flags & !vk::ImageCreateFlags::MUTABLE_FORMAT;
++    let mut per_format = Vec::with_capacity(plan.view_formats.len());
++    for &fmt in &plan.view_formats {
++        let mut fmt_external =
++            vk::PhysicalDeviceExternalImageFormatInfo::default().handle_type(handle);
++        let mut fmt_modifier = vk::PhysicalDeviceImageDrmFormatModifierInfoEXT::default()
++            .drm_format_modifier(0)
++            .sharing_mode(vk::SharingMode::EXCLUSIVE);
++        let fmt_info = vk::PhysicalDeviceImageFormatInfo2::default()
++            .format(fmt)
++            .ty(shape.image_type)
++            .tiling(tiling)
++            .usage(plan.linear_usage())
++            .flags(plain_flags)
++            .push_next(&mut fmt_external)
++            .push_next(&mut fmt_modifier);
++        let mut fmt_answer = vk::ExternalImageFormatProperties::default();
++        let mut fmt_properties = vk::ImageFormatProperties2::default().push_next(&mut fmt_answer);
++        // SAFETY: as above, querying each listed format without `MUTABLE_FORMAT`.
++        unsafe {
++            (core.instance.vk()).get_physical_device_image_format_properties2(
++                core.physical,
++                &fmt_info,
++                &mut fmt_properties,
++            )
++        }
++        .ok()?;
++        let fmt_max = fmt_properties.image_format_properties.max_extent;
++        per_format.push(extract_external(&fmt_answer, fmt_max)?);
++    }
++    combine_mutable_external_extent(mut_max, &per_format)
+ }
+ 
+ /// The memory a texture over a buffer in place lies in ([`check_over`]).
+@@ -13495,4 +13593,40 @@ mod explicit_in_block_tests {
+             vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::STORAGE
+         ));
+     }
++
++    #[test]
++    fn combine_mutable_external_extent_intersects_and_combines_features() {
++        let e = |w, h, d| vk::Extent3D {
++            width: w,
++            height: h,
++            depth: d,
++        };
++        let imp = vk::ExternalMemoryFeatureFlags::IMPORTABLE;
++        let ded = vk::ExternalMemoryFeatureFlags::DEDICATED_ONLY;
++        let key = |r: Option<(vk::Extent3D, vk::ExternalMemoryFeatureFlags)>| {
++            r.map(|(ext, f)| (ext.width, ext.height, ext.depth, f.as_raw()))
++        };
++        assert_eq!(key(combine_mutable_external_extent(e(8192, 8192, 1), &[])), None);
++        assert_eq!(
++            key(combine_mutable_external_extent(
++                e(8192, 4096, 1),
++                &[(e(16384, 2048, 1), imp), (e(4096, 8192, 1), imp)],
++            )),
++            Some((4096, 2048, 1, imp.as_raw()))
++        );
++        assert_eq!(
++            key(combine_mutable_external_extent(
++                e(8192, 8192, 1),
++                &[(e(8192, 8192, 1), imp), (e(8192, 8192, 1), imp | ded)],
++            )),
++            Some((8192, 8192, 1, (imp | ded).as_raw()))
++        );
++        assert_eq!(
++            key(combine_mutable_external_extent(
++                e(8192, 8192, 1),
++                &[(e(8192, 8192, 1), imp), (e(8192, 8192, 1), ded)],
++            )),
++            Some((8192, 8192, 1, ded.as_raw()))
++        );
++    }
+ }
