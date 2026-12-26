@@ -698,8 +698,10 @@ at an intermediate store, since a resume has no clears or resolves and
 the preceding rendering preserved the pixels outside those scissors.
 An intermediate rendering that writes no components of a live scratch
 colour can keep its contents with `LOAD` and `STORE_OP_NONE`. Otherwise
-it stores them for subsequent readers. Only the last rendering may discard
-live scratch. A late store request keeps it, and a failed secondary
+it stores them for subsequent readers. The Vulkan 1.1/1.2 adapter enables
+a store extension where available and falls back to `LOAD` and `STORE`
+for those colours otherwise. Only the last rendering may discard live
+scratch. A late store request keeps it, and a failed secondary
 allocation falls back to a full inline load and store.
 
 For ARM Mali drivers that report `VK_EXT_robustness2::nullDescriptor` (tested on
