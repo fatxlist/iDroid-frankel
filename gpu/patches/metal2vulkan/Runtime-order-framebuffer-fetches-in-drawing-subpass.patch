@@ -737,7 +737,7 @@ index 40b36d836f192dfe73497839e643047a2d6bbb20..8a8f33488b5c4819c6b73382ada5bf84
          BEGINS.with_borrow_mut(|begins| {
              if let Some(begins) = begins {
 diff --git a/crates/metal2vulkan-runtime/src/tests/layouts.rs b/crates/metal2vulkan-runtime/src/tests/layouts.rs
-index 946654a138ca23a60e69f97c324caddf7ab0cec7..e4289b741aaf6e103b48cda5218f4f7551a60cd8 100644
+index db8c1ce785b07c390d3b82bef93c1f21517dd7e7..8275f09726d71000ecaa5cfdb39d1a484899d2ed 100644
 --- a/crates/metal2vulkan-runtime/src/tests/layouts.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/layouts.rs
 @@ -3200,8 +3200,8 @@ mod on_device {
