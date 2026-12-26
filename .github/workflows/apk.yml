@@ -62,6 +62,17 @@ jobs:
           fi
           export PATH="$HOME/.cargo/bin:$PATH"
           scripts/gpu-sources.sh reims-vgpu metal2vulkan
+          python3 - <<'PY'
+          p = "work/src/metal2vulkan/crates/metal2vulkan-runtime/src/device.rs"
+          with open(p, "r") as f:
+              s = f.read()
+          old = "&& (arm_proprietary || driver == vk::DriverId::MESA_PANVK);"
+          new = "&& (arm_proprietary || matches!(driver, vk::DriverId::MESA_PANVK | vk::DriverId::MESA_TURNIP));"
+          assert s.count(old) == 1, f"expected 1 match for non_coherent_host_import gate, found {s.count(old)}"
+          with open(p, "w") as f:
+              f.write(s.replace(old, new, 1))
+          print("patched", p)
+          PY
           TC=$(cat work/src/reims-vgpu/rust-toolchain.toml 2>/dev/null | sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' || true)
           [ -n "$TC" ] || TC=stable
           rustup toolchain install "$TC" --profile minimal --target aarch64-linux-android
