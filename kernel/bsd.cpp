@@ -3426,6 +3426,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (a[2] && !vm::range_in_guest(a[1], a[2])) return Sys::fail(d::EFAULT_);
       const int fd = static_cast<int>(a[0]);
       threads::BlockingGuard bg(threads::fd_may_block(fd));
+      memobj::prepare_write(a[1], a[2]);
       ssize_t r = read(fd, gp<void>(a[1]), a[2]);
       if (r < 0 && errno == EFAULT && memobj::prepare_write(a[1], a[2]))
         r = read(fd, gp<void>(a[1]), a[2]);
@@ -3474,6 +3475,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     }
     case B_pread: case B_pread_nocancel: {
       if (a[2] && !vm::range_in_guest(a[1], a[2])) return Sys::fail(d::EFAULT_);
+      memobj::prepare_write(a[1], a[2]);
       ssize_t r = pread(static_cast<int>(a[0]), gp<void>(a[1]), a[2], static_cast<off_t>(a[3]));
       if (r < 0 && errno == EFAULT && memobj::prepare_write(a[1], a[2]))
         r = pread(static_cast<int>(a[0]), gp<void>(a[1]), a[2], static_cast<off_t>(a[3]));
@@ -3487,6 +3489,8 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (cnt <= 0 || cnt > 1024) return Sys::fail(d::EINVAL_);
       iovec iovs[1024];
       if (int e = copy_guest_iovecs(a[1], cnt, iovs, 1024)) return Sys::fail(e);
+      for (int i = 0; i < cnt; ++i)
+        memobj::prepare_write(reinterpret_cast<uint64_t>(iovs[i].iov_base), iovs[i].iov_len);
       ssize_t r = preadv(static_cast<int>(a[0]), iovs, cnt, static_cast<off_t>(a[3]));
       if (r < 0 && errno == EFAULT) {
         bool hit = false;
@@ -3514,6 +3518,8 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       iovec iovs[1024];
       if (int e = copy_guest_iovecs(a[1], cnt, iovs, 1024)) return Sys::fail(e);
       threads::BlockingGuard bg(threads::fd_may_block(fd));
+      for (int i = 0; i < cnt; ++i)
+        memobj::prepare_write(reinterpret_cast<uint64_t>(iovs[i].iov_base), iovs[i].iov_len);
       ssize_t r = readv(fd, iovs, cnt);
       if (r < 0 && errno == EFAULT) {
         bool hit = false;
