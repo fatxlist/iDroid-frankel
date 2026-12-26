@@ -377,10 +377,11 @@ struct SuspendedNeed {
   long ram_kb = 0, swap_kb = 0;
 };
 SuspendedNeed suspended_need(long total_kb, long avail_kb, long swap_total_kb, long swap_free_kb);
-// The oom_score_adj a guest process runs with, for where the host runs out before jetsam has
-// acted. Left alike, the largest process goes, which is the GPU's host, and all of iOS with it.
-// 0 (as the app and that host have) for what iOS cannot run without; then, in the order they go:
-// the app in use and WebKit's helpers, other daemons, extensions, suspended apps.
+// The oom_score_adj a guest process runs with, to bias Linux OOM victim selection where the host
+// runs out before jetsam has acted. Scores cannot guarantee a kill order or prevent Android from
+// terminating the entire app cgroup, but left alike the largest process is favored (gpu-host or
+// SpringBoard). 0 (as the app and gpu-host have) for what iOS cannot run without; then the app in
+// use, WebKit's helpers, and persistent system UI hosts; other daemons; extensions; suspended apps.
 int oom_score_adj(const char* path, bool suspended);
 // Maximum processes to shed this tick given host memory and the live count of
 // restartable widget, poster and wallpaper extensions. Zero leaves them alone.
