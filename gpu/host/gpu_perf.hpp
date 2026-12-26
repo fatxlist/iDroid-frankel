@@ -394,11 +394,12 @@ class GpuPerf {
     return false;
   }
 
-  // Compile pool threads run synchronous App-launch pipeline creates and driver finishes
-  // awaited by RenderServer in addition to rare speculative pre-passes. Keep them slightly
-  // below guest UI/compositor threads (nice 0) and well below frame threads (nice -8),
-  // without starving them into the background scheduling bucket (nice +4).
-  static constexpr int kCompileNice = 1;
+  // On-demand shader compile workers (rvg-compile-*) answer synchronous pipeline-create calls
+  // that block foreground iOS app main threads on cold start and app launch. Keep them at normal
+  // priority (nice 0, unpinned) so frame threads (-8) and guest UI threads (-4) still take
+  // precedence, while background daemons (nice 0) and WALT do not starve synchronous compiles.
+  // True background precompile (reims-vgpu.precompile) lowers itself to nice +10 separately.
+  static constexpr int kCompileNice = 0;
 
   // Whether `comm` is a thread whose work is a frame's: listed by name, because Linux truncates a
   // thread's comm to 15 bytes, and the background compile pool shares the window thread's prefix.
@@ -408,9 +409,9 @@ class GpuPerf {
            kind == FrameHint::ThreadKind::kVgpu || comm.compare(0, 11, "gpu-client-") == 0;
   }
 
-  // Whether `comm` is a shader compile pool thread: lowered to kCompileNice without P-core
-  // pinning so shader compiles yield to frame (-8) and guest compositor (0) threads without
-  // starving synchronous App-launch pipeline compilation behind background daemons.
+  // Whether `comm` is a shader compile pool thread: kept at kCompileNice (nice 0) without P-core
+  // pinning so frame threads (-8) and guest UI (-4) preempt it without starving synchronous
+  // foreground pipeline creation behind nice 0 background daemons.
   // Match only the post-rename `rvg-compile-` prefix; `reims-vgpu.grap` is shared by frame
   // workers (control, ring, queue, lane, surface) before their `rvg-*` rename and stays untouched.
   static bool is_compile_thread(const std::string& comm) {

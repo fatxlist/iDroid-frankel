@@ -194,7 +194,7 @@ struct Proc {
   int32_t suspend_count;          // > 0: held before entering guest code
   std::atomic<uint32_t> suspend_seq;
   TaskHold hold;                  // pid_suspend: its guest threads stand still (signals.h)
-  int64_t held_at_ns;             // steady_clock, when that hold began
+  int64_t held_since_ns;          // steady_clock ns when hold.held became 1 (0 if not held)
   std::atomic<uint32_t> spawn_state;  // 0: loading, 1: dyld published, 2: failed/exited
   int32_t spawn_err;                  // Darwin errno when spawn_state == 2
   bool spawn_pending;                 // START_SUSPENDED parent exclusively owns slot/reap until commit
@@ -270,6 +270,7 @@ struct Table {
   void* slots[8];                // shared kernel objects other modules keep (by name below)
   int32_t next_pid;
   std::atomic<MemoryPressure> pressure;  // shared percentage and sample validity
+  std::atomic<int64_t> panel_hidden_since_ns;  // steady_clock ns when last panel client disconnected (0 if visible)
   std::atomic<uint32_t> sb_tweak_crashes;  // consecutive startup crashes of tweak-injected SpringBoard
   std::atomic<int64_t> sb_last_exec_ns;    // steady_clock ns of last SpringBoard exec
   bool sb_culprit_exact;                   // true if sb_culprit came directly from a crash backtrace
@@ -1954,6 +1955,7 @@ bool is_protected_daemon(const char* path) {
       "/usr/libexec/idroid-installd",
       "/usr/libexec/idroid-dns",
       "/usr/libexec/idroid-location",
+      "/usr/libexec/idroid-cellular",
       "/usr/libexec/cameracaptured",
   };
   const std::string_view p(path);
@@ -1975,7 +1977,7 @@ bool is_protected_daemon(const char* path) {
       "syslogd",              "bluetoothd",          "wifid",            "WirelessRadioManager",
       "PerfPowerServices",    "seld",                "aonsensed",        "dhcp6d",
       "sntpd",                "ClarityBoard",        "checkerboard",     "idroid-installd",
-      "idroid-dns",           "idroid-location",     "cameracaptured",
+      "idroid-dns",           "idroid-location",     "idroid-cellular",  "cameracaptured",
       // macOS core session, input, display, directory, and sandbox daemons.
       "WindowServer",         "hidd",                "opendirectoryd",   "diskarbitrationd",
       "logind",               "loginwindow",         "coreaudiod",       "iconservicesd",
@@ -2124,6 +2126,105 @@ int shed_budget(long total_kb, long avail_kb, long swap_total_kb, long swap_free
   return std::max(appex_budget, swap_daemons ? 8 : 0);
 }
 
+SwapPressurePolicy swap_pressure_policy(long total_kb, long avail_kb, long swap_total_kb,
+                                        long swap_free_kb, int64_t hidden_for_ns, bool is_mac,
+                                        int live_procs) {
+  SwapPressurePolicy p{};
+  if (total_kb <= 0 || avail_kb < 0 || avail_kb > total_kb) return p;
+  constexpr int64_t kSec = 1000000000LL;
+  const long pct = avail_kb * 100 / total_kb;
+  const long swap_used = (swap_total_kb > swap_free_kb && swap_free_kb >= 0)
+                             ? (swap_total_kb - swap_free_kb)
+                             : 0;
+  const long swap_used_pct = swap_used * 100 / total_kb;
+  const ShedLevels levels = shed_levels(total_kb);
+  const bool hidden_long = hidden_for_ns >= 30 * kSec;
+
+  if (!is_mac) {
+    if (pct < levels.severe_pct) {
+      p.keep_suspended_apps = 1;
+      p.min_suspended_ns = 15 * kSec;
+      p.swap_budget = 4;
+    } else if (hidden_long && (swap_used_pct >= 25 || pct < 30)) {
+      p.keep_suspended_apps = 2;
+      p.min_suspended_ns = 30 * kSec;
+      p.swap_budget = 4;
+    } else if ((swap_used_pct >= 40 && pct < 35) || pct < levels.ondemand_pct) {
+      p.keep_suspended_apps = 3;
+      p.min_suspended_ns = 60 * kSec;
+      p.swap_budget = 4;
+    }
+  }
+
+  // Require either tight host MemAvailable (< 22%) or bloated guest process count (> 140 in
+  // foreground, > 110 in background) before shedding idle daemons on system-wide swap alone,
+  // so another Android app's zram usage never triggers daemon shedding during a clean iOS boot.
+  const bool fg_daemon_pressure =
+      swap_used_pct >= 45 && (pct < 22 || (pct < 28 && live_procs > 140));
+  const bool bg_daemon_pressure =
+      hidden_long && swap_used_pct >= 25 && pct < 35 && (live_procs == 0 || live_procs > 110);
+  if (fg_daemon_pressure || bg_daemon_pressure) {
+    p.shed_idle_daemons = true;
+    p.early_appex_limit = 8;
+    if (p.swap_budget < 4) p.swap_budget = 4;
+  }
+
+  if (fg_daemon_pressure || bg_daemon_pressure || (hidden_long && p.swap_budget > 0)) {
+    p.elevated_pressure = true;
+  }
+  return p;
+}
+
+bool is_early_shed_idle_daemon(const char* path, const DirtyState& dirty, int64_t now_ns) {
+  if (!path || !*path) return false;
+  if (!(dirty.flags & DirtyState::kTracked)) return false;
+  if (dirty.flags & DirtyState::kLaunching) return false;
+  if (dirty.dirty()) return false;
+  if (dirty.clean_at_ns <= 0 || now_ns < dirty.clean_at_ns ||
+      (now_ns - dirty.clean_at_ns) < DirtyState::kIdleAfterNs) {
+    return false;
+  }
+  if (is_protected_daemon(path)) return false;
+  const std::string_view gp(path);
+  if (gp.find(".app/") != std::string_view::npos || gp.find(".appex/") != std::string_view::npos)
+    return false;
+  return gp.starts_with("/usr/libexec/") || gp.starts_with("/System/Library/");
+}
+
+bool is_sheddable_suspended_app(const char* path, bool held, int64_t held_since_ns,
+                                int64_t now_ns, int64_t min_suspended_ns) {
+  if (!held || held_since_ns <= 0 || now_ns < held_since_ns ||
+      (now_ns - held_since_ns) < min_suspended_ns || !path || !*path) {
+    return false;
+  }
+  const std::string_view gp(path);
+  if (gp.find(".app/") == std::string_view::npos || gp.find(".appex/") != std::string_view::npos)
+    return false;
+  if (gp.starts_with("/System/Library/CoreServices/")) return false;
+  if (is_protected_daemon(path)) return false;
+  // Never shed persistent iOS system UI hosts even if temporarily suspended.
+  const size_t slash = gp.rfind('/');
+  const std::string_view base = slash == std::string_view::npos ? gp : gp.substr(slash + 1);
+  static constexpr std::string_view kProtectedApps[] = {
+      "PosterBoard", "InputUI", "Spotlight", "SpringBoard", "Carousel",
+  };
+  for (std::string_view k : kProtectedApps)
+    if (base == k) return false;
+  return true;
+}
+
+void set_panel_visible(bool visible) {
+  if (!g) return;
+  if (visible) {
+    g->panel_hidden_since_ns.store(0, std::memory_order_release);
+  } else {
+    const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch())
+                            .count();
+    g->panel_hidden_since_ns.store(now > 0 ? now : 1, std::memory_order_release);
+  }
+}
+
 uint64_t ShedHistory::hash(const char* path) {
   uint64_t h = 1469598103934665603ull;
   for (const char* s = path; *s; ++s) {
@@ -2164,13 +2265,16 @@ namespace {
 // taken a request, exited or become another program. A process needs g->lock to say that it is
 // at work (dirty_control), and this looks and kills in one hold of it, so one that has said so
 // is not killed as an idle one. Returns whether it was killed.
-bool shed_picked(int32_t pid, pid_t host, int tier, long pct, const ShedLevels& levels, int64_t now,
-                 bool swap_daemons = false, bool allow_early_appex = true) {
+bool shed_picked(int32_t pid, pid_t host, int tier, long pct, const ShedLevels& levels,
+                 int64_t now, bool swap_daemons = false, bool allow_early_appex = true,
+                 bool allow_idle_daemon = false) {
   shm::Hold h(g->lock);
   Proc* p = by_pid(pid);
   if (!p || p->exited || p->host_pid != host) return false;
-  const int still =
-      shed_tier(p->path, pct, levels, p->dirty.busy(now), swap_daemons, allow_early_appex);
+  int still = shed_tier(p->path, pct, levels, p->dirty.busy(now), swap_daemons, allow_early_appex);
+  if (still < 0 && allow_idle_daemon && is_early_shed_idle_daemon(p->path, p->dirty, now)) {
+    still = 1;
+  }
   if (still < 0 || still > tier) return false;
   const int32_t before = p->killed_by;
   p->killed_by = kKilledByJetsam;  // first, as sigkill_from
@@ -2201,8 +2305,8 @@ int shed_suspended_apps(int64_t now, long pct, const ShedLevels& levels, long to
       for (auto& p : g->procs) {
         if (!p.used || p.exited || p.killed || p.host_pid <= 0 || p.pid == 1 || !p.hold.held) continue;
         if (p.killed_by == kKilledByJetsam || !may_shed_suspended(p.path)) continue;
-        if (pct >= levels.severe_pct && now - p.held_at_ns < kJustLeftNs) continue;
-        if (!oldest || p.held_at_ns < oldest->held_at_ns) oldest = &p;
+        if (pct >= levels.severe_pct && now - p.held_since_ns < kJustLeftNs) continue;
+        if (!oldest || p.held_since_ns < oldest->held_since_ns) oldest = &p;
       }
       if (!oldest) break;
       measured = memory(oldest->host_pid, its);
@@ -2227,6 +2331,22 @@ int shed_suspended_apps(int64_t now, long pct, const ShedLevels& levels, long to
     if (swap_free_kb >= 0) swap_free_kb += swap_kb;
   }
   return killed;
+}
+
+bool shed_picked_suspended_app(int32_t pid, pid_t host, int64_t expected_held_since_ns,
+                               int64_t now, int64_t min_suspended_ns) {
+  shm::Hold h(g->lock);
+  Proc* p = by_pid(pid);
+  if (!p || p->exited || p->host_pid != host) return false;
+  const bool held = __atomic_load_n(&p->hold.held, __ATOMIC_ACQUIRE) != 0;
+  if (!held || p->held_since_ns != expected_held_since_ns) return false;
+  if (!is_sheddable_suspended_app(p->path, held, p->held_since_ns, now, min_suspended_ns))
+    return false;
+  const int32_t before = p->killed_by;
+  p->killed_by = kKilledByJetsam;
+  if (::kill(host, SIGKILL) == 0) return true;
+  p->killed_by = before;
+  return false;
 }
 
 void shed_under_pressure() {
@@ -2256,31 +2376,48 @@ void shed_under_pressure() {
     g->pressure.store(pressure);
     return;
   }
+  static std::atomic<int64_t> first_ns{0};
+  int64_t booted_at = first_ns.load(std::memory_order_relaxed);
+  if (!booted_at) {
+    first_ns.compare_exchange_strong(booted_at, now, std::memory_order_relaxed);
+    booted_at = first_ns.load(std::memory_order_relaxed);
+  }
+  const bool past_boot_grace = (now - booted_at) >= 60000000000LL;
+
   const long pct = pressure.level;
+  const int64_t hidden_since = g->panel_hidden_since_ns.load(std::memory_order_acquire);
+  const int64_t hidden_for = (hidden_since > 0 && now > hidden_since) ? (now - hidden_since) : 0;
 
   // On Android hosts with large ZRAM (8-16 GB), kswapd compresses anonymous guest pages into
   // swap so MemAvailable stays near 18-25% even while dozens of idle widget/poster .appex
-  // extensions accumulate gigabytes of VmSwap and thrash CPU. Count live restartable
-  // widget/poster/wallpaper .appex processes when pct < 35 so early shedding and
-  // vm.memory_pressure engage before LMK/kswapd saturation, while keeping interactive
-  // extensions (e.g. Share.appex, Folder.appex) untouched until pct < 12 and WebKit/daemons
-  // strictly gated on severe (pct < 6). With less host memory shed_levels() sheds the
-  // on-demand ones whatever their number from 1.2 GB, and WebKit/daemons from 600 MB.
+  // extensions, stale suspended apps, and idle daemons accumulate gigabytes of VmSwap and
+  // push core processes (gpu-host, backboardd, SpringBoard) into swap.
   ShedLevels levels = shed_levels(total_kb);
   // A Mac shows its interactive extensions in place: System Settings' panes (the open one's
   // loss reads "Extension process exited") and the desktop's wallpaper providers. macOS has no
   // jetsam for them, so they go only with WebKit's helpers, at the severe level.
   if (identity::mac()) levels.interactive_pct = levels.severe_pct;
   int early_appex = 0;
-  if (pct >= levels.ondemand_pct && pct < 35) {
+  int live_procs = 0;
+  {
     shm::Hold h(g->lock);
     for (const auto& p : g->procs) {
       if (!p.used || p.exited || p.host_pid <= 0 || p.pid == 1) continue;
-      if (is_early_shed_appex(p.path)) ++early_appex;
+      ++live_procs;
+      if (pct >= levels.ondemand_pct && pct < 35 && is_early_shed_appex(p.path)) ++early_appex;
     }
   }
-  const int budget = shed_budget(total_kb, avail_kb, swap_total_kb, swap_free_kb, early_appex);
-  g->pressure.store({static_cast<int16_t>(budget && pct >= 20 ? 20 : pct), false});
+  SwapPressurePolicy sp = past_boot_grace
+                              ? swap_pressure_policy(total_kb, avail_kb, swap_total_kb, swap_free_kb,
+                                                     hidden_for, identity::mac(), live_procs)
+                              : SwapPressurePolicy{};
+  const int orig_budget = shed_budget(total_kb, avail_kb, swap_total_kb, swap_free_kb, early_appex);
+  const int swap_tier0_cap =
+      (sp.shed_idle_daemons && early_appex > sp.early_appex_limit)
+          ? std::clamp(early_appex - sp.early_appex_limit - orig_budget, 0, sp.swap_budget)
+          : 0;
+  const bool report_pressure = (orig_budget > 0 || sp.elevated_pressure) && pct >= 20;
+  g->pressure.store({static_cast<int16_t>(report_pressure ? 20 : pct), false});
   const bool critical = pct < levels.critical_pct;
   // One suspended app gives back more than a batch of daemons does, so they go first, and at once
   // as many as are needed: memory can go from here to nothing in a few seconds. Daemons go only
@@ -2288,12 +2425,12 @@ void shed_under_pressure() {
   if (!identity::mac() &&
       shed_suspended_apps(now, pct, levels, total_kb, avail_kb, swap_total_kb, swap_free_kb) && !critical)
     return;
-  if (!budget) return;
+  if (orig_budget <= 0 && sp.swap_budget <= 0) return;
   const bool swap_daemons =
       shed_daemons_for_swap(total_kb, avail_kb, swap_total_kb, swap_free_kb);
   const int appex_cap =
       pct < levels.ondemand_pct
-          ? budget
+          ? orig_budget
           : excess_appex_budget(total_kb, avail_kb, swap_total_kb, swap_free_kb, early_appex);
   const bool allow_early_appex = appex_cap > 0;
 
@@ -2301,20 +2438,42 @@ void shed_under_pressure() {
     int32_t pid;
     int32_t host;
     int tier;
+    bool from_swap_policy;
+    int64_t held_since_ns;
     char path[256];
   };
   static thread_local Victim victims[kMaxProcs];
+  static thread_local Victim susp_apps[kMaxProcs];
   int n = 0;
+  int nsusp = 0;
   {
     shm::Hold h(g->lock);
     for (auto& p : g->procs) {
       if (!p.used || p.exited || p.host_pid <= 0 || p.pid == 1) continue;
-      const int tier =
-          shed_tier(p.path, pct, levels, p.dirty.busy(now), swap_daemons, allow_early_appex);
+      const bool held = __atomic_load_n(&p.hold.held, __ATOMIC_ACQUIRE) != 0;
+      if (sp.keep_suspended_apps >= 0 &&
+          is_sheddable_suspended_app(p.path, held, p.held_since_ns, now, sp.min_suspended_ns)) {
+        susp_apps[nsusp].pid = p.pid;
+        susp_apps[nsusp].host = p.host_pid;
+        susp_apps[nsusp].tier = 0;
+        susp_apps[nsusp].from_swap_policy = true;
+        susp_apps[nsusp].held_since_ns = p.held_since_ns;
+        snprintf(susp_apps[nsusp].path, sizeof susp_apps[nsusp].path, "%s", p.path);
+        ++nsusp;
+        continue;
+      }
+      int tier = shed_tier(p.path, pct, levels, p.dirty.busy(now), swap_daemons, allow_early_appex);
+      bool from_swap_policy = false;
+      if (tier < 0 && sp.shed_idle_daemons && is_early_shed_idle_daemon(p.path, p.dirty, now)) {
+        tier = 1;
+        from_swap_policy = true;
+      }
       if (tier < 0) continue;
       victims[n].pid = p.pid;
       victims[n].host = p.host_pid;
       victims[n].tier = tier;
+      victims[n].from_swap_policy = from_swap_policy;
+      victims[n].held_since_ns = 0;
       snprintf(victims[n].path, sizeof victims[n].path, "%s", p.path);
       ++n;
     }
@@ -2322,20 +2481,68 @@ void shed_under_pressure() {
   // A batch a tick, lowest tier first. Shed processes come back (chronod respawns a shed
   // widget extension, PosterBoard the poster on screen): ShedHistory says how soon the same
   // path may go again. Recorded only after a successful kill.
+  // Keep kills under the swap/background policy strictly bounded by sp.swap_budget,
+  // independent of orig_budget reserved for candidates eligible under the original policy.
   static ShedHistory history;
   const bool severe = pct < levels.severe_pct;
-  int killed = 0;
-  for (int tier = 0; tier <= 2 && killed < budget; ++tier) {
-    const int tier_cap = tier == 0 ? appex_cap : budget;
-    int tier_killed = 0;
-    for (int i = 0; i < n && killed < budget && tier_killed < tier_cap; ++i) {
-      if (victims[i].tier != tier) continue;
-      if (!history.may_shed(victims[i].path, now, severe)) continue;
-      if (!shed_picked(victims[i].pid, victims[i].host, tier, pct, levels, now, swap_daemons,
-                       allow_early_appex))
+  int orig_killed = 0;
+  int swap_killed = 0;
+
+  // 1. Shed excess stale suspended background apps (LRU: oldest suspended first), always
+  // sparing the `keep_suspended_apps` most recently suspended apps for instant app switching.
+  if (sp.keep_suspended_apps >= 0 && nsusp > sp.keep_suspended_apps) {
+    std::sort(susp_apps, susp_apps + nsusp, [](const Victim& a, const Victim& b) {
+      return a.held_since_ns < b.held_since_ns;
+    });
+    const int excess = nsusp - sp.keep_suspended_apps;
+    for (int i = 0; i < excess && swap_killed < sp.swap_budget; ++i) {
+      if (!history.may_shed(susp_apps[i].path, now, severe)) continue;
+      if (!shed_picked_suspended_app(susp_apps[i].pid, susp_apps[i].host,
+                                     susp_apps[i].held_since_ns, now, sp.min_suspended_ns)) {
         continue;
-      ++killed;
-      ++tier_killed;
+      }
+      ++swap_killed;
+      history.shed(susp_apps[i].path, now);
+      logf("ikernel: jetsam: pid %d (%s, host %d) shed suspended app at memory level %d "
+           "(available %ld of %ld kB, swap %ld of %ld kB)",
+           susp_apps[i].pid, susp_apps[i].path, susp_apps[i].host, memorystatus_level(), avail_kb,
+           total_kb, swap_total_kb > swap_free_kb ? swap_total_kb - swap_free_kb : 0L,
+           swap_total_kb);
+    }
+  }
+
+  // 2. Shed extensions and idle daemons by tier.
+  int swap_tier0_killed = 0;
+  for (int tier = 0; tier <= 2 && (orig_killed < orig_budget || swap_killed < sp.swap_budget); ++tier) {
+    for (int i = 0; i < n && (orig_killed < orig_budget || swap_killed < sp.swap_budget); ++i) {
+      if (victims[i].tier != tier) continue;
+      bool charge_swap = false;
+      if (victims[i].from_swap_policy) {
+        if (swap_killed >= sp.swap_budget) continue;
+        charge_swap = true;
+      } else if (tier == 0) {
+        if (orig_killed < orig_budget) {
+          charge_swap = false;
+        } else if (swap_tier0_killed < swap_tier0_cap && swap_killed < sp.swap_budget) {
+          charge_swap = true;
+        } else {
+          continue;
+        }
+      } else {
+        if (orig_killed >= orig_budget) continue;
+      }
+      if (!history.may_shed(victims[i].path, now, severe)) continue;
+      if (!shed_picked(victims[i].pid, victims[i].host, tier, pct, levels, now,
+                       swap_daemons, allow_early_appex,
+                       victims[i].from_swap_policy && sp.shed_idle_daemons)) {
+        continue;
+      }
+      if (charge_swap) {
+        ++swap_killed;
+        if (tier == 0) ++swap_tier0_killed;
+      } else {
+        ++orig_killed;
+      }
       history.shed(victims[i].path, now);
       logf("ikernel: jetsam: pid %d (%s, host %d) shed at memory level %d (available %ld of %ld kB)%s",
            victims[i].pid, victims[i].path, victims[i].host, memorystatus_level(), avail_kb, total_kb,
@@ -4797,15 +5004,17 @@ trap::Sys pid_suspend_resume(int32_t pid, bool suspend) {
     if (!may_access_role(*p)) return trap::Sys::fail(d::EPERM_);
     if (suspend) {
       if (p->hold.held) return trap::Sys::fail(d::EPERM_);
-      p->held_at_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                          std::chrono::steady_clock::now().time_since_epoch())
-                          .count();
+      const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                 std::chrono::steady_clock::now().time_since_epoch())
+                                 .count();
+      p->held_since_ns = now_ns > 0 ? now_ns : 1;
       __atomic_store_n(&p->hold.held, 1, __ATOMIC_RELEASE);
       set_oom_score_adj(p->host_pid, p->path, true);
       return trap::Sys::ok();
     }
     if (p->hold.held) {
       set_oom_score_adj(p->host_pid, p->path, false);
+      p->held_since_ns = 0;
       __atomic_store_n(&p->hold.held, 0, __ATOMIC_RELEASE);
       shm::wake_all(&p->hold.seq);
       return trap::Sys::ok();
