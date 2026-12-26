@@ -61,26 +61,22 @@ static id hookedBackdropInit(id self, SEL cmd) {
 
 // --- CAFilter / CoreMaterial / Liquid Glass ---
 static void (*origFilterSetValue)(id, SEL, id, id);
-static void (*origFilterSetEnabled)(id, SEL, BOOL);
-static id (*origFilterWithType)(id, SEL, id);
 static void (*origMtSetValue)(id, SEL, id, id, id, id, BOOL);
 static void (*origSdfGaussianRadius)(id, SEL, double);
-static void (*origGlassDispHeight)(id, SEL, double);
-static void (*origGlassDispCurvature)(id, SEL, double);
-static void (*origGlassHighlightAmount)(id, SEL, double);
-static void (*origKeyFillKeyAmount)(id, SEL, double);
-static void (*origKeyFillFillAmount)(id, SEL, double);
 static SEL selFilterType;
-static SEL selFilterSetEnabled;
 
-static bool isGlassRefractionKey(id key) {
+static bool isGlassBgLightKey(id key) {
   return [key isEqualToString:@"inputRefractionAmount"] ||
-         [key isEqualToString:@"inputRefractionHeight"] ||
          [key isEqualToString:@"inputInnerRefractionAmount"] ||
-         [key isEqualToString:@"inputInnerRefractionHeight"] ||
          [key isEqualToString:@"inputOuterRefractionAmount"] ||
-         [key isEqualToString:@"inputOuterRefractionHeight"] ||
-         [key isEqualToString:@"inputRefractionOpacity"];
+         [key isEqualToString:@"inputRefractionOpacity"] ||
+         [key isEqualToString:@"inputBleedAmount"] ||
+         [key isEqualToString:@"inputBleedOpacity"];
+}
+
+static bool isGlassFgLightKey(id key) {
+  return [key isEqualToString:@"inputAberrationAmount"] ||
+         [key isEqualToString:@"inputRefractionAmount"];
 }
 
 static void hookedFilterSetValue(id self, SEL cmd, id value, id key) {
@@ -98,28 +94,14 @@ static void hookedFilterSetValue(id self, SEL cmd, id value, id key) {
           value = clampNumber(value, gConfig.maxBlurRadius);
         }
       }
-      if (gConfig.lightGlass && [type isEqualToString:@"glassBackground"] && isGlassRefractionKey(key)) {
+      if (gConfig.lightGlass &&
+          (([type isEqualToString:@"glassBackground"] && isGlassBgLightKey(key)) ||
+           ([type isEqualToString:@"glassForeground"] && isGlassFgLightKey(key)))) {
         value = [NSNumber numberWithDouble:0.0];
       }
     }
   }
   origFilterSetValue(self, cmd, value, key);
-}
-
-static void hookedFilterSetEnabled(id self, SEL cmd, BOOL enabled) {
-  if (enabled) {
-    id type = ((id (*)(id, SEL))objc_msgSend)(self, selFilterType);
-    if (type && [type isKindOfClass:[NSString class]] && [type isEqualToString:@"glassForeground"])
-      enabled = NO;
-  }
-  origFilterSetEnabled(self, cmd, enabled);
-}
-
-static id hookedFilterWithType(id self, SEL cmd, id type) {
-  id filter = origFilterWithType(self, cmd, type);
-  if (filter && type && [type isKindOfClass:[NSString class]] && [type isEqualToString:@"glassForeground"])
-    origFilterSetEnabled(filter, selFilterSetEnabled, NO);
-  return filter;
 }
 
 static void hookedMtSetValue(id self, SEL cmd, id value, id filterType, id valueKey, id order, BOOL remove) {
@@ -135,31 +117,6 @@ static void hookedMtSetValue(id self, SEL cmd, id value, id filterType, id value
 static void hookedSdfGaussianRadius(id self, SEL cmd, double radius) {
   if (radius > gConfig.maxBlurRadius) radius = gConfig.maxBlurRadius;
   origSdfGaussianRadius(self, cmd, radius);
-}
-
-static void hookedGlassDispHeight(id self, SEL cmd, double height) {
-  (void)height;
-  origGlassDispHeight(self, cmd, 0.0);
-}
-
-static void hookedGlassDispCurvature(id self, SEL cmd, double curvature) {
-  (void)curvature;
-  origGlassDispCurvature(self, cmd, 0.0);
-}
-
-static void hookedGlassHighlightAmount(id self, SEL cmd, double amount) {
-  (void)amount;
-  origGlassHighlightAmount(self, cmd, 0.0);
-}
-
-static void hookedKeyFillKeyAmount(id self, SEL cmd, double amount) {
-  (void)amount;
-  origKeyFillKeyAmount(self, cmd, 0.0);
-}
-
-static void hookedKeyFillFillAmount(id self, SEL cmd, double amount) {
-  (void)amount;
-  origKeyFillFillAmount(self, cmd, 0.0);
 }
 
 // --- Clock icon second-hand freeze ---
@@ -258,13 +215,6 @@ __attribute__((constructor)) static void installGlassPerf(void) {
           hasMethod(filterCls, "setValue:forKey:", "v32@0:8@16@24")) {
         selFilterType = sel_registerName("type");
         origFilterSetValue = replaceMethod(filterCls, "setValue:forKey:", hookedFilterSetValue);
-        if (gConfig.lightGlass &&
-            hasMethod(filterCls, "setEnabled:", "v20@0:8B16") &&
-            hasMethod(object_getClass(filterCls), "filterWithType:", "@24@0:8@16")) {
-          selFilterSetEnabled = sel_registerName("setEnabled:");
-          origFilterSetEnabled = replaceMethod(filterCls, "setEnabled:", hookedFilterSetEnabled);
-          origFilterWithType = replaceMethod(object_getClass(filterCls), "filterWithType:", hookedFilterWithType);
-        }
       }
       if (gConfig.maxBlurRadius >= 0.0) {
         if (hasMethod(backdrop, "_mt_setValue:forFilterOfType:valueKey:filterOrder:removingIfIdentity:", "v52@0:8@16@24@32@40B48"))
@@ -272,21 +222,6 @@ __attribute__((constructor)) static void installGlassPerf(void) {
         Class sdfLayer = objc_lookUpClass("CASDFLayer");
         if (hasMethod(sdfLayer, "setGaussianRadius:", "v24@0:8d16"))
           origSdfGaussianRadius = replaceMethod(sdfLayer, "setGaussianRadius:", hookedSdfGaussianRadius);
-      }
-      if (gConfig.lightGlass) {
-        Class disp = objc_lookUpClass("CASDFGlassDisplacementEffect");
-        if (hasMethod(disp, "setHeight:", "v24@0:8d16"))
-          origGlassDispHeight = replaceMethod(disp, "setHeight:", hookedGlassDispHeight);
-        if (hasMethod(disp, "setCurvature:", "v24@0:8d16"))
-          origGlassDispCurvature = replaceMethod(disp, "setCurvature:", hookedGlassDispCurvature);
-        Class highlight = objc_lookUpClass("CASDFGlassHighlightEffect");
-        if (hasMethod(highlight, "setAmount:", "v24@0:8d16"))
-          origGlassHighlightAmount = replaceMethod(highlight, "setAmount:", hookedGlassHighlightAmount);
-        Class keyFill = objc_lookUpClass("CASDFKeyFillHighlightEffect");
-        if (hasMethod(keyFill, "setKeyAmount:", "v24@0:8d16"))
-          origKeyFillKeyAmount = replaceMethod(keyFill, "setKeyAmount:", hookedKeyFillKeyAmount);
-        if (hasMethod(keyFill, "setFillAmount:", "v24@0:8d16"))
-          origKeyFillFillAmount = replaceMethod(keyFill, "setFillAmount:", hookedKeyFillFillAmount);
       }
     }
 
