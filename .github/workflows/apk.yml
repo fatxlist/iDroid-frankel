@@ -34,6 +34,11 @@ on:
   pull_request:
     paths-ignore: ['site/**', '**/*.md', '.github/workflows/site.yml', '.github/workflows/issues.yml', '.github/workflows/pr-review.yml', '.github/workflows/docker.yml', '.github/workflows/cache-prune.yml', '.github/ISSUE_TEMPLATE/**', '.github/scripts/**', '.github/prompts/**']
   workflow_dispatch:
+    inputs:
+      reuse_ios_cache:
+        description: 'Reuse the latest cached build/ios without running the macOS job'
+        type: boolean
+        default: false
 
 # A pull request's newer push ends its older run. A run on main or a tag goes to its end: it is
 # the one whose kept builds (the caches below) every pull request reads, and ended early it keeps
@@ -60,7 +65,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       key: ${{ steps.key.outputs.key }}
-      hit: ${{ steps.kept.outputs.cache-hit }}
+      hit: ${{ steps.kept.outputs.cache-hit == 'true' || ((inputs.reuse_ios_cache == true || (github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main')) && steps.kept.outputs.cache-matched-key != '') }}
     steps:
       - uses: actions/checkout@v7
       # git's own list of those files (path, mode, content), so that a renamed source is another
@@ -79,6 +84,7 @@ jobs:
         with:
           path: build/ios
           key: ${{ steps.key.outputs.key }}
+          restore-keys: ${{ (inputs.reuse_ios_cache == true || (github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main')) && format('ios-xcode-{0}-', env.XCODE_VERSION) || '' }}
           lookup-only: true
 
   ios:
@@ -169,13 +175,14 @@ jobs:
         with:
           path: build/ios
           key: ${{ needs.ios-kept.outputs.key }}
+          restore-keys: ${{ (inputs.reuse_ios_cache == true || (github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main')) && format('ios-xcode-{0}-', env.XCODE_VERSION) || '' }}
       - uses: actions/download-artifact@v8
-        if: steps.kept.outputs.cache-hit != 'true'
+        if: steps.kept.outputs.cache-hit != 'true' && !((inputs.reuse_ios_cache == true || (github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main')) && steps.kept.outputs.cache-matched-key != '')
         with:
           name: ios
           path: build/ios
       - uses: actions/cache/save@v6
-        if: steps.kept.outputs.cache-hit != 'true'
+        if: steps.kept.outputs.cache-hit != 'true' && !((inputs.reuse_ios_cache == true || (github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main')) && steps.kept.outputs.cache-matched-key != '')
         with:
           path: build/ios
           key: ${{ needs.ios-kept.outputs.key }}
