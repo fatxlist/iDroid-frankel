@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Verify VideoDecoderLink preserves replacement socket path on close and closes listener on start error."""
+"""Verify VideoDecoderLink preserves replacement socket path on close."""
 
 from pathlib import Path
 import subprocess
