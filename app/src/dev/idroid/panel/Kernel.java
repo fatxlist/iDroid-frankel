@@ -32,6 +32,11 @@ final class Kernel {
      * (also its idle pill): --dynamic-island's mode.
      */
     static final String DYNAMIC_ISLAND = "dynamic_island_mode";
+    /**
+     * In the "panel" preferences: SpringBoard graphics and idle-power tweak profile passed via
+     * IDROID_SPRINGBOARD_PERF ("off", "scale=0.25", or "scale=0.25,blur=12,glass=light,clock=freeze").
+     */
+    static final String SPRINGBOARD_PERF = "springboard_perf_mode";
     private static final String DEFAULT_PAD_SERIAL = "F2LXJ0NN0J31";
     private static final String DEFAULT_MAC_SERIAL = "C02MAC00IDRD";
     private static final String DEVICE_IDENTITY_PATH = "private/var/db/idroid/device-identity";
@@ -399,6 +404,11 @@ final class Kernel {
             String hole = device == Device.PHONE && (display != null || !PhoneDisplay.panel(extra))
                     ? Device.cameraHole(c, display) : null;
             if (hole != null) builder.environment().put("IDROID_CAMERA_HOLE", hole);
+            if (device == Device.PHONE && !safe) {
+                String sbPerf = panelPrefs.getString(SPRINGBOARD_PERF, "off");
+                if (sbPerf != null && !sbPerf.isEmpty() && !"off".equals(sbPerf))
+                    builder.environment().put("IDROID_SPRINGBOARD_PERF", sbPerf);
+            }
             process = builder
                     .directory(home)
                     .redirectErrorStream(true)

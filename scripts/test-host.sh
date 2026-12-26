@@ -24,6 +24,7 @@ PREBUILT_TESTS="
   deviceidtest
   displaygeometrytest
   displayreleasetest
+  glassperftest
   gpuperftest
   iokittest
   isacompattest
@@ -114,6 +115,7 @@ HOST_TESTS="
   keventservicetest
   vulkanadapttest
   vulkanshimtest
+  glassperftest
   gpuperftest
   cputopotest
   iosurfacetest
@@ -308,6 +310,8 @@ if [ -x "$CXX" ]; then
   link_test keventservicetest tests/host/keventservicetest.cpp "$OBJ/kevent.o"
   spawn "$(dirname "$CXX")/clang" --target=aarch64-linux-android33 -std=gnu11 -O2 -static \
     tests/host/vulkanadapttest.c -o build/host/vulkanadapttest
+  spawn "$(dirname "$CXX")/clang" --target=aarch64-linux-android33 -std=gnu11 -O2 -static \
+    tests/host/glassperftest.c -o build/host/glassperftest
   spawn "$(dirname "$CXX")/clang" --target=aarch64-linux-android33 -std=gnu11 -O2 -static \
     tests/host/vulkanshimtest.c -o build/host/vulkanshimtest
   link_test gpuperftest    tests/host/gpuperftest.cpp

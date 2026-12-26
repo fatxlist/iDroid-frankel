@@ -605,7 +605,7 @@ void exec_affinity(const char* path) {
   if (active && !sched_setaffinity(0, sizeof original, &original)) active = nullptr;
 }
 
-// The strings added to a program's environment, into `out` (room for 20): the --system-env
+// The strings added to a program's environment, into `out` (room for 24): the --system-env
 // ones, the --guest-env ones unless --only names other programs (some daemons do not survive
 // a changed environment), and the panel's, which every program gets. Returns how many.
 int guest_env(const char* gpath, const char** out) {
@@ -640,6 +640,15 @@ int guest_env(const char* gpath, const char** out) {
       static const char* hole = getenv("IDROID_CAMERA_HOLE");
       static const std::string variable = std::string("IDROID_CAMERA_HOLE=") + (hole ? hole : "");
       if (hole) out[n++] = variable.c_str();
+      static const char* sb_perf = getenv("IDROID_SPRINGBOARD_PERF");
+      static const std::string sb_perf_var =
+          std::string("IDROID_SPRINGBOARD_PERF=") + (sb_perf ? sb_perf : "");
+      if (sb_perf && *sb_perf) {
+        bool overridden = false;
+        for (int i = 0; i < n; ++i)
+          if (std::string_view(out[i]).starts_with("IDROID_SPRINGBOARD_PERF=")) overridden = true;
+        if (!overridden) out[n++] = sb_perf_var.c_str();
+      }
     }
   }
   // Only the system Camera needs CameraUI's dual-wide zoom conversion adjusted.
@@ -2928,7 +2937,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   StringList argv;
   if (int e = copy_in_strings(a[3], &argv.data)) return trap::Sys::fail(e);
   const char* spawn_path = canonical;
-  const char* added[20];
+  const char* added[24];
   const int nadded = guest_env(spawn_path, added);
   StringList envp;
   if (int e = copy_in_strings(a[4], &envp.data, added, nadded)) return trap::Sys::fail(e);
@@ -3383,7 +3392,7 @@ trap::Sys execve(trap::Ctx& c, const uint64_t* a) {
   if (int e = validate_exec_image(canonical)) return trap::Sys::fail(e);
   StringList argv;
   if (int e = copy_in_strings(a[1], &argv.data)) return trap::Sys::fail(e);
-  const char* added[20];
+  const char* added[24];
   const int nadded = guest_env(canonical, added);
   StringList envp;
   if (int e = copy_in_strings(a[2], &envp.data, added, nadded)) return trap::Sys::fail(e);
@@ -3395,7 +3404,7 @@ trap::Sys execve(trap::Ctx& c, const uint64_t* a) {
 void exec_replace(const char* gpath_in, const char* const* argv) {
   char hpath[path::kMax], canonical[path::kMax];
   if (path::resolve(gpath_in, true, hpath, canonical) != 0) snprintf(canonical, sizeof canonical, "%s", gpath_in);
-  const char* env[22];
+  const char* env[26];
   int n = 0;
   env[n++] = "PATH=/usr/bin:/bin:/usr/sbin:/sbin";
   n += guest_env(canonical, env + n);

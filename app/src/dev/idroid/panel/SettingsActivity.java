@@ -846,6 +846,7 @@ public final class SettingsActivity extends Activity {
         int[] candidates = {
                 R.string.settings_theme, R.string.settings_refresh, R.string.settings_gpu_driver,
                 R.string.settings_turnip_mode, R.string.settings_dynamic_island,
+                R.string.settings_springboard_perf,
                 R.string.settings_language_app, R.string.settings_language_guest
         };
         for (int res : candidates) {
@@ -861,6 +862,7 @@ public final class SettingsActivity extends Activity {
         else if (titleRes == R.string.phone_pixel_perfect) summaryRes = R.string.phone_pixel_perfect_detail;
         else if (titleRes == R.string.settings_dynamic_island) summaryRes = R.string.settings_dynamic_island_detail;
         else if (titleRes == R.string.settings_lock_screen) summaryRes = R.string.settings_lock_screen_detail;
+        else if (titleRes == R.string.settings_springboard_perf) summaryRes = R.string.settings_springboard_perf_detail;
         else if (titleRes == R.string.safe_start) summaryRes = R.string.safe_detail;
         else if (titleRes == R.string.settings_delete_system) summaryRes = R.string.settings_delete_system_detail;
         else if (titleRes == R.string.settings_serial) summaryRes = R.string.settings_serial_detail;
@@ -1091,6 +1093,20 @@ public final class SettingsActivity extends Activity {
                     "lock screen cover sheet passcode wake sleep side button return entry "
                             + "锁屏 锁定 密码 唤醒 返回 进入 鎖定畫面 密碼",
                     Page.DISPLAY, R.drawable.ic_ui_home_display, indigo);
+            indexSetting(R.string.settings_springboard_perf,
+                    "backdrop blur glass liquid glass clock second hand scale fps gpu cpu springboard "
+                            + searchTranslations(R.string.settings_springboard_perf_off,
+                                    R.string.settings_springboard_perf_backdrop,
+                                    R.string.settings_springboard_perf_full),
+                    Page.DISPLAY, R.drawable.ic_ui_home_display, indigo);
+            String sbPerfTitle = getString(R.string.settings_springboard_perf);
+            for (int sbPerfRes : new int[] {R.string.settings_springboard_perf_off,
+                    R.string.settings_springboard_perf_backdrop,
+                    R.string.settings_springboard_perf_full}) {
+                indexOption(getString(sbPerfRes), Page.DISPLAY, sbPerfTitle,
+                        "backdrop blur glass clock " + searchTranslations(sbPerfRes),
+                        R.drawable.ic_ui_home_display, indigo);
+            }
             indexSetting(R.string.panel_guest,
                     "guest brightness dim 客户 访客 调光", Page.DISPLAY,
                     R.drawable.ic_ui_home_display, indigo);
@@ -1647,6 +1663,22 @@ public final class SettingsActivity extends Activity {
                     panelPrefs.getBoolean(LockScreen.LOCK_PREF, false),
                     (button, checked) -> panelPrefs.edit()
                             .putBoolean(LockScreen.LOCK_PREF, checked).apply());
+            String sbPerfLabel = getString(R.string.settings_springboard_perf);
+            String[] sbPerfNames = {getString(R.string.settings_springboard_perf_off),
+                    getString(R.string.settings_springboard_perf_backdrop),
+                    getString(R.string.settings_springboard_perf_full)};
+            String[] sbPerfModes = {"off", "scale=0.25", "scale=0.25,blur=12,glass=light,clock=freeze"};
+            int sbPerfNow = Math.max(0, java.util.Arrays.asList(sbPerfModes)
+                    .indexOf(panelPrefs.getString(Kernel.SPRINGBOARD_PERF, "off")));
+            LinearLayout sbPerfGroup = group(null);
+            row(sbPerfGroup, sbPerfLabel, sbPerfNames[sbPerfNow], v -> {
+                ui.choose(sbPerfLabel, sbPerfNames, sbPerfNow, which -> {
+                    if (which == sbPerfNow) return;
+                    panelPrefs.edit().putString(Kernel.SPRINGBOARD_PERF, sbPerfModes[which]).apply();
+                    render();
+                });
+            });
+            ui.footer(sbPerfGroup, getString(R.string.settings_springboard_perf_detail));
         }
         g = group(getString(R.string.panel_brightness));
         android.widget.SeekBar brightness = new android.widget.SeekBar(this);
