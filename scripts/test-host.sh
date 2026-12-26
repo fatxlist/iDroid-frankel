@@ -320,7 +320,7 @@ if [ -x "$CXX" ]; then
   link_test keventidletest tests/host/keventidletest.cpp "$OBJ/kevent.o" "$OBJ/commpage.o" "$OBJ/counter.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/log.o"
   # The system calls' own entry (trap::bsd). What it could reach and this test does not (the
   # loader, gpu, threads) is left unresolved.
-  link_test keventvnodetest -Wl,--wrap=inotify_init1,--wrap=inotify_add_watch -Wl,--unresolved-symbols=ignore-all tests/host/keventvnodetest.cpp kernel/bsd.cpp "$OBJ"/*.o
+  link_test keventvnodetest -Wl,--wrap=inotify_init1,--wrap=inotify_add_watch -Wl,--unresolved-symbols=ignore-all tests/host/keventvnodetest.cpp "$OBJ"/*.o
   link_test signalkevtest tests/host/signalkevtest.cpp "$OBJ/kevent.o" "$OBJ/commpage.o" "$OBJ/counter.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/log.o"
   link_test keventdeletetest tests/host/keventdeletetest.cpp
   link_test keventservicetest tests/host/keventservicetest.cpp "$OBJ/kevent.o"
