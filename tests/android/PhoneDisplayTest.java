@@ -297,5 +297,12 @@ public final class PhoneDisplayTest {
                 || PhoneDisplay.cameraHole(1170, 2532, 3, 0, 0, 1600, 2400, 764, 30, 836, 102) != null
                 || PhoneDisplay.cameraHole(1170, 2532, 3, 0, 0, 1812, 2176, 870, 30, 942, 102) != null)
             throw new AssertionError("no camera hole to line up with");
+        // Cutouts touching the top edge wider than they are deep, sitting closer than 2 pt to the
+        // top edge, or taller than a stock Dynamic Island (36.67 pt) must stay stock (#5128).
+        if (PhoneDisplay.cameraHole(1080, 2400, 3, 0, 0, 1080, 2400, 470, 0, 610, 126) != null
+                || PhoneDisplay.cameraHole(1080, 2400, 3, 0, 0, 1080, 2400, 498, 3, 582, 87) != null
+                || PhoneDisplay.cameraHole(1080, 2400, 3, 0, 0, 1080, 2400, 495, 12, 585, 126) != null
+                || PhoneDisplay.cameraHole(1080, 2400, 3, 0, 1, 2400, 1080, 0, 470, 126, 610) != null)
+            throw new AssertionError("oversized or top-pinned cutout must not override island");
     }
 }

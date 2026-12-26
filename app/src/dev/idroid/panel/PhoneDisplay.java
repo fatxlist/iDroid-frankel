@@ -132,9 +132,12 @@ final class PhoneDisplay {
         // may leave at most the same seam on the sides. Pillarboxed tablets and foldables stay stock.
         if (area - height * ratio > 2 * point || panelWidth - width * ratio > 2 * point) return null;
         float across = right - left;
-        if (top <= 0) top = Math.max(0, bottom - across);
-        if (across <= 0 || across > panelWidth * 0.3f || bottom <= top
-                || bottom > panelHeight * 0.08f
+        if (top <= 0) top = bottom - across;
+        // Reject cutouts still touching the top edge (notches or top-anchored OEM padding boxes
+        // wider than they are deep) or taller than a stock Dynamic Island (36.67 pt), which would
+        // pin the pill to y = 0 and inflate it past stock size (#5128).
+        if (top < 2 * point || across <= 0 || across > panelWidth * 0.3f || bottom <= top
+                || bottom - top > 36.67f * point || bottom > panelHeight * 0.08f
                 // The guest puts the island in the middle: it still covers a hole two points off.
                 || Math.abs((left + right) / 2 - panelWidth / 2f) > 2 * point) return null;
         return String.format(java.util.Locale.ROOT, "%.2f,%.2f,%.2f",
