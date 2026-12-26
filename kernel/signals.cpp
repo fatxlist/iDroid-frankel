@@ -110,7 +110,9 @@ struct HostStart {
 void* host_start(void* p) {
   const HostStart s = *static_cast<HostStart*>(p);
   delete static_cast<HostStart*>(p);
-  threads::g_nice_reset_new_thread();
+  // Reset inherited CPU affinity independently of whether setpriority/RLIMIT_NICE is usable.
+  home_cores::reset_helper_affinity();
+  if (threads::g_nice_reset_new_thread) threads::g_nice_reset_new_thread();
   return s.main(s.arg);
 }
 }  // namespace
@@ -131,7 +133,9 @@ static int create_thread(pthread_t* t, const pthread_attr_t* attr, void* (*main)
   {
     auto placement = home_cores::before_clone();
     launch_boost::CloneGuard boost_guard;
-    HostStart* start = helper && threads::g_nice_reset_new_thread ? new HostStart{main, arg} : nullptr;
+    const bool need_reset =
+        helper && (threads::g_nice_reset_new_thread || home_cores::has_helper_reset());
+    HostStart* start = need_reset ? new HostStart{main, arg} : nullptr;
     r = start ? pthread_create(t, attr, host_start, start) : pthread_create(t, attr, main, arg);
     if (r) delete start;
   }
