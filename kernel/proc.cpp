@@ -2501,8 +2501,8 @@ namespace {
 // at work (dirty_control), and this looks and kills in one hold of it, so one that has said so
 // is not killed as an idle one. Returns whether it was killed.
 bool shed_picked(int32_t pid, pid_t host, int tier, long pct, const ShedLevels& levels,
-                 int64_t now, bool swap_daemons = false, bool allow_early_appex = true,
-                 bool allow_idle_daemon = false) {
+                 int64_t now, bool allow_idle_daemon = false, bool swap_daemons = false,
+                 bool allow_early_appex = true) {
   shm::Hold h(g->lock);
   Proc* p = by_pid(pid);
   if (!p || p->exited || p->host_pid != host) return false;
@@ -2829,8 +2829,8 @@ void shed_under_pressure() {
       }
       if (!history.may_shed(victims[i].path, now, severe)) continue;
       if (!shed_picked(victims[i].pid, victims[i].host, tier, pct, levels, now,
-                       swap_daemons, allow_early_appex,
-                       victims[i].from_swap_policy && sp.shed_idle_daemons)) {
+                       victims[i].from_swap_policy && sp.shed_idle_daemons, swap_daemons,
+                       allow_early_appex)) {
         continue;
       }
       if (charge_swap) {
