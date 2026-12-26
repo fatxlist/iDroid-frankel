@@ -16,7 +16,7 @@ Subject: [PATCH] Runtime: non-coherent dma-buf import and in-block MOD_LINEAR
  8 files changed, 269 insertions(+), 24 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
-index 29cb3a6..ac989e8 100644
+index 29cb3a63d1bd63df74e9a6f356b330237bdbdd35..ac989e8c89d36c66da90c68e8a58738ebf4f3c6c 100644
 --- a/crates/metal2vulkan-runtime/src/device.rs
 +++ b/crates/metal2vulkan-runtime/src/device.rs
 @@ -378,6 +378,10 @@ pub(crate) struct Core {
@@ -77,7 +77,7 @@ index 29cb3a6..ac989e8 100644
              multisample_stencil_copy: (capabilities.driver_bugs)
                  .contains(&DriverBug::MultisampleStencilCopy),
 diff --git a/crates/metal2vulkan-runtime/src/driver_bugs.rs b/crates/metal2vulkan-runtime/src/driver_bugs.rs
-index 12b30a5..7bccdb0 100644
+index 12b30a59334639d2683f2e4a488714f1c88073a1..7bccdb02f7a420de4405497c237014575e9cbf59 100644
 --- a/crates/metal2vulkan-runtime/src/driver_bugs.rs
 +++ b/crates/metal2vulkan-runtime/src/driver_bugs.rs
 @@ -109,6 +109,16 @@ const ROWS: &[Row] = rows! {
@@ -98,7 +98,7 @@ index 12b30a5..7bccdb0 100644
      // writes the colour of the fragments its fragment shader demoted where the shader needs the
      // quad (a derivative, an interpolation at an offset) and a neighbour in the quad lives, and a
 diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
-index 6d97ff4..b6005f7 100644
+index 6d97ff4e9f0a49bc5976da00055fe8f400bb7ff4..b6005f73e39479bea8684860e56f893542ad35c0 100644
 --- a/crates/metal2vulkan-runtime/src/floor.rs
 +++ b/crates/metal2vulkan-runtime/src/floor.rs
 @@ -1488,6 +1488,13 @@ pub enum DriverBug {
@@ -116,7 +116,7 @@ index 6d97ff4..b6005f7 100644
  
  /// No Metal counterpart: one item of the floor that a device lacks.
 diff --git a/crates/metal2vulkan-runtime/src/import.rs b/crates/metal2vulkan-runtime/src/import.rs
-index 67f469b..68f6ce5 100644
+index 67f469b67ccb6c8ed2b5e80882c3d81eca128d00..68f6ce5e2afc6e84626087ac8dc4d648e9fc32da 100644
 --- a/crates/metal2vulkan-runtime/src/import.rs
 +++ b/crates/metal2vulkan-runtime/src/import.rs
 @@ -101,6 +101,11 @@ pub(crate) struct Imports {
@@ -290,7 +290,7 @@ index 67f469b..68f6ce5 100644
          .flatten()
  }
 diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
-index 8ee2beb..4512746 100644
+index 8ee2beb079134b3685f43f1d5052fb6622f416e8..45127463e79336f227c1d315422ccea675ca296b 100644
 --- a/crates/metal2vulkan-runtime/src/memory.rs
 +++ b/crates/metal2vulkan-runtime/src/memory.rs
 @@ -4869,6 +4869,7 @@ pub(crate) unsafe fn import(
@@ -347,7 +347,7 @@ index 8ee2beb..4512746 100644
          spilled: false,
          own: Some(own),
 diff --git a/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs b/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
-index 950c18b..f50041e 100644
+index 950c18b3e1bcad1ac4e4ef7b7bcd6f115abd394b..f50041e95e51fd8283fbb7ce5df77b29d09bbe40 100644
 --- a/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
 @@ -52,6 +52,20 @@ fn linear_filter_feature_bug_range() {
@@ -380,7 +380,7 @@ index 950c18b..f50041e 100644
          vk::DriverId::IMAGINATION_PROPRIETARY => &[
              DriverBug::MidRenderPassBarrier,
 diff --git a/crates/metal2vulkan-runtime/src/tests/import.rs b/crates/metal2vulkan-runtime/src/tests/import.rs
-index 78bd2b5..ecc9abe 100644
+index 78bd2b56ab7035a8e9327aaafdabafc5398dd705..ecc9abea08a4edef7b5385cb1ffe32f2c01d9823 100644
 --- a/crates/metal2vulkan-runtime/src/tests/import.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/import.rs
 @@ -347,6 +347,58 @@ fn host_memory_falls_back_to_non_coherent_when_coherence_is_active() {
@@ -443,7 +443,7 @@ index 78bd2b5..ecc9abe 100644
  pub(crate) mod on_device {
      use crate::memory::Release;
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index 6e8f985..2f627bb 100644
+index 6e8f985e95c3743fcae6e1c2344736468bd41b7b..2f627bbb880dd1e709457c3c567497eb60acbc15 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
 @@ -3026,7 +3026,7 @@ impl Device {

@@ -15,7 +15,7 @@ Subject: [PATCH] Allow registering external dma-bufs and track non-coherent
  7 files changed, 161 insertions(+), 3 deletions(-)
 
 diff --git a/crates/reims-vgpu-c/include/reims_vgpu.h b/crates/reims-vgpu-c/include/reims_vgpu.h
-index 75b04f8..8658650 100644
+index 75b04f8b8dee3c1faf8f77c0728f58ade5cf79f2..8658650626dc0948f343dce831d8382758933592 100644
 --- a/crates/reims-vgpu-c/include/reims_vgpu.h
 +++ b/crates/reims-vgpu-c/include/reims_vgpu.h
 @@ -1678,6 +1678,13 @@ RvgStatus rvg_graphics_device_heap_texture_size(const RvgGraphicsDevice *device,
@@ -33,7 +33,7 @@ index 75b04f8..8658650 100644
  // table is the library's: a struct_size refusal runs no destroy, and a later refusal runs it.
  // Refusals: RVG_ERR_INVALID_ARGUMENT (no config or out-pointer, no dma_read or dma_write, a
 diff --git a/crates/reims-vgpu-c/src/graphics.rs b/crates/reims-vgpu-c/src/graphics.rs
-index 97e4b08..75abf21 100644
+index 97e4b08b955d9e1653570d5ffafbc73447a81d97..75abf217922b56dc0ba5c9ec290328ea47073009 100644
 --- a/crates/reims-vgpu-c/src/graphics.rs
 +++ b/crates/reims-vgpu-c/src/graphics.rs
 @@ -1879,5 +1879,57 @@ pub unsafe extern "C" fn rvg_graphics_device_heap_texture_size(
@@ -95,7 +95,7 @@ index 97e4b08..75abf21 100644
  #[cfg(test)]
  mod tests;
 diff --git a/crates/reims-vgpu-vulkan/src/os.rs b/crates/reims-vgpu-vulkan/src/os.rs
-index 0ca8e87..f4b6edf 100644
+index 0ca8e8700b54588bbd375e01f9aa2268893b7fba..f4b6edf341017c8faf9362327acb4853cf3fe1f6 100644
 --- a/crates/reims-vgpu-vulkan/src/os.rs
 +++ b/crates/reims-vgpu-vulkan/src/os.rs
 @@ -125,7 +125,7 @@ pub use host_os::{
@@ -108,7 +108,7 @@ index 0ca8e87..f4b6edf 100644
  #[cfg(test)]
  pub(crate) use host_os::{PAGE, mapped, writable};
 diff --git a/crates/reims-vgpu-vulkan/src/os/linux.rs b/crates/reims-vgpu-vulkan/src/os/linux.rs
-index 095723f..2b6f1f4 100644
+index 095723f4b9f33d4b8c881f63e47b1004b6d058e2..2b6f1f4c7217091e051eb5dd1812ec2ecdb9ec03 100644
 --- a/crates/reims-vgpu-vulkan/src/os/linux.rs
 +++ b/crates/reims-vgpu-vulkan/src/os/linux.rs
 @@ -27,6 +27,14 @@ pub use device_lend::{
@@ -127,7 +127,7 @@ index 095723f..2b6f1f4 100644
  pub use heap_trim::make_ended;
  #[cfg(test)]
 diff --git a/crates/reims-vgpu-vulkan/src/os/linux/device_lend.rs b/crates/reims-vgpu-vulkan/src/os/linux/device_lend.rs
-index 1341fec..4429505 100644
+index 1341fecc64c48255493344a95ad5f28b005b2f1b..44295054aa11a4dff89a258f5ead289c8503cea1 100644
 --- a/crates/reims-vgpu-vulkan/src/os/linux/device_lend.rs
 +++ b/crates/reims-vgpu-vulkan/src/os/linux/device_lend.rs
 @@ -65,6 +65,28 @@ pub fn dma_buf_of_host(
@@ -160,7 +160,7 @@ index 1341fec..4429505 100644
          .map_err(|why| LendRefusal::Refused(why.to_owned()))?;
      let size = pages.iter().map(|&(_, length)| length).sum();
 diff --git a/crates/reims-vgpu-vulkan/src/os/linux/dma_buf.rs b/crates/reims-vgpu-vulkan/src/os/linux/dma_buf.rs
-index ad1417a..040e6be 100644
+index ad1417a7f6abb2ab1be798a139767e518cd12a6a..040e6be9c5c082ef52fabcd889029dd009207185 100644
 --- a/crates/reims-vgpu-vulkan/src/os/linux/dma_buf.rs
 +++ b/crates/reims-vgpu-vulkan/src/os/linux/dma_buf.rs
 @@ -297,9 +297,58 @@ fn device() -> Result<&'static OwnedFd, Refusal> {
@@ -244,7 +244,7 @@ index ad1417a..040e6be 100644
 +    }
  }
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
-index ce6efdb..f27a65f 100644
+index ce6efdb82bda03e10128da18fc9e7184b0738a86..f27a65f5e631aae85a5425a418dfaedf17cf4cb7 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
 @@ -2525,6 +2525,9 @@ fn dma_buf(
