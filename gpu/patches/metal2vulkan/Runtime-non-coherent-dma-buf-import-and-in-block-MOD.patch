@@ -1,0 +1,553 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fatxlist <fatxlist@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 00:04:50 +0400
+Subject: [PATCH] Runtime: non-coherent dma-buf import and in-block MOD_LINEAR
+ on PowerVR
+
+---
+ crates/metal2vulkan-runtime/src/device.rs     | 32 ++++++
+ .../metal2vulkan-runtime/src/driver_bugs.rs   | 10 ++
+ crates/metal2vulkan-runtime/src/floor.rs      |  7 ++
+ crates/metal2vulkan-runtime/src/import.rs     | 99 +++++++++++++++++--
+ crates/metal2vulkan-runtime/src/memory.rs     | 29 ++++--
+ .../src/tests/driver_bugs.rs                  | 15 +++
+ .../metal2vulkan-runtime/src/tests/import.rs  | 52 ++++++++++
+ crates/metal2vulkan-runtime/src/texture.rs    | 49 +++++++--
+ 8 files changed, 269 insertions(+), 24 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 29cb3a6..ac989e8 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -378,6 +378,10 @@ pub(crate) struct Core {
+     /// Restore `SAMPLED_IMAGE_FILTER_LINEAR` on linear tiling and `DRM_FORMAT_MOD_LINEAR`
+     /// features when optimal tiling supports it (`DriverBug::LinearFilterFeature`).
+     pub(crate) linear_filter_feature: bool,
++    /// Work around PowerVR 26.1@6967606 returning `externalMemoryFeatures = 0` on `DMA_BUF_EXT`
++    /// queries and ignoring `plane.offset > 0` on `DRM_FORMAT_MOD_LINEAR`
++    /// (`DriverBug::DmaBufExternalQuery`).
++    pub(crate) dma_buf_external_query: bool,
+     /// The driver-bug row `floor::DriverBug::LinearPlanePitch` applies to the device's driver
+     /// (`floor::Capabilities::driver_bugs`): a texture over a dma-buf whose explicit
+     /// `DRM_FORMAT_MOD_LINEAR` plane's pitch the driver misreads is the counted copy
+@@ -1454,10 +1458,37 @@ impl Device {
+         // a Mali that does not snoop the CPU's caches (MediaTek's Mali-G610 runs kbase's
+         // COHERENCY_NONE) offers host pointers its cached non-coherent types alone. Keep
+         // HOST_COHERENT-only everywhere else.
++        let dma_buf_external_query = capabilities
++            .driver_bugs
++            .contains(&DriverBug::DmaBufExternalQuery);
+         imports.non_coherent_host_import =
+             cfg!(all(target_os = "android", target_arch = "aarch64"))
+                 && coherence.is_some()
+                 && (arm_proprietary || driver == vk::DriverId::MESA_PANVK);
++        #[cfg(unix)]
++        {
++            imports.non_coherent_dma_buf_import =
++                cfg!(all(target_os = "android", target_arch = "aarch64"))
++                    && coherence.is_some()
++                    && (imports.non_coherent_host_import || dma_buf_external_query);
++            if imports.dma_buf.is_none()
++                && dma_buf_external_query
++                && imports.non_coherent_dma_buf_import
++                && capabilities
++                    .extensions
++                    .contains(&ash::khr::external_memory_fd::NAME)
++                && capabilities
++                    .extensions
++                    .contains(&ash::ext::external_memory_dma_buf::NAME)
++                // SAFETY: `raw` is `vk_instance`'s Vulkan 1.3 physical device.
++                && unsafe { Imports::dma_buf_compatible(vk_instance, raw) }
++            {
++                imports.dma_buf = Some(ash::khr::external_memory_fd::Device::new(
++                    vk_instance,
++                    &device,
++                ));
++            }
++        }
+         let resolve_modes = ResolveModes {
+             depth: vulkan12.supported_depth_resolve_modes,
+             stencil: vulkan12.supported_stencil_resolve_modes,
+@@ -1569,6 +1600,7 @@ impl Device {
+                 .contains(&DriverBug::MidRenderPassBarrier),
+             linear_filter_feature: (capabilities.driver_bugs)
+                 .contains(&DriverBug::LinearFilterFeature),
++            dma_buf_external_query,
+             linear_plane_pitch: (capabilities.driver_bugs).contains(&DriverBug::LinearPlanePitch),
+             multisample_stencil_copy: (capabilities.driver_bugs)
+                 .contains(&DriverBug::MultisampleStencilCopy),
+diff --git a/crates/metal2vulkan-runtime/src/driver_bugs.rs b/crates/metal2vulkan-runtime/src/driver_bugs.rs
+index 12b30a5..7bccdb0 100644
+--- a/crates/metal2vulkan-runtime/src/driver_bugs.rs
++++ b/crates/metal2vulkan-runtime/src/driver_bugs.rs
+@@ -109,6 +109,16 @@ const ROWS: &[Row] = rows! {
+         repro: "https://github.com/fatxlist/iFrankel/blob/main/docs/baseline.md",
+         dies: "linear_filter_feature_bug_range",
+     },
++    // PowerVR DXT 26.1@6967606 returns externalMemoryFeatures = 0 on DMA_BUF_EXT buffer/image
++    // queries and ignores plane.offset > 0 on DRM_FORMAT_MOD_LINEAR, while non-coherent dma-buf
++    // import + Explicit::InBlock binding passes exact pixel readback. Only this build verified.
++    DriverBug {
++        bug: DriverBug::DmaBufExternalQuery,
++        driver: vk::DriverId::IMAGINATION_PROPRIETARY,
++        versions: 0x006a_5136..0x006a_5137,
++        repro: "https://github.com/fatxlist/iFrankel/blob/main/docs/baseline.md",
++        dies: "dma_buf_external_query_bug_range",
++    },
+     // AMD's open-source driver (AMDVLK): a `VkPipeline` linked from graphics pipeline libraries
+     // writes the colour of the fragments its fragment shader demoted where the shader needs the
+     // quad (a derivative, an interpolation at an offset) and a neighbour in the quad lives, and a
+diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
+index 6d97ff4..b6005f7 100644
+--- a/crates/metal2vulkan-runtime/src/floor.rs
++++ b/crates/metal2vulkan-runtime/src/floor.rs
+@@ -1488,6 +1488,13 @@ pub enum DriverBug {
+     /// works. Restore the bit when the linear tiling has `SAMPLED_IMAGE` and optimal tiling has
+     /// `SAMPLED_IMAGE_FILTER_LINEAR`.
+     LinearFilterFeature,
++    /// PowerVR 26.1@6967606 reports `externalMemoryFeatures = 0` on `DMA_BUF_EXT` external buffer
++    /// and image format queries (even while `compatibleHandleTypes` lists `DMA_BUF_EXT` for
++    /// buffers and `vkCreateImage` / `vkAllocateMemory` succeed), and ignores `plane.offset > 0`
++    /// on `DRM_FORMAT_MOD_LINEAR` images. Use non-coherent `dma-buf` import and bind
++    /// `DRM_FORMAT_MOD_LINEAR` images directly in the imported block at `base + at` with
++    /// `plane.offset = 0` (`Explicit::InBlock`).
++    DmaBufExternalQuery,
+ }
+ 
+ /// No Metal counterpart: one item of the floor that a device lacks.
+diff --git a/crates/metal2vulkan-runtime/src/import.rs b/crates/metal2vulkan-runtime/src/import.rs
+index 67f469b..68f6ce5 100644
+--- a/crates/metal2vulkan-runtime/src/import.rs
++++ b/crates/metal2vulkan-runtime/src/import.rs
+@@ -101,6 +101,11 @@ pub(crate) struct Imports {
+     /// in-place via `vkMapMemory` and maintained by `Coherence` (gated in `device.rs` to
+     /// aarch64 Android PIPT caches + ARM proprietary Mali driver with active Shared coherence).
+     pub(crate) non_coherent_host_import: bool,
++    /// Whether dma-buf imports may fall back to a non-coherent `HOST_VISIBLE` type mapped via
++    /// `vkMapMemory` and maintained by `Coherence` (gated in `device.rs` to aarch64 Android PIPT
++    /// caches + Imagination/Mali drivers with active Shared coherence).
++    #[cfg(unix)]
++    pub(crate) non_coherent_dma_buf_import: bool,
+     /// What the dma-buf rule reads of the device's memory types ([`dma_buf_type`]).
+     #[cfg(unix)]
+     pub(crate) dma_buf_types: DmaBufTypes,
+@@ -112,6 +117,10 @@ pub(crate) struct Imports {
+ pub(crate) struct DmaBufTypes {
+     /// The host-visible and host-coherent types, one bit each.
+     pub(crate) coherent: u32,
++    /// The host-visible types (coherent or not), one bit each.
++    pub(crate) host_visible: u32,
++    /// The host-visible and host-cached types, one bit each.
++    pub(crate) host_cached: u32,
+     /// The device-local types, one bit each.
+     pub(crate) device_local: u32,
+     /// For each type, the types of its heap, one bit each; 0 past the device's types.
+@@ -138,6 +147,10 @@ impl DmaBufTypes {
+         });
+         DmaBufTypes {
+             coherent: with(COHERENT),
++            host_visible: with(vk::MemoryPropertyFlags::HOST_VISIBLE),
++            host_cached: with(
++                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_CACHED,
++            ),
+             device_local: with(vk::MemoryPropertyFlags::DEVICE_LOCAL),
+             heaps,
+         }
+@@ -226,10 +239,42 @@ impl Imports {
+             host_cached,
+             non_coherent_host_import,
+             #[cfg(unix)]
++            non_coherent_dma_buf_import: false,
++            #[cfg(unix)]
+             dma_buf_types,
+         }
+     }
+ 
++    /// Whether `vkGetPhysicalDeviceExternalBufferProperties` for `DMA_BUF_EXT` lists
++    /// `DMA_BUF_EXT` in `compatible_handle_types` (even when a driver bug leaves
++    /// `external_memory_features` at 0, as on PowerVR 26.1@6967606).
++    ///
++    /// # Safety
++    ///
++    /// `physical` is `instance`'s, of Vulkan 1.3.
++    #[cfg(unix)]
++    pub(crate) unsafe fn dma_buf_compatible(
++        instance: &ash::Instance,
++        physical: vk::PhysicalDevice,
++    ) -> bool {
++        let info = vk::PhysicalDeviceExternalBufferInfo::default()
++            .usage(floor::BUFFER_USAGE)
++            .handle_type(ImportHandle::DmaBuf.vk());
++        let mut properties = vk::ExternalBufferProperties::default();
++        // SAFETY: the caller's.
++        unsafe {
++            instance.get_physical_device_external_buffer_properties(
++                physical,
++                &info,
++                &mut properties,
++            )
++        };
++        properties
++            .external_memory_properties
++            .compatible_handle_types
++            .contains(ImportHandle::DmaBuf.vk())
++    }
++
+     /// The imports with the sparse binding of dma-bufs, where the device was made with it (`binds`,
+     /// [`binds_dma_bufs`]'s answer) and its granule holds ([`Sparse::new`]), its buffers made for
+     /// capture and replay where that answer says so and their granule holds too; `space` is its
+@@ -747,7 +792,24 @@ pub(crate) fn dma_buf_type(
+     listed: u32,
+     types: &DmaBufTypes,
+ ) -> Result<u32, Limit> {
+-    if !shared_coherent {
++    dma_buf_type_for(handle, shared_coherent, false, offered, listed, types).map(|(index, _)| index)
++}
++
++/// Dma-buf memory type selection returning `(memory_type_index, vk_mapped)`.
++/// When `shared_coherent` is true, keeps the coherent-only rule (`vk_mapped = false`).
++/// When `!shared_coherent` and `allow_non_coherent` is true, selects a `HOST_VISIBLE` type
++/// (preferring `HOST_CACHED` and `DEVICE_LOCAL` in the first offered type's heap) with
++/// `vk_mapped = true` so `Coherence` maintains caches across PIPT virtual aliases.
++#[cfg(unix)]
++pub(crate) fn dma_buf_type_for(
++    handle: ImportHandle,
++    shared_coherent: bool,
++    allow_non_coherent: bool,
++    offered: u32,
++    listed: u32,
++    types: &DmaBufTypes,
++) -> Result<(u32, bool), Limit> {
++    if !shared_coherent && !allow_non_coherent {
+         return Err(Limit::ImportCoherence { handle });
+     }
+     let refused = Limit::ImportType {
+@@ -760,14 +822,30 @@ pub(crate) fn dma_buf_type(
+         return Err(refused);
+     };
+     let lead = 1 << first;
+-    if listed & types.coherent & lead != 0 {
+-        return Ok(first);
++    if shared_coherent {
++        if listed & types.coherent & lead != 0 {
++            return Ok((first, false));
++        }
++        if types.device_local & lead == 0 {
++            return Err(refused);
++        }
++        let taken = offered & listed & types.coherent & types.device_local & heap;
++        return (taken != 0)
++            .then(|| (taken.trailing_zeros(), false))
++            .ok_or(refused);
+     }
+-    if types.device_local & lead == 0 {
+-        return Err(refused);
++    let avail = offered & listed;
++    for bits in [
++        avail & types.host_cached & types.device_local & heap,
++        avail & types.host_cached,
++        avail & types.host_visible & types.device_local & heap,
++        avail & types.host_visible,
++    ] {
++        if bits != 0 {
++            return Ok((bits.trailing_zeros(), true));
++        }
+     }
+-    let taken = offered & listed & types.coherent & types.device_local & heap;
+-    (taken != 0).then(|| taken.trailing_zeros()).ok_or(refused)
++    Err(refused)
+ }
+ 
+ /// The host-memory rule: the first type the pointer's query `offered` that the buffer's
+@@ -915,9 +993,10 @@ impl Device {
+         let offered = properties.memory_type_bits;
+         let shared_coherent = core.coherence.is_none();
+         let listed = needs.memory_type_bits;
+-        let index = dma_buf_type(
++        let (index, vk_mapped) = dma_buf_type_for(
+             handle,
+             shared_coherent,
++            core.imports.non_coherent_dma_buf_import,
+             offered,
+             listed,
+             &core.imports.dma_buf_types,
+@@ -942,7 +1021,7 @@ impl Device {
+             memory_type: index,
+             bytes: len,
+             bound: Err(unreplayable),
+-            vk_mapped: false,
++            vk_mapped,
+         };
+         match unsafe { memory::import(core, &info, length, handle.vk(), None, own) } {
+             Ok(memory) => {
+@@ -1632,7 +1711,7 @@ fn check_guest_length(
+ #[cfg(unix)]
+ fn explicit_fd(core: &Core, fd: &std::os::fd::OwnedFd) -> Option<std::os::fd::OwnedFd> {
+     use std::os::fd::AsFd;
+-    (core.exports.foreign && core.exports.modifiers)
++    (!core.dma_buf_external_query && core.exports.foreign && core.exports.modifiers)
+         .then(|| duplicate(core, fd.as_fd()))
+         .flatten()
+ }
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index 8ee2beb..4512746 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -4869,6 +4869,7 @@ pub(crate) unsafe fn import(
+         }));
+     }
+     let (id, allocation) = core.pool.own_numbers();
++    let mut final_mapping = mapping;
+     if matches!(
+         own,
+         Own::Import {
+@@ -4887,15 +4888,29 @@ pub(crate) unsafe fn import(
+                 }));
+             }
+         };
+-        // Require the driver to map the imported host pages in-place at the caller's pointer
+-        // rather than a separate bounce mapping so vkFlushMappedMemoryRanges /
+-        // vkInvalidateMappedMemoryRanges cover accesses through the caller's pointer and any
+-        // shared-page alias (e.g. a cross-process memfd mapping on PIPT caches).
+-        if !mapping.is_some_and(|m| m.get().as_ptr().cast() == mapped) {
++        if let Some(m) = mapping {
++            // Require the driver to map imported host pages in-place at the caller's pointer
++            // rather than a separate bounce mapping so vkFlushMappedMemoryRanges /
++            // vkInvalidateMappedMemoryRanges cover accesses through the caller's pointer and any
++            // shared-page alias (e.g. a cross-process memfd mapping on PIPT caches).
++            if m.get().as_ptr().cast() != mapped {
++                // SAFETY: `memory` was just mapped above and nothing uses it yet.
++                unsafe { device.unmap_memory(memory) };
++                return Err(undo(Error::Limit(Limit::ImportType {
++                    handle: crate::ImportHandle::HostMemory,
++                    offered: 1 << info.memory_type_index,
++                    listed: 1 << info.memory_type_index,
++                })));
++            }
++        } else if let Some(ptr) = NonNull::new(mapped.cast()) {
++            // For dma-buf imports on PIPT caches, store the mapped alias so `Coherence`
++            // flushes/invalidates the underlying physical pages to Point of Coherency.
++            final_mapping = Some(Mapping::new(ptr));
++        } else {
+             // SAFETY: `memory` was just mapped above and nothing uses it yet.
+             unsafe { device.unmap_memory(memory) };
+             return Err(undo(Error::Limit(Limit::ImportType {
+-                handle: crate::ImportHandle::HostMemory,
++                handle: crate::ImportHandle::DmaBuf,
+                 offered: 1 << info.memory_type_index,
+                 listed: 1 << info.memory_type_index,
+             })));
+@@ -4924,7 +4939,7 @@ pub(crate) unsafe fn import(
+         base: 0,
+         buffer,
+         address,
+-        mapping,
++        mapping: final_mapping,
+         device_local: core.device_local & (1 << info.memory_type_index) != 0,
+         spilled: false,
+         own: Some(own),
+diff --git a/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs b/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
+index 950c18b..f50041e 100644
+--- a/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
++++ b/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
+@@ -52,6 +52,20 @@ fn linear_filter_feature_bug_range() {
+     ));
+ }
+ 
++#[test]
++fn dma_buf_external_query_bug_range() {
++    let driver = vk::DriverId::IMAGINATION_PROPRIETARY;
++    let affected =
++        |id, version| applying_to(id, version, b"").contains(&DriverBug::DmaBufExternalQuery);
++    assert!(!affected(driver, 0x006a_5135));
++    assert!(affected(driver, 0x006a_5136));
++    assert!(!affected(driver, 0x006a_5137));
++    assert!(!affected(
++        vk::DriverId::IMAGINATION_OPEN_SOURCE_MESA,
++        0x006a_5136
++    ));
++}
++
+ #[test]
+ fn linear_filter_feature_restores_only_filterable_sampled_formats() {
+     use crate::device::with_linear_filter;
+@@ -151,6 +165,7 @@ fn rows_of(driver: vk::DriverId, version: u32) -> &'static [DriverBug] {
+             DriverBug::SecondaryInDynamicRendering,
+             DriverBug::MidRenderPassBarrier,
+             DriverBug::LinearFilterFeature,
++            DriverBug::DmaBufExternalQuery,
+         ],
+         vk::DriverId::IMAGINATION_PROPRIETARY => &[
+             DriverBug::MidRenderPassBarrier,
+diff --git a/crates/metal2vulkan-runtime/src/tests/import.rs b/crates/metal2vulkan-runtime/src/tests/import.rs
+index 78bd2b5..ecc9abe 100644
+--- a/crates/metal2vulkan-runtime/src/tests/import.rs
++++ b/crates/metal2vulkan-runtime/src/tests/import.rs
+@@ -347,6 +347,58 @@ fn host_memory_falls_back_to_non_coherent_when_coherence_is_active() {
+     );
+ }
+ 
++#[cfg(unix)]
++#[test]
++fn dma_buf_type_for_handles_coherent_and_non_coherent_imports() {
++    let mut heaps = [0u32; ash::vk::MAX_MEMORY_TYPES];
++    heaps[0] = 0b111;
++    heaps[1] = 0b111;
++    heaps[2] = 0b111;
++    let types = crate::import::DmaBufTypes {
++        coherent: 0b001,
++        host_visible: 0b111,
++        host_cached: 0b100,
++        device_local: 0b101,
++        heaps,
++    };
++    // Coherent path stays unchanged with vk_mapped = false.
++    assert_eq!(
++        crate::import::dma_buf_type_for(ImportHandle::DmaBuf, true, true, 0b001, 0b111, &types),
++        Ok((0, false))
++    );
++    // Non-coherent without opt-in returns ImportCoherence.
++    assert_eq!(
++        crate::import::dma_buf_type_for(ImportHandle::DmaBuf, false, false, 0b110, 0b111, &types),
++        Err(Limit::ImportCoherence {
++            handle: ImportHandle::DmaBuf
++        })
++    );
++    // Non-coherent with opt-in selects HOST_VISIBLE | HOST_CACHED | DEVICE_LOCAL with vk_mapped = true.
++    assert_eq!(
++        crate::import::dma_buf_type_for(ImportHandle::DmaBuf, false, true, 0b110, 0b111, &types),
++        Ok((2, true))
++    );
++    // No HOST_VISIBLE offered returns ImportType.
++    let mut dev_only_types = types;
++    dev_only_types.host_visible = 0b001;
++    dev_only_types.host_cached = 0;
++    assert_eq!(
++        crate::import::dma_buf_type_for(
++            ImportHandle::DmaBuf,
++            false,
++            true,
++            0b010,
++            0b111,
++            &dev_only_types
++        ),
++        Err(Limit::ImportType {
++            handle: ImportHandle::DmaBuf,
++            offered: 0b010,
++            listed: 0b111,
++        })
++    );
++}
++
+ #[cfg(any(m2v_gpu, m2v_cpu_icd))]
+ pub(crate) mod on_device {
+     use crate::memory::Release;
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 6e8f985..2f627bb 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -3026,7 +3026,7 @@ impl Device {
+             Ok(laid) => laid,
+             Err(cause) => return Ok(Some(cause)),
+         };
+-        let over = over_bind(d, usage, &plan, ground, rows, laid);
++        let over = over_bind(d, usage, &plan, ground, rows, laid, core.dma_buf_external_query);
+         let fit = fit_linear(&mut plan, over.bind, |plan, bind| {
+             // SAFETY: the device is live, and `plan` was checked against its image format query;
+             // no image is bound.
+@@ -3218,7 +3218,15 @@ impl Device {
+             (Source::Over(..), None) => (Bind::Pooled, None),
+             (Source::Over(buffer, offset, bytes_per_row, _), Some(laid)) => {
+                 let ground = Ground::of(core, buffer);
+-                let over = over_bind(&d, usage, &plan, &ground, (offset, bytes_per_row), laid);
++                let over = over_bind(
++                    &d,
++                    usage,
++                    &plan,
++                    &ground,
++                    (offset, bytes_per_row),
++                    laid,
++                    core.dma_buf_external_query,
++                );
+                 // The host reaches the image's memory too: general, from preinitialized, the
+                 // layout of bytes the host wrote. Over an import the image is made with the
+                 // import's handle, so undefined (`VUID-VkImageCreateInfo-pNext-01443`), and its
+@@ -4274,6 +4282,16 @@ fn check_over(
+     // one other in-place image an import takes before the copy, for the plan and for its plain
+     // form alike.
+     let route = |plan: &Plan| {
++        if matches!(base, Laid::DmaBuf { explicit: false })
++            && core.dma_buf_external_query
++            && core.exports.modifiers
++            && explicit_host_usage_allowed(plan.linear_usage())
++        {
++            let explicit = Laid::DmaBuf { explicit: true };
++            if held(plan, explicit) == (true, true) {
++                return (explicit, true, true);
++            }
++        }
+         let (extent, features) = held(plan, base);
+         let explicit = match base {
+             Laid::DmaBuf { explicit: false } => Some(Laid::DmaBuf { explicit: true }),
+@@ -4294,9 +4312,13 @@ fn check_over(
+     };
+     // The explicit image's own import takes a duplicate of the block's fd of the dma-buf
+     // (`memory::Block::dma_buf`), which a block whose import found no fd to spare holds none of
+-    // ([`OverCause::Allocations`]).
+-    let spent =
+-        |laid: Laid| matches!(laid, Laid::DmaBuf { explicit: true }) && ground.dma_buf.is_none();
++    // ([`OverCause::Allocations`]). With `dma_buf_external_query` (`Explicit::InBlock`), no
++    // duplicate fd is needed.
++    let spent = |laid: Laid| {
++        matches!(laid, Laid::DmaBuf { explicit: true })
++            && !core.dma_buf_external_query
++            && ground.dma_buf.is_none()
++    };
+     let (laid, extent, features) = route(plan);
+     let (linear, _) = tiling_features(core, laid, plan.format);
+     // An extended plan whose in-place image the device makes plain but not extended (its linear
+@@ -4703,7 +4725,10 @@ fn tiling_features(
+ /// bar.
+ fn laid_extent(core: &Core, shape: &Shape, plan: &Plan, laid: Laid) -> Option<vk::Extent3D> {
+     let (handle, dedicated_ok) = match laid {
+-        Laid::DmaBuf { explicit: true } => (vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT, true),
++        Laid::DmaBuf { explicit: true } => (
++            vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT,
++            !core.dma_buf_external_query,
++        ),
+         Laid::HostMemory { explicit: true } => (
+             vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT,
+             false,
+@@ -4765,6 +4790,13 @@ fn imported_extent(
+     .ok()?;
+     let max = properties.image_format_properties.max_extent;
+     let memory = answer.external_memory_properties;
++    if core.dma_buf_external_query
++        && handle == vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT
++        && memory.external_memory_features.is_empty()
++        && memory.compatible_handle_types.is_empty()
++    {
++        return Some((max, vk::ExternalMemoryFeatureFlags::IMPORTABLE));
++    }
+     (memory.compatible_handle_types.contains(handle))
+         .then_some((max, memory.external_memory_features))
+ }
+@@ -7139,14 +7171,17 @@ fn over_bind(
+     ground: &Ground,
+     (offset, bytes_per_row): (u64, u64),
+     laid: Laid,
++    dma_buf_in_block: bool,
+ ) -> OverBind {
+     let at = ground.at + offset;
+     let rows = u64::from(d.height) * bytes_per_row;
+     let reach = render_reach(rows, ground.length - offset);
+-    let dma_buf = (ground.dma_buf).filter(|_| matches!(laid, Laid::DmaBuf { explicit: true }));
++    let dma_buf = (ground.dma_buf)
++        .filter(|_| !dma_buf_in_block && matches!(laid, Laid::DmaBuf { explicit: true }));
+     let restore_limit = matches!(laid, Laid::HostMemory { .. }).then_some(ground.length - offset);
+     let explicit = match laid {
+         Laid::HostMemory { explicit: true } => Explicit::InBlock,
++        Laid::DmaBuf { explicit: true } if dma_buf_in_block => Explicit::InBlock,
+         _ => dma_buf.map_or(Explicit::None, Explicit::DmaBuf),
+     };
+     OverBind {

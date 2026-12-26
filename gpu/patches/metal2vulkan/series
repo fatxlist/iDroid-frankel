@@ -91,3 +91,4 @@ Runtime-avoid-mid-render-pass-barriers-on-PowerVR.patch
 AIR-bind-program-scope-textures-and-samplers-as-para.patch
 Runtime-tighten-idle-pool-bounds-and-retry-vkCreateB.patch
 Runtime-restore-linear-filter-feature-and-v1-DRM-mod.patch
+Runtime-non-coherent-dma-buf-import-and-in-block-MOD.patch

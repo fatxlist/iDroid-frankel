@@ -1,0 +1,269 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fatxlist <fatxlist@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 00:06:13 +0400
+Subject: [PATCH] Allow registering external dma-bufs and track non-coherent
+ dma-buf imports
+
+---
+ crates/reims-vgpu-c/include/reims_vgpu.h      |  7 ++
+ crates/reims-vgpu-c/src/graphics.rs           | 52 ++++++++++++++
+ crates/reims-vgpu-vulkan/src/os.rs            |  2 +-
+ crates/reims-vgpu-vulkan/src/os/linux.rs      |  8 +++
+ .../src/os/linux/device_lend.rs               | 22 ++++++
+ .../reims-vgpu-vulkan/src/os/linux/dma_buf.rs | 67 ++++++++++++++++++-
+ .../src/rt_platform/buffer.rs                 |  6 ++
+ 7 files changed, 161 insertions(+), 3 deletions(-)
+
+diff --git a/crates/reims-vgpu-c/include/reims_vgpu.h b/crates/reims-vgpu-c/include/reims_vgpu.h
+index 75b04f8..8658650 100644
+--- a/crates/reims-vgpu-c/include/reims_vgpu.h
++++ b/crates/reims-vgpu-c/include/reims_vgpu.h
+@@ -1678,6 +1678,13 @@ RvgStatus rvg_graphics_device_heap_texture_size(const RvgGraphicsDevice *device,
+                                                 uint8_t *answer_out,
+                                                 size_t answer_cap);
+ 
++// Registers an externally allocated dma-buf `fd` backing `[host_address, host_address + length)`
++// so Vulkan imports reuse it directly without `/dev/udmabuf`.
++void rvg_register_dmabuf(void *host_address, uint64_t length, int fd);
++
++// Unregisters a dma-buf previously registered for `[host_address, host_address + length)`.
++void rvg_unregister_dmabuf(void *host_address, uint64_t length);
++
+ // A new Wi-Fi device, as the chip comes out of reset. Its config and table are read before the
+ // table is the library's: a struct_size refusal runs no destroy, and a later refusal runs it.
+ // Refusals: RVG_ERR_INVALID_ARGUMENT (no config or out-pointer, no dma_read or dma_write, a
+diff --git a/crates/reims-vgpu-c/src/graphics.rs b/crates/reims-vgpu-c/src/graphics.rs
+index 97e4b08..75abf21 100644
+--- a/crates/reims-vgpu-c/src/graphics.rs
++++ b/crates/reims-vgpu-c/src/graphics.rs
+@@ -1879,5 +1879,57 @@ pub unsafe extern "C" fn rvg_graphics_device_heap_texture_size(
+     })
+ }
+ 
++/// Registers an externally allocated dma-buf `fd` backing `[host_address, host_address + length)`.
++///
++/// # Safety
++/// `host_address` is either NULL or a host address range `[host_address, host_address + length)`.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn rvg_register_dmabuf(
++    host_address: *mut std::ffi::c_void,
++    length: u64,
++    fd: std::ffi::c_int,
++) {
++    #[cfg(any(target_os = "linux", target_os = "android"))]
++    {
++        if host_address.is_null() || length == 0 || fd < 0 {
++            return;
++        }
++        // SAFETY: `fd` is checked non-negative; `F_DUPFD_CLOEXEC` creates a duplicate owned by us.
++        let dup = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
++        if dup >= 0 {
++            // SAFETY: `dup` is a freshly duplicated open file descriptor.
++            let owned = unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(dup) };
++            reims_vgpu_vulkan::os::register_external_dmabuf(
++                host_address as usize as u64,
++                length,
++                owned,
++            );
++        }
++    }
++    #[cfg(not(any(target_os = "linux", target_os = "android")))]
++    {
++        let _ = (host_address, length, fd);
++    }
++}
++
++/// Unregisters an external dma-buf previously registered for `[host_address, host_address + length)`.
++///
++/// # Safety
++/// `host_address` is either NULL or a host address range `[host_address, host_address + length)`.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn rvg_unregister_dmabuf(host_address: *mut std::ffi::c_void, length: u64) {
++    #[cfg(any(target_os = "linux", target_os = "android"))]
++    {
++        if host_address.is_null() || length == 0 {
++            return;
++        }
++        reims_vgpu_vulkan::os::unregister_external_dmabuf(host_address as usize as u64, length);
++    }
++    #[cfg(not(any(target_os = "linux", target_os = "android")))]
++    {
++        let _ = (host_address, length);
++    }
++}
++
+ #[cfg(test)]
+ mod tests;
+diff --git a/crates/reims-vgpu-vulkan/src/os.rs b/crates/reims-vgpu-vulkan/src/os.rs
+index 0ca8e87..f4b6edf 100644
+--- a/crates/reims-vgpu-vulkan/src/os.rs
++++ b/crates/reims-vgpu-vulkan/src/os.rs
+@@ -125,7 +125,7 @@ pub use host_os::{
+ #[cfg(any(target_os = "linux", target_os = "android"))]
+ pub use host_os::{
+     LendRefusal, LentDmaBuf, MappingsHeld, dma_buf_of_host, hold_mappings, map_for_pointer,
+-    mappings_held,
++    mappings_held, register_external_dmabuf, unregister_external_dmabuf,
+ };
+ #[cfg(test)]
+ pub(crate) use host_os::{PAGE, mapped, writable};
+diff --git a/crates/reims-vgpu-vulkan/src/os/linux.rs b/crates/reims-vgpu-vulkan/src/os/linux.rs
+index 095723f..2b6f1f4 100644
+--- a/crates/reims-vgpu-vulkan/src/os/linux.rs
++++ b/crates/reims-vgpu-vulkan/src/os/linux.rs
+@@ -27,6 +27,14 @@ pub use device_lend::{
+     mappings_held,
+ };
+ pub(crate) use device_lend::{dma_bufs_of_host, through_dma_bufs};
++
++pub fn register_external_dmabuf(base: u64, len: u64, fd: std::os::fd::OwnedFd) {
++    dma_buf::register_external(base, len, fd);
++}
++
++pub fn unregister_external_dmabuf(base: u64, len: u64) {
++    dma_buf::unregister_external(base, len);
++}
+ #[cfg(target_env = "gnu")]
+ pub use heap_trim::make_ended;
+ #[cfg(test)]
+diff --git a/crates/reims-vgpu-vulkan/src/os/linux/device_lend.rs b/crates/reims-vgpu-vulkan/src/os/linux/device_lend.rs
+index 1341fec..4429505 100644
+--- a/crates/reims-vgpu-vulkan/src/os/linux/device_lend.rs
++++ b/crates/reims-vgpu-vulkan/src/os/linux/device_lend.rs
+@@ -65,6 +65,28 @@ pub fn dma_buf_of_host(
+     ranges: &[(u64, u64)],
+ ) -> Result<LentDmaBuf, LendRefusal> {
+     let first = first.as_ptr().addr().to_u64();
++    let mut abs_ranges = Vec::with_capacity(ranges.len());
++    for &(off, len) in ranges {
++        if let Some(addr) = first.checked_add(off) {
++            abs_ranges.push((addr, len));
++        }
++    }
++    if abs_ranges.len() == ranges.len()
++        && let Some((fd, ext_start, ext_size)) = super::dma_buf::external_for_ranges(&abs_ranges)
++    {
++        let mut ext_offsets = Vec::with_capacity(ranges.len());
++        for &(addr, _) in &abs_ranges {
++            ext_offsets.push(
++                addr.checked_sub(ext_start)
++                    .ok_or_else(|| LendRefusal::Refused("range below dma-buf".to_owned()))?,
++            );
++        }
++        return Ok(LentDmaBuf {
++            fd,
++            size: ext_size,
++            offsets: ext_offsets,
++        });
++    }
+     let (pages, offsets) = pages_of(first, length, vm::page_size(), ranges)
+         .map_err(|why| LendRefusal::Refused(why.to_owned()))?;
+     let size = pages.iter().map(|&(_, length)| length).sum();
+diff --git a/crates/reims-vgpu-vulkan/src/os/linux/dma_buf.rs b/crates/reims-vgpu-vulkan/src/os/linux/dma_buf.rs
+index ad1417a..040e6be 100644
+--- a/crates/reims-vgpu-vulkan/src/os/linux/dma_buf.rs
++++ b/crates/reims-vgpu-vulkan/src/os/linux/dma_buf.rs
+@@ -297,9 +297,58 @@ fn device() -> Result<&'static OwnedFd, Refusal> {
+     opened.as_ref().map_err(|e| Refusal::Device(Arc::clone(e)))
+ }
+ 
+-/// Whether `/dev/udmabuf` is the process's to open ([`device`]).
++/// Whether `/dev/udmabuf` is the process's to open ([`device`]) or an external dma-buf is
++/// registered.
+ pub(super) fn opens() -> bool {
+-    device().is_ok()
++    !EXTERNAL.lock().is_empty() || device().is_ok()
++}
++
++struct ExternalDmaBuf {
++    start: u64,
++    end: u64,
++    fd: Arc<OwnedFd>,
++}
++
++static EXTERNAL: Mutex<Vec<ExternalDmaBuf>> = Mutex::new(Vec::new());
++
++pub(crate) fn register_external(base: u64, len: u64, fd: OwnedFd) {
++    let Some(end) = base.checked_add(len) else {
++        return;
++    };
++    if len == 0 {
++        return;
++    }
++    let mut list = EXTERNAL.lock();
++    list.retain(|e| !(e.start == base && e.end == end));
++    list.push(ExternalDmaBuf {
++        start: base,
++        end,
++        fd: Arc::new(fd),
++    });
++}
++
++pub(crate) fn unregister_external(base: u64, len: u64) {
++    let Some(end) = base.checked_add(len) else {
++        return;
++    };
++    EXTERNAL.lock().retain(|e| !(e.start == base && e.end == end));
++}
++
++pub(crate) fn external_for_ranges(ranges: &[(u64, u64)]) -> Option<(OwnedFd, u64, u64)> {
++    if ranges.is_empty() {
++        return None;
++    }
++    let list = EXTERNAL.lock();
++    for ext in list.iter() {
++        let all_in = ranges.iter().all(|&(first, length)| {
++            first >= ext.start && first.checked_add(length).is_some_and(|end| end <= ext.end)
++        });
++        if all_in {
++            let fd = ext.fd.try_clone().ok()?;
++            return Some((fd, ext.start, ext.end - ext.start));
++        }
++    }
++    None
+ }
+ 
+ /// A run of file pages: `length` bytes of `file` from `offset`.
+@@ -1387,4 +1436,18 @@ mod tests {
+         let (fresh, runs) = made(3, None);
+         assert_eq!((fresh.length, runs), (3 * page, 1), "no pad");
+     }
++
++    #[test]
++    fn external_dmabuf_registers_matches_and_unregisters() {
++        let file = vm::memfd(4096).unwrap();
++        let fd = file.try_clone().unwrap();
++        let base = 0x7000_0000_0000u64;
++        register_external(base, 4096, fd);
++        assert!(opens());
++        let hit = external_for_ranges(&[(base + 512, 1024)]).expect("subrange hits");
++        assert_eq!((hit.1, hit.2), (base, 4096));
++        assert!(external_for_ranges(&[(base + 4096, 64)]).is_none());
++        unregister_external(base, 4096);
++        assert!(external_for_ranges(&[(base + 512, 1024)]).is_none());
++    }
+ }
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
+index ce6efdb..f27a65f 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
+@@ -2525,6 +2525,9 @@ fn dma_buf(
+         .import_dma_buf((lent.fd, lent.size), lent.size, Some(release))
+     {
+         Ok((block, _)) => {
++            if block.is_non_coherent_import() {
++                super::copied::note_import(&block);
++            }
+             let _ = id.set(block.id);
+             let first = at.as_ptr().addr().to_u64().wrapping_sub(skip);
+             let again = None;
+@@ -2614,6 +2617,9 @@ fn dma_bufs(
+     };
+     match imported {
+         Ok((block, _)) => {
++            if block.is_non_coherent_import() {
++                super::copied::note_import(&block);
++            }
+             let _ = id.set(block.id);
+             let first = at.as_ptr().addr().to_u64();
+             let again = None;

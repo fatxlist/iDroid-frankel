@@ -55,6 +55,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/eventfd.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -406,6 +407,17 @@ constexpr int kPresentDrawnPanVkMs = 250;
 
 class Host {
  public:
+  ~Host() {
+    if (dma_heap_fd_ >= 0) close(dma_heap_fd_);
+    std::lock_guard<std::mutex> hold(lock_);
+    for (auto& [off, blk] : dmabuf_blocks_) {
+      (void)off;
+      if (blk.fd >= 0) close(blk.fd);
+    }
+    dmabuf_blocks_.clear();
+    dmabuf_bytes_ = 0;
+  }
+
   // The listener handles the scan so reading /proc never holds up a present.
   int placement_fd() const { return placement_fd_; }
   void refresh_placement() {
@@ -530,6 +542,12 @@ class Host {
       say("the region's file is not among this process's");
       return false;
     }
+    const char* dma_env = getenv("IDROID_DMA_HEAP");
+    if (!dma_env || strcmp(dma_env, "0") != 0)
+      dma_heap_fd_ = open("/dev/dma_heap/system", O_RDONLY | O_CLOEXEC);
+    say("dma-heap zero-copy: %s (cap %llu MiB)",
+        dma_heap_fd_ >= 0 ? "/dev/dma_heap/system" : "disabled (swappable memfd)",
+        (unsigned long long)(kMaxDmaHeapBytes >> 20));
     const uint64_t end = (size_ - RGFX_CURSOR_SPAN) & ~(kPage - 1);
     free_[RGFX_CONTEXT_ALLOCATIONS_OFFSET] = end - RGFX_CONTEXT_ALLOCATIONS_OFFSET;
     perf_.init();
@@ -862,7 +880,7 @@ class Host {
             break;
           }
           rp.scalars_out = rq.scalars_out;
-          rp.result = call(*client, fd, peer.get(), rq, packet.data() + sizeof rq, rp, struct_out);
+          rp.result = call(*client, fd, peer.get(), rq, packet.data() + sizeof rq, rp, struct_out, &pass_fd);
           if (rp.result != kIOReturnSuccess)
             VERBOSE("client %llu: op %u selector %#x -> %#x", (unsigned long long)client->id, rq.op,
                     rq.selector, rp.result);
@@ -1932,6 +1950,22 @@ class Host {
       std::lock_guard<std::mutex> hold(blocks_lock_);
       ++reclaiming_;
     }
+    int dmabuf_fd = -1;
+    {
+      std::lock_guard<std::mutex> hold(lock_);
+      auto it = dmabuf_blocks_.find(offset);
+      if (it != dmabuf_blocks_.end()) {
+        dmabuf_fd = it->second.fd;
+        dmabuf_bytes_ = dmabuf_bytes_ >= it->second.bytes ? dmabuf_bytes_ - it->second.bytes : 0;
+        dmabuf_blocks_.erase(it);
+      }
+    }
+    if (dmabuf_fd >= 0) {
+      rvg_unregister_dmabuf(const_cast<uint8_t*>(region_) + offset, bytes);
+      mmap(const_cast<uint8_t*>(region_) + offset, bytes, PROT_READ | PROT_WRITE,
+           MAP_SHARED | MAP_FIXED, region_fd_, static_cast<off_t>(offset));
+      close(dmabuf_fd);
+    }
     zero_block(offset, bytes);
     {
       std::lock_guard<std::mutex> hold(blocks_lock_);
@@ -1987,14 +2021,15 @@ class Host {
   }
 
   int32_t call(Client& c, int fd, const PeerWatcher::Watch* peer, const gpulink::Request& rq,
-               const uint8_t* struct_in, gpulink::Reply& rp, std::vector<uint8_t>& struct_out) {
+               const uint8_t* struct_in, gpulink::Reply& rp, std::vector<uint8_t>& struct_out,
+               int* pass_fd_out = nullptr) {
     {
       std::lock_guard<std::mutex> hold(lock_);
       if (c.closed) return kIOReturnNotOpen;
       c.calls++;
     }
     const auto began = g_verbose ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-    int32_t r = dispatch(c, fd, peer, rq, struct_in, rp, struct_out);
+    int32_t r = dispatch(c, fd, peer, rq, struct_in, rp, struct_out, pass_fd_out);
     const uint64_t took =
         g_verbose
             ? std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - began).count()
@@ -2051,7 +2086,8 @@ class Host {
   }
 
   int32_t dispatch(Client& c, int fd, const PeerWatcher::Watch* peer, const gpulink::Request& rq,
-                   const uint8_t* struct_in, gpulink::Reply& rp, std::vector<uint8_t>& struct_out) {
+                   const uint8_t* struct_in, gpulink::Reply& rp, std::vector<uint8_t>& struct_out,
+                   int* pass_fd_out = nullptr) {
     const uint64_t* in = rq.in;
     uint64_t* out = rp.out;
     const uint32_t n_in = rq.scalars_in, n_out = rq.scalars_out;
@@ -2197,6 +2233,37 @@ class Host {
         out[0] = offset;
         rp.map_offset = offset;
         rp.map_size = bytes;
+        bool dma_room = false;
+        if (pass_fd_out && dma_heap_fd_ >= 0 && bytes >= 65536 && bytes <= (64ull << 20)) {
+          std::lock_guard<std::mutex> hold(lock_);
+          dma_room = dmabuf_bytes_ + bytes <= kMaxDmaHeapBytes;
+        }
+        if (dma_room) {
+          struct DmaHeapAlloc {
+            uint64_t len;
+            uint32_t fd;
+            uint32_t fd_flags;
+            uint64_t heap_flags;
+          };
+          constexpr unsigned long kDmaHeapIoctlAlloc = _IOWR('H', 0x0, DmaHeapAlloc);
+          DmaHeapAlloc a = {bytes, 0, O_RDWR | O_CLOEXEC, 0};
+          if (ioctl(dma_heap_fd_, kDmaHeapIoctlAlloc, &a) == 0) {
+            void* mapped = mmap(const_cast<uint8_t*>(region_) + offset, bytes,
+                                PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED,
+                                static_cast<int>(a.fd), 0);
+            if (mapped != MAP_FAILED) {
+              rvg_register_dmabuf(mapped, bytes, static_cast<int>(a.fd));
+              {
+                std::lock_guard<std::mutex> hold(lock_);
+                dmabuf_blocks_[offset] = {static_cast<int>(a.fd), bytes};
+                dmabuf_bytes_ += bytes;
+              }
+              *pass_fd_out = static_cast<int>(a.fd);
+            } else {
+              close(static_cast<int>(a.fd));
+            }
+          }
+        }
         return kIOReturnSuccess;
       }
       case kRgfxAccelMethodFree: {
@@ -4134,6 +4201,14 @@ class Host {
   volatile uint8_t* region_ = nullptr;
   uint64_t size_ = 0;
   int region_fd_ = -1;
+  static constexpr uint64_t kMaxDmaHeapBytes = 128ull << 20;
+  struct DmaBufBlock {
+    int fd = -1;
+    uint64_t bytes = 0;
+  };
+  int dma_heap_fd_ = -1;
+  uint64_t dmabuf_bytes_ = 0;
+  std::unordered_map<uint64_t, DmaBufBlock> dmabuf_blocks_;
   uint64_t features_ = 0, taken_ = 0;
   uint32_t features_ext_ = 0;
 
