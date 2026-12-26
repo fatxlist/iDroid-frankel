@@ -1,0 +1,90 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fatxlist <fatxlist@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 22:49:47 +0400
+Subject: [PATCH] Runtime: tighten idle pool bounds and retry vkCreateBuffer on
+ OOM
+
+---
+ crates/metal2vulkan-runtime/src/memory.rs | 39 +++++++++++------------
+ 1 file changed, 19 insertions(+), 20 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index c472fae4a04dfebfb95ff83e0284c44b1206930e..8ee2beb079134b3685f43f1d5052fb6622f416e8 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -79,12 +79,9 @@ pub(crate) const IDLE_AGE_NANOS: u64 = 250_000_000;
+ /// these events keeps its allocation however slowly the device runs each frame, where a rule of
+ /// time alone frees on a slow device what its next frame takes.
+ ///
+-/// 1,024: a guest workload on a Radeon 780M committed about 76 command buffers and took about 25
+-/// blocks a frame, about 100 events, so these cover about 10 frames, against its reuse of a
+-/// length about two frames after it gave the length back. Both bounds must pass, so every free of
+-/// this rule is one that the idle age alone also makes: a device fast enough to run more than
+-/// these events within the idle age frees nothing sooner than the idle age frees it.
+-pub(crate) const IDLE_EVENTS: u64 = 1024;
++/// 256: lowered from 1,024 to release idle allocations sooner on memory-constrained mobile hosts
++/// (~4 frames on a heavy UI burst) while keeping per-frame reuse intact.
++pub(crate) const IDLE_EVENTS: u64 = 256;
+ 
+ /// The quiet time, in nanoseconds of [`host_time`](crate::host_time): a second. Once the device
+ /// has had no command buffer in flight and no event ([`IDLE_EVENTS`]) for this long, it is quiet:
+@@ -108,9 +105,9 @@ pub(crate) const QUIET_NANOS: u64 = 1_000_000_000;
+ /// [`ALLOCATION_LEN`], hold at most while the device is in use. Past it the idle rule frees the
+ /// oldest of them but the newest, whatever its age, once the work committed before it went idle
+ /// retired ([`Cause::OverBound`]), one a pass; the newest goes only as the rule frees any, so a
+-/// program that takes one long length again each frame keeps it whatever its length. 256 MiB,
+-/// sixteen units.
+-pub(crate) const IDLE_LONG_BYTES: u64 = 256 << 20;
++/// program that takes one long length again each frame keeps it whatever its length. 64 MiB,
++/// four units (lowered from 256 MiB to curb idle Private pool retention on mobile hosts).
++pub(crate) const IDLE_LONG_BYTES: u64 = 64 << 20;
+ 
+ /// How soon the block-maker thread reads again a sparse bind that an imported block given back
+ /// waits for ([`bound`]), or the submission that settles an import of host memory given back
+@@ -4441,11 +4438,11 @@ fn charge_host(core: &Core, bytes: u64) -> Result<(), Error> {
+         })
+ }
+ 
+-/// `call`, one `vkAllocateMemory` of memory that `class` says is the device's or the host's, made
+-/// once more where it fails for want of memory (out of device memory, a Shared allocation's out
+-/// of host memory too, the device's count of allocations reached, or a Shared allocation's
+-/// refused by the consumer's host-memory limit) and a free of the pool's gives some back. The
+-/// pool's idle allocations whose work completed are freed first, at once, on this thread
++/// `call`, one `vkCreateBuffer` or `vkAllocateMemory` of memory that `class` says is the device's
++/// or the host's, made once more where it fails for want of memory (out of device memory, a Shared
++/// allocation's out of host memory too, the device's count of allocations reached, or a Shared
++/// allocation's refused by the consumer's host-memory limit) and a free of the pool's gives some
++/// back. The pool's idle allocations whose work completed are freed first, at once, on this thread
+ /// ([`free_idle_inline`]): each class's reserve stays, and no work is waited for, so memory that
+ /// work in flight holds is not given back. Then the frees of the pool's that another thread has in
+ /// flight are waited for ([`Pool::await_frees`]): of idle memory, or of memory given back to the
+@@ -4456,11 +4453,11 @@ fn charge_host(core: &Core, bytes: u64) -> Result<(), Error> {
+ /// answer. Where none did, no second call is made. The caller holds neither the pool's lock nor
+ /// the work lock, nor the lock of the idle preprocess regions or the parameter ring, which that
+ /// free takes.
+-pub(crate) fn allocate_retried(
++pub(crate) fn allocate_retried<T>(
+     core: &Core,
+     class: MemoryClass,
+-    mut call: impl FnMut() -> Result<vk::DeviceMemory, Error>,
+-) -> Result<vk::DeviceMemory, Error> {
++    mut call: impl FnMut() -> Result<T, Error>,
++) -> Result<T, Error> {
+     // The frees done before the first call: one that ends after it gives this call its second.
+     let done = core.pool.frees_done();
+     let result = call();
+@@ -4639,9 +4636,11 @@ fn make_allocation(
+         info = info.push_next(&mut buffer_at);
+     }
+     // SAFETY: the device is live, and the create info valid: `len` is at most its
+-    // `maxBufferSize`.
+-    let buffer =
+-        unsafe { device.create_buffer(&info, None) }.map_err(Error::vulkan("vkCreateBuffer"))?;
++    // `maxBufferSize`. Retry after freeing idle pool memory: PowerVR can return
++    // OUT_OF_DEVICE_MEMORY from vkCreateBuffer before vkAllocateMemory is reached.
++    let buffer = allocate_retried(core, class, || {
++        unsafe { device.create_buffer(&info, None) }.map_err(Error::vulkan("vkCreateBuffer"))
++    })?;
+     // SAFETY: the buffer is the device's.
+     let requirements = unsafe { device.get_buffer_memory_requirements(buffer) };
+     let mut flags = vk::MemoryAllocateFlagsInfo::default()
