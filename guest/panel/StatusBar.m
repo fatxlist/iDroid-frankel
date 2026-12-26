@@ -184,8 +184,11 @@ __attribute__((constructor)) static void installStatusBar(void) {
   }
   double minIsland = hole[2] + 2 * kGap;
   if (minIsland < kContent) minIsland = kContent;
+  // IDROID_CAMERA_HOLE formats line and holeHeight to %.2f (up to 0.005 pt each, 0.015 pt
+  // combined in minIsland - 2 * (line - kGap)); allow 0.02 pt slack so an exact-fit cutout
+  // whose values round in opposite directions is not dropped.
   if (hole[0] >= 12 && hole[0] <= 36 && hole[1] > 0 && hole[1] <= 130 &&
-      hole[2] > 0 && hole[2] <= kHeight && minIsland <= 2 * (hole[0] - kGap)) {
+      hole[2] > 0 && hole[2] <= kHeight && minIsland <= 2 * (hole[0] - kGap) + 0.02) {
     line = hole[0];
     holeWidth = hole[1];
     holeHeight = hole[2];
