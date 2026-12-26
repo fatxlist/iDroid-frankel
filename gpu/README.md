@@ -789,6 +789,13 @@ For example, Core Animation fetches colour 0 to populate colour 1, then
 fetches both. On Adreno 750, the in-pass barrier alone can leave the first
 read of colour 1 stale, hiding the Back arrow in Settings.
 
+In the Settings transition on Adreno 750, a single pass can restart ten
+or more times. After GPU completion and a successful pool reset, a warm
+recorder that used a secondary for a restart keeps up to ten extra secondary
+command buffers. The limit follows the last recording's demand. Ordinary
+resolve passes retain the original limit of one per cached primary. The
+device-wide idle trim still counts the extras.
+
 Draws with visibility results are excluded from both splitting and this restart
 workaround. A non-indexed draw whose vertex shader reads draw bases stays whole,
 but it can still restart the render pass after an ordinary draw if it meets the

@@ -1,0 +1,204 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TangYuanqing <22631775+TangYuanqing@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 15:27:14 +0800
+Subject: [PATCH] Runtime: reuse a bounded set of fetch secondaries
+
+A compositing pass that reads its attachments can restart ten times or
+more. Freeing every secondary past the first on each return makes the
+next such pass allocate its drawing buffers all over again.
+
+On a warm recorder that actually began a resumed fetch, keep up to ten
+extra buffers, limited to the recording's demand. Reuse requires a
+successful pool reset. Ordinary resolve bursts and cold recorders keep
+their existing limits. Idle trimming counts all the extra buffers.
+
+Exercise the cap and subsequent shorter recordings on a device.
+
+Upstream-Status: Pending
+Signed-off-by: TangYuanqing <22631775+TangYuanqing@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/command.rs    |  3 +-
+ crates/metal2vulkan-runtime/src/record.rs     | 30 +++++++++++++----
+ .../src/render_encoder.rs                     |  6 ++--
+ .../metal2vulkan-runtime/src/tests/layouts.rs | 33 +++++++++++++++++++
+ 4 files changed, 62 insertions(+), 10 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
+index 89937cd5c7a2206a830d3d4496878a338ee02ee5..b5cd2f1e433bd8cf6cc767c9980c850b917dc96d 100644
+--- a/crates/metal2vulkan-runtime/src/command.rs
++++ b/crates/metal2vulkan-runtime/src/command.rs
+@@ -2085,9 +2085,10 @@ impl Building {
+     pub(crate) fn secondary(
+         &mut self,
+         inheritance: &vk::CommandBufferInheritanceInfo<'_>,
++        resumed: bool,
+     ) -> Result<Option<vk::CommandBuffer>, Error> {
+         let recorder = self.gpu.recorder.as_mut().expect("a primary is recording");
+-        match record::next_secondary(self.device.core(), recorder, inheritance) {
++        match record::next_secondary(self.device.core(), recorder, inheritance, resumed) {
+             Ok(secondary) => {
+                 self.forget_bindings();
+                 Ok(Some(secondary))
+diff --git a/crates/metal2vulkan-runtime/src/record.rs b/crates/metal2vulkan-runtime/src/record.rs
+index 76997a2613e700c3067b1759f299ac1ae66cca7a..439ba3e74c335980b19f7910d25035e2aa6b8146 100644
+--- a/crates/metal2vulkan-runtime/src/record.rs
++++ b/crates/metal2vulkan-runtime/src/record.rs
+@@ -23,6 +23,11 @@ pub(crate) const IDLE_MAX: usize = 64;
+ /// 28 (Iris Xe), outside the moments a play's work drained; 48 is the most and a third.
+ pub(crate) const WARM: usize = 48;
+ 
++/// A frame can restart the same drawing pass ten times for attachment reads.
++/// Keep the secondaries of one such pass warm, in addition to the ordinary
++/// secondary per primary. The device-wide quiet limit still counts them all.
++pub(crate) const WARM_RESUMES: usize = 10;
++
+ /// The most command buffers a quiet device's idle recorders keep past the first of each pool,
+ /// over all of them, in the recorders the next takes reach first; the driver's memory behind the
+ /// rest goes back ([`Recorders::cut_idle`]). So the first frame after a quiet second makes none
+@@ -158,6 +163,8 @@ impl Buffers {
+ pub(crate) struct Recorder {
+     primaries: Buffers,
+     secondaries: Option<Box<Buffers>>,
++    /// Whether this recording has resumed a framebuffer fetch in a secondary.
++    resumed: bool,
+     pub(crate) hazards: Hazards,
+ }
+ 
+@@ -240,12 +247,13 @@ pub(crate) fn end_own(core: &Core, command: vk::CommandBuffer) -> Result<(), vk:
+ }
+ 
+ /// A secondary command buffer of `recorder` ([`Recorder::secondary`]), begun for a transient
+-/// resolve's draws. For the device tests, the begin fails out of device memory in place of the
++/// resolve's draws or stores decided later. For tests the begin fails out of memory in place of the
+ /// driver's calls while `Core::fail_secondary_begins` takes one.
+ pub(crate) fn next_secondary(
+     core: &Core,
+     recorder: &mut Recorder,
+     inheritance: &vk::CommandBufferInheritanceInfo<'_>,
++    resumed: bool,
+ ) -> Result<vk::CommandBuffer, Error> {
+     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+     if fails(&core.fail_secondary_begins) {
+@@ -254,7 +262,9 @@ pub(crate) fn next_secondary(
+             result: vk::Result::ERROR_OUT_OF_DEVICE_MEMORY,
+         });
+     }
+-    recorder.secondary(core, inheritance)
++    let buffer = recorder.secondary(core, inheritance)?;
++    recorder.resumed |= resumed;
++    Ok(buffer)
+ }
+ 
+ /// Ends `secondary`, recording ([`next_secondary`]). For the device tests, the end fails out of
+@@ -569,6 +579,7 @@ impl Recorders {
+         Ok(Recorder {
+             primaries,
+             secondaries: None,
++            resumed: false,
+             hazards: Hazards::default(),
+         })
+     }
+@@ -604,17 +615,24 @@ impl Recorders {
+             if reset.is_ok() && (secondaries.used > 0 || !warm) {
+                 #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+                 (self.secondary_resets).fetch_add(1, std::sync::atomic::Ordering::SeqCst);
++                // A pass with attachment reads can use a secondary for the first
++                // drawing and another for each restart. Keep only this recording's
++                // demand, up to one pass's worth of extras on a warm recorder.
++                let ordinary = recorder.primaries.buffers.len();
++                let keep = if warm && recorder.resumed {
++                    secondaries.used.clamp(ordinary, ordinary + WARM_RESUMES)
++                } else {
++                    ordinary
++                };
+                 // SAFETY: as above.
+                 reset = unsafe { secondaries.reset(&core.device, flags) };
+                 if reset.is_ok() {
+-                    // Reuse at most one secondary per cached primary. A single command buffer can
+-                    // contain arbitrarily many render encoders. Its burst need not stay in an idle
+-                    // pool.
+                     // SAFETY: the pool has just been reset.
+-                    unsafe { secondaries.keep(core, recorder.primaries.buffers.len()) };
++                    unsafe { secondaries.keep(core, keep) };
+                 }
+             }
+         }
++        recorder.resumed = false;
+         match warm {
+             // No write of the command buffers before is one of the next's.
+             true => recorder.hazards.restart(true),
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index fd655ed46756af2fe63b47f7d56bf6b60787aa54..2531eb2f38b807ece126315a7e31bb03c019812a 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -6522,7 +6522,7 @@ impl RenderCommandEncoder {
+             self.flush_away();
+             let secondary = if let Some(objects) = &self.pass.objects {
+                 let inheritance = objects.inheritance();
+-                self.building().secondary(&inheritance)?
++                self.building().secondary(&inheritance, false)?
+             } else if self.core.secondary_in_dynamic_rendering {
+                 let mut rendering = self.pass.inheritance_rendering();
+                 let inheritance =
+@@ -6530,7 +6530,7 @@ impl RenderCommandEncoder {
+                 self.building
+                     .as_deref_mut()
+                     .expect("the encoder is recording")
+-                    .secondary(&inheritance)?
++                    .secondary(&inheritance, false)?
+             } else {
+                 None
+             };
+@@ -8716,7 +8716,7 @@ impl RenderCommandEncoder {
+             && !self.pass.resolving;
+         let deferred = match &self.pass.objects {
+             Some(objects) if defer && !objects.deferred_inputs => {
+-                building.secondary(&objects.inheritance())
++                building.secondary(&objects.inheritance(), true)
+             }
+             _ => Ok(None),
+         };
+diff --git a/crates/metal2vulkan-runtime/src/tests/layouts.rs b/crates/metal2vulkan-runtime/src/tests/layouts.rs
+index 082b888f4627c08911bf3c77d452a80b5cd0325a..91e0285743f6512e59c23c81b7515e4a3e3d71ca 100644
+--- a/crates/metal2vulkan-runtime/src/tests/layouts.rs
++++ b/crates/metal2vulkan-runtime/src/tests/layouts.rs
+@@ -3366,6 +3366,39 @@ mod on_device {
+                 }
+                 assert_eq!(core.fail_secondary_begins.load(Ordering::Relaxed), 0);
+             }
++
++            // Repeatedly returning a warm recorder keeps the secondaries of
++            // the restarts, caps a burst and follows a shorter recording down.
++            let cap = crate::record::WARM_RESUMES;
++            for count in [cap + 5, 3, 3, 1] {
++                crate::render_pass::log_begins();
++                let cb = queue.command_buffer().unwrap();
++                for _ in 0..count {
++                    let mut enc = cb.render_command_encoder(&desc).unwrap();
++                    enc.set_vertex_buffer(Some(&positions), 0, 0).unwrap();
++                    enc.set_vertex_buffer(Some(&colors), 0, 1).unwrap();
++                    enc.set_render_pipeline_state(&step).unwrap();
++                    enc.draw_primitives(PrimitiveType::Triangle, 0, 3, 2, 0)
++                        .unwrap();
++                    enc.end_encoding();
++                }
++                assert_eq!(
++                    core.render_passes
++                        .begins()
++                        .iter()
++                        .filter(|begin| begin.starts_with("secondary"))
++                        .count(),
++                    count,
++                    "{name}: secondary renderings recorded"
++                );
++                run(name, &cb);
++                drop(cb);
++                crate::tests::command::on_device::within("the resumed recorder", || {
++                    let idle = core.recorders.idle_buffers();
++                    idle.iter()
++                        .any(|&[primaries, secondaries]| secondaries == count.min(primaries + cap))
++                });
++            }
+         });
+     }
+ 
