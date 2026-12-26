@@ -63,6 +63,10 @@ jobs:
       - name: GPU host (with IDROID_GPU_PIN_2P=1)
         run: |
           scripts/gpu-sources.sh reims-vgpu
+          mkdir -p build/gpu/dist/include/kext
+          cp work/src/reims-vgpu/crates/reims-vgpu-c/include/reims_vgpu.h build/gpu/dist/include/
+          cp work/src/reims-vgpu/crates/reims-vgpu-graphics/include/*.h build/gpu/dist/include/
+          cp work/src/reims-vgpu/guest/kext/src/*.hpp build/gpu/dist/include/kext/
           scripts/build-gpu.sh host
 
       - name: Build macOS-only APK
