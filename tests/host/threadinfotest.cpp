@@ -279,6 +279,12 @@ int spawn_state(const GuestState&, uint32_t) { return EAGAIN; }
 }  // namespace threads
 
 namespace proc {
+bool image_of(int32_t pid, char*, size_t, ExecImage* out) {
+  if (pid != getpid()) return false;
+  *out = {};
+  memset(out->uuid, 0x42, sizeof out->uuid);
+  return true;
+}
 int32_t self_pid() { return getpid(); }
 void stay_if_ending() {}
 int32_t asid_of_pid(int32_t) { return 100000; }
@@ -2103,8 +2109,9 @@ int main() {
           "obsolete TASK_SCHED_INFO (14) returns KERN_INVALID_ARGUMENT");
     check(call_task_info(19, 15, &tret, &tcnt, nullptr) && tret == kKernInvalidArgument,
           "TASK_EXTMOD_INFO (19) rejects short 15-word buffer");
-    check(call_task_info(19, 16, &tret, &tcnt, nullptr) && tret == kKernSuccess && tcnt == 16,
-          "TASK_EXTMOD_INFO (19) returns 16 words");
+    check(call_task_info(19, 16, &tret, &tcnt, &tw0) && tret == kKernSuccess && tcnt == 16 &&
+              tw0 == 0x42424242,
+          "TASK_EXTMOD_INFO (19) starts with the executable UUID");
     check(call_task_info(24, 16, &tret, &tcnt, nullptr) && tret == 46 /*KERN_NOT_SUPPORTED*/,
           "obsolete TASK_TRACE_MEMORY_INFO (24) returns KERN_NOT_SUPPORTED");
     check(call_task_info(28, 1, &tret, &tcnt, &tw0) && tret == kKernSuccess && tcnt == 1 && tw0 == 0x3u,

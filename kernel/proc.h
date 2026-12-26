@@ -298,6 +298,7 @@ bool exec_of(int32_t pid, char* path, size_t path_cap, uint32_t* argc, char* out
 // process can still read it once the path names another file. ino 0: not known (the
 // process has not entered an image yet).
 struct ExecImage {
+  uint8_t uuid[16];
   uint64_t dev, ino, size;
   int64_t mtime_ns;
   int32_t host_pid;

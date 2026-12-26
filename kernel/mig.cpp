@@ -748,8 +748,12 @@ uint32_t task_info(int32_t pid, int32_t flavor, int32_t* out, uint32_t cap) {
     }
     case 14:  // TASK_SCHED_INFO (obsolete in XNU osfmk/kern/task.c -> KERN_INVALID_ARGUMENT)
       return 0;
-    case 19:  // TASK_EXTMOD_INFO (16-byte uuid + vm_extmod_statistics_data_t 6 * int64_t = 16 words)
-      return cap < 16 ? 0 : 16;
+    case 19: {  // TASK_EXTMOD_INFO: task_uuid followed by six 64-bit counters
+      proc::ExecImage image;
+      if (cap < 16 || !proc::image_of(pid, nullptr, 0, &image)) return 0;
+      memcpy(out, image.uuid, sizeof image.uuid);
+      return 16;
+    }
     case 15: {  // TASK_AUDIT_TOKEN: auid euid egid ruid rgid pid asid pidversion
       if (cap < 8) return 0;
       proc::Cred cr{};
