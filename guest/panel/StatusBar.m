@@ -182,8 +182,10 @@ __attribute__((constructor)) static void installStatusBar(void) {
     hole[i] = strtod(camera, &end);
     camera = *end == ',' ? end + 1 : NULL;
   }
+  double minIsland = hole[2] + 2 * kGap;
+  if (minIsland < kContent) minIsland = kContent;
   if (hole[0] >= 12 && hole[0] <= 36 && hole[1] > 0 && hole[1] <= 130 &&
-      hole[2] > 0 && hole[2] <= kHeight && hole[0] - hole[2] / 2 >= kGap) {
+      hole[2] > 0 && hole[2] <= kHeight && minIsland <= 2 * (hole[0] - kGap)) {
     line = hole[0];
     holeWidth = hole[1];
     holeHeight = hole[2];

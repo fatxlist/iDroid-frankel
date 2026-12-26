@@ -133,15 +133,17 @@ final class PhoneDisplay {
         if (area - height * ratio > 2 * point || panelWidth - width * ratio > 2 * point) return null;
         float across = right - left;
         if (top <= 0) top = bottom - across;
-        // Reject cutouts still touching the top edge (notches or top-anchored OEM padding boxes
-        // wider than they are deep) or taller than a stock Dynamic Island (36.67 pt), which would
-        // pin the pill to y = 0 and inflate it past stock size (#5128).
-        if (top < 2 * point || across <= 0 || across > panelWidth * 0.3f || bottom <= top
-                || bottom - top > 36.67f * point || bottom > panelHeight * 0.08f
+        float centrePt = (top + bottom) / 2 / point;
+        float heightPt = (bottom - top) / point;
+        // Reject cutouts whose padded island (max(28 pt content min, holeHeight + 4 pt)) cannot fit
+        // with a 2 pt top margin below the display edge, or whose height exceeds stock 36.67 pt (#5128).
+        if (top <= 0 || across <= 0 || across > panelWidth * 0.3f || bottom <= top
+                || heightPt > 36.67f || Math.max(28f, heightPt + 4f) > 2f * (centrePt - 2f)
+                || bottom > panelHeight * 0.08f
                 // The guest puts the island in the middle: it still covers a hole two points off.
                 || Math.abs((left + right) / 2 - panelWidth / 2f) > 2 * point) return null;
         return String.format(java.util.Locale.ROOT, "%.2f,%.2f,%.2f",
-                (top + bottom) / 2 / point, across / point, (bottom - top) / point);
+                centrePt, across / point, heightPt);
     }
 
     String spec() { return mode() + "@" + scale; }
